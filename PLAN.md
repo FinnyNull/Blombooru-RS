@@ -12,9 +12,11 @@ implications/search, media relations, Danbooru compat, etc.) plus residual
 swarm fixes (range video, commit implications, embedded EXIF breadth, date
 bounds, AVIF stripped cache, P5 memory/checkpoints/download integrity).
 Public amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda`
-published; live migrated to Quadlet and pulled published digest; Docker
-Engine smoke passed. Final checkpoint release for the endpoint/residual
-swarm runs after this tree update.
+published by final run `50529281021` (commit `a49df2c`); live migrated to
+Quadlet and pulled new `latest` digest `sha256:840e9b0f…`; Docker Engine
+smoke passed. Both CUDA images GPU-verified on the RTX 4060 box with actual
+GPU memory use and sub-second PixAI fp16 inference (after adding the missing
+CUDA user-mode libs and fixing silent EP-registration fallback).
 
 ## Scope
 
@@ -358,9 +360,14 @@ System panel:
   with `fallback_to_local`, settings/load/test/predict(-batch/-stream)/
   external-test/custom-models/model-download-cancel-delete-status/jobs
   routes; `ort` 2.0.0-rc.15 `load-dynamic` + explicit CUDA provider,
-  `BLOMBOORU_WD_TAGGER_DEVICE=auto|cuda|cpu` with cuda fail-loud (missing EP
-  or no `/dev/nvidia*`); GPU-verified on RTX 4060 with `:test-cuda` (PixAI
-  fp16, `CUDAExecutionProvider`). Residuals addressed: serialized
+  `BLOMBOORU_WD_TAGGER_DEVICE=auto|cuda|cpu` with fail-loud CUDA EP
+  registration (`error_on_failure` propagated; auto EP selection disabled
+  via `PreferCPU`). **Both published CUDA images GPU-verified on the RTX
+  4060**: `onnxruntime-gpu[cuda]` supplies cuda-runtime/cufft/curand; GPU
+  memory `38 -> 3144 MiB` during PixAI fp16 test, inference `0.59 s`
+  (`latest-cuda`) / `0.75 s` (`legacy-cuda`), predict 200 with tags (older
+  provider label-only check could mask CPU fallback at `~26.9 s`). Residuals
+  addressed: serialized
   inference/load/unload, CPU arena off on CUDA, thread cap, adaptive batch
   OOM halving, streamed cleanup, idle unload, on-disk job/stream checkpoints
   + resume/frame progress/SSE progress, HF metadata size/SHA-256/etag
@@ -370,8 +377,10 @@ System panel:
   size/non-empty.)*
   Mechanism spike (§3), external-ready local WD ONNX inference from
   `data/models/` + `custom_models.json`, shipped in both `latest-cuda` and
-  `legacy-cuda` images. Each CUDA image needs a real GPU inference smoke test
-  (manual or GPU CI) — silent CPU fallback is a failed build.
+  `legacy-cuda` images. Verified: each CUDA image passes a real GPU
+  inference smoke test (actual GPU allocation + latency), so silent CPU
+  fallback cannot pass; legacy compatibility was tested on the current
+  driver/RTX 4060 only.
 - **P6 — Hardening.** *(Done: upgrade/downgrade/rollback documentation in
   `README.md` (Docker Compose + Quadlet, `down` never `-v`, web-image-only
   swap incl. Rust→Python, runtime-optional Redis/ffmpeg/AI/shared-tags,
@@ -400,7 +409,9 @@ System panel:
   `storage-port` pushed on `FinnyNull/Blombooru-rs`; amd64-only tags
   `latest`, `latest-cuda`, `legacy-cuda` published public to
   `ghcr.io/finnynull/blombooru-rs` and anonymously pullable; live Quadlet
-  runs the pulled `latest` digest. Docker Engine smoke passed on GitHub
+  runs the pulled `latest` digest `sha256:840e9b0f…` (release run `50529281021`,
+  commit `a49df2c`; `latest-cuda` `sha256:c3433033…`, `legacy-cuda`
+  `sha256:93647e19…`). Docker Engine smoke passed on GitHub
   Actions (`docker-engine-smoke.yml`). Remote `main` is a divergent tree
   and was left untouched — see HANDOFF.md.)* Completed: rollback smoke test
   (Python boots on a Rust-migrated copy), upgrade/downgrade documentation,

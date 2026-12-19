@@ -29,12 +29,17 @@ restarts. Continue until the feature set is complete (see Remaining).
 - Additive-only DB migrations (raw SQL, verbatim upstream identifiers,
   PG enum type names). `secret_key` in `data/settings.json` is never
   regenerated for existing installs (would log everyone out).
-- Ship **two** local-ONNX CUDA images: recent runtime
-  (`onnxruntime-gpu==1.23.2`, `nvidia-cudnn-cu12==9.24.0.43`) and legacy
-  (`onnxruntime-gpu==1.22.0`, `nvidia-cudnn-cu12==9.10.2.21`). P5 is done:
-  the CUDA images now **implement local inference** — `ort` 2.0.0-rc.15
-  `load-dynamic` loads `libonnxruntime` supplied via `LD_LIBRARY_PATH`
-  (plain image boots with no ONNX lib at all). Not libs-only anymore.
+- Ship **two** local-ONNX CUDA images: recent runtime (`onnxruntime-gpu[cuda]==1.23.2`,
+  `nvidia-cudnn-cu12==9.24.0.43`) and legacy
+  (`onnxruntime-gpu[cuda]==1.22.0`, `nvidia-cudnn-cu12==9.10.2.21`). The
+  `[cuda]` extra (cuda-runtime/cufft/curand + cublas/nvrtc) is required so
+  `libonnxruntime_providers_cuda.so` actually loads; without it ORT falls
+  back to CPU (or crashes on 1.22 auto EP selection). P5 is done: the CUDA
+  images **implement local inference** - `ort` 2.0.0-rc.15 `load-dynamic`
+  loads `libonnxruntime` supplied via `LD_LIBRARY_PATH` (plain image boots
+  with no ONNX lib at all), CUDA registration is fail-loud, and both images
+  are GPU-verified with actual GPU memory use (not just the configured
+  provider label).
 
 ## The Linux box (all deployment/testing happens here)
 
@@ -57,8 +62,9 @@ restarts. Continue until the feature set is complete (see Remaining).
   (left intact as backup); `settings.json` `database.host`/`redis.host` were
   updated to `blombooru-db`/`blombooru-redis` for Quadlet DNS (pre-Quadlet
   settings backup at `~/blombooru-settings-pre-quadlet.json`). Web pulls the
-  published `ghcr.io/finnynull/blombooru-rs:latest` (image `18ed25fb…`,
-  digest `sha256:f4f1c622…`); unit also sets `Environment=UVICORN_PORT=8000`.
+  published `ghcr.io/finnynull/blombooru-rs:latest` (image `f36c9d5c…`,
+  digest `sha256:840e9b0f541dcfcff88b9d0adc975858c617474e00927375f91220c9006f8eb8`);
+  unit also sets `Environment=UVICORN_PORT=8000`.
   Update/deploy live with `systemctl --user restart blombooru-web.service`
   after pulling; old temp `buildweb.sh`/manual stack scripts no longer apply.
 - Live URLs: `http://192.168.1.13:18080` (UI), `/healthz`,
@@ -122,9 +128,14 @@ checks) → `cleanuptest.sh`.
 - Last verified state: **`cargo test` 191 passed, `cargo clippy
   --all-targets` clean, `cargo fmt --check` clean** (includes `ai_metadata`,
   `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter, all new
-  endpoint modules, range parsing/serving, residual fixes). Test copy E2E
-  for new endpoints/range-video passed and was cleaned; latest code is being
-  published through the amd64-only release workflow and pulled to live.
+  endpoint modules, range parsing/serving, residual fixes). Endpoint/range
+  E2E passed on a throwaway test copy and was cleaned. Final amd64-only
+  release run `50529281021` (branch `storage-port`, commit `a49df2c`)
+  succeeded: `latest` digest `sha256:840e9b0f...`, `latest-cuda` digest
+  `sha256:c3433033...`, `legacy-cuda` digest `sha256:93647e19...`. Live was
+  pulled to the new `latest` and smoke-tested; both CUDA images were
+  GPU-verified on the box (actual GPU memory `38 -> 3144 MiB`, PixAI fp16
+  test `0.59 s` latest / `0.75 s` legacy, predict 200; vs `~26.9 s` CPU).
 
 ### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
 
@@ -338,10 +349,17 @@ checks) → `cleanuptest.sh`.
   external) + resume + frames_done/total + interrupted scan; SSE
   predict-stream with heartbeat/frame_progress/upfront errors; HF metadata
   size/SHA-256/etag verification + atomic rename + tmp cleanup; strict
-  snapshot/repo-scoped `is_downloaded`. Note: GPU re-verification after
-  these changes pending on published `latest-cuda`; repeated huge PixAI
-  inference can still be memory-heavy on the 14 GB box; cancelling a stream
-  mid-file still stops between items.
+  snapshot/repo-scoped `is_downloaded`. **GPU fix + re-verification:** the
+  CUDA stages now install `onnxruntime-gpu[cuda]` so the provider's
+  `cuda-runtime`/`cufft`/`curand` libs exist, `build_session` disables ort's
+  default auto EP policy (ORT 1.22 crashed in `PreferNpuEpPolicy` when no
+  devices were registered), and CUDA registration is propagated/fail-loud
+  instead of silently swallowing failures (the JSON `provider` label was
+  config-derived, so the old check could mask CPU fallback). Verified on the
+  published images: both `latest-cuda` and `legacy-cuda` allocate ~3.1 GiB
+  GPU memory during the test and run PixAI fp16 inference in <1 s.
+  Remaining: repeated huge PixAI inference can still be memory-heavy on the
+  14 GB box; cancelling a stream mid-file still stops between items.
 
 ## Completed deployment / ops (final)
 
@@ -352,8 +370,12 @@ checks) → `cleanuptest.sh`.
   `/healthz` 200, admin login 200). Release run `50522733723` **succeeded**
   and published **linux/amd64-only** tags `latest`, `latest-cuda`,
   `legacy-cuda` to public `ghcr.io/finnynull/blombooru-rs` (anonymous pull
-  verified; live pulled `latest` digest `sha256:f4f1c622…` and restarted
-  under Quadlet). Arm64 was explicitly cancelled/removed from the release.
+  verified; live pulled `latest` and restarted under Quadlet). Arm64 was
+  explicitly cancelled/removed from the release. Final run `50529281021`
+  republished all three amd64 tags from commit `a49df2c` (CUDA user-mode
+  libs + fail-loud GPU registration fix); live now runs `latest` digest
+  `sha256:840e9b0f…` with smoke/live login/media/new-endpoint checks green,
+  and both CUDA tags passed actual-GPU verification on the RTX 4060 box.
 - **Live Quadlet migration done:** shipped units copied to
   `~/.config/containers/systemd/` (web `PublishPort=18080:8000`, preserved
   URL); named volumes `blombooru-{pgdata,media,data,redisdata}` populated
@@ -374,10 +396,11 @@ checks) → `cleanuptest.sh`.
 ## Remaining after this slice
 
 - **P5 residuals:** repeated huge PixAI inference can still be memory-heavy on
-  the 14 GB box (mitigations above); GPU re-verification after residual
-  changes pending on published `latest-cuda`; cancelling a stream mid-file
-  still stops between media items; HF metadata-unreachable fallback uses
-  size/non-empty when no etag/hash.
+  the 14 GB box (mitigations above); cancelling a stream mid-file still stops
+  between media items; HF metadata-unreachable fallback uses size/non-empty
+  when no etag/hash. Both CUDA images are GPU-verified; legacy remains tested
+  on the current driver/RTX 4060 only (older-driver/GPU compatibility not
+  physically tested here).
 - **Parity residuals:** GIF EXIF has no standard slot and codestream-only
   JXL EXIF sits behind frame data (both documented, not parsed); multi-range
   HTTP serves first range only; `url_import` internal booru timestamps use
@@ -406,3 +429,12 @@ checks) → `cleanuptest.sh`.
   "failures" in the batch/share e2e were state artifacts, verified correct
   upstream semantics with targeted checks. Design e2e checks to be idempotent.
 - `cargo fmt` must run before clippy checks in scripts (fmt rewrites code).
+- CUDA images: `onnxruntime-gpu` alone is NOT enough; install
+  `onnxruntime-gpu[cuda]` (or the runtime/cufft/curand libs) or the EP
+  shared library fails to load. Verify actual GPU use (e.g. `nvidia-smi`
+  memory delta / inference latency), not just the API's configured provider
+  label. `ort` 2.0.0-rc.15 defaults session options to auto EP selection
+  (`MaxEfficiency` -> prefer NPU), which crashes ORT 1.22 when no devices are
+  registered; call `.with_auto_device(AutoDevicePolicy::PreferCPU)` when
+  registering EPs explicitly, and propagate `.with_execution_providers`
+  errors (CUDA dispatch `.error_on_failure()`) so fallback is never silent.
