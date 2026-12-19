@@ -210,7 +210,7 @@ checks) → `cleanuptest.sh`.
   once this tree is the canonical repo content and a release runs.
 - **Release pipeline:** `.github/workflows/release.yml` — `validate` job
   (placeholder grep + `docker compose config`) then matrix build/push of
-  `latest` (`final`, amd64+arm64), `latest-cuda` (`cuda-latest`, amd64),
+  `latest` (`final`, amd64 only), `latest-cuda` (`cuda-latest`, amd64),
   `legacy-cuda` (`cuda-legacy`, amd64) to GHCR with metadata/semver tags.
   YAML parsed/validated on the box (python3+yaml); **not yet run on GitHub**.
 - **Upgrade/downgrade docs:** `README.md` gained "Images and tags" and

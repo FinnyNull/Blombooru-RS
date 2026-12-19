@@ -12,7 +12,7 @@ P6 and HANDOFF.md).
 
 ## Scope
 
-- **Linux only** (amd64 + arm64 for the base image; CUDA images amd64-only initially).
+- **Linux only** (release images currently amd64 only; CUDA images amd64-only).
 - Two first-class installs, chosen by the user at install time:
   - **Docker Compose** (`compose.yml`, named volumes)
   - **Podman + Quadlet** (`quadlet/`, named volumes)
@@ -367,10 +367,10 @@ System panel:
   image-tag/architecture table); GHCR placeholders replaced with
   `ghcr.io/finnynull/blombooru-rs` (owner from `gh auth` / existing
   `FinnyNull/Blombooru-rs` repo) in `compose.yml`, `hwaccel.yml`, `quadlet/`,
-  `README.md`, `Dockerfile`; multi-arch release workflow
-  `.github/workflows/release.yml` (`latest` = amd64+arm64, `latest-cuda` /
-  `legacy-cuda` = amd64-only, targets `final`/`cuda-latest`/`cuda-legacy`,
-  semver tags on `v*` pushes — YAML-validated, not yet run/published);
+  `README.md`, `Dockerfile`; amd64-only release workflow
+  `.github/workflows/release.yml` (`latest`, `latest-cuda`, `legacy-cuda`, all
+  amd64-only; targets `final`/`cuda-latest`/`cuda-legacy`; semver tags on `v*`
+  pushes — running/published via branch dispatch);
   rollback smoke test `scripts/rollback-smoke.sh` **run on the test box**:
   upstream Python `ghcr.io/mrblomblo/blombooru:latest` booted on a copy of
   the Rust-migrated test library (`GET /` 200,

@@ -211,14 +211,14 @@ journalctl --user -u blombooru-web                 # logs
 ## Images and tags
 
 Release images are built to `ghcr.io/finnynull/blombooru-rs` by
-the multi-arch release workflow in `.github/workflows/release.yml` (builds the
+the release workflow in `.github/workflows/release.yml` (amd64-only; builds the
 `final`, `cuda-latest`, and `cuda-legacy` targets of the shipped `Dockerfile`;
 no build args are used). The workflow has not yet published to GHCR — that
 happens once this tree is the canonical/pushed repo (see `HANDOFF.md`).
 
 | Tag | Architectures | Contents |
 |---|---|---|
-| `latest` | `linux/amd64`, `linux/arm64` | Rust app + ffmpeg (default); boots with no ONNX Runtime library — external HTTP tagger only |
+| `latest` | `linux/amd64` only | Rust app + ffmpeg (default); boots with no ONNX Runtime library - external HTTP tagger only |
 | `latest-cuda` | `linux/amd64` only | `latest` + recent CUDA runtime (`onnxruntime-gpu==1.23.2`, `nvidia-cudnn-cu12==9.24.0.43` + CUDA 12.9 libs) supplying `libonnxruntime` via `LD_LIBRARY_PATH` for built-in local inference |
 | `legacy-cuda` | `linux/amd64` only | `latest` + legacy CUDA runtime (`onnxruntime-gpu==1.22.0`, `nvidia-cudnn-cu12==9.10.2.21` instead) supplying `libonnxruntime` the same way |
 
