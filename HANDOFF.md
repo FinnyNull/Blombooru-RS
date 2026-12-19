@@ -384,9 +384,11 @@ checks) → `cleanuptest.sh`.
   live settings DNS patched to `blombooru-db`/`blombooru-redis`; services
   `blombooru-db/web` active and symlinked in `default.target.wants`; redis
   started manually per shipped unit design. Fixed shipped web unit bug
-  (`After` belongs in `[Unit]`, not `[Container]`) and added the container
-  port env; README appendix matches. Live `/healthz`, media API, admin
-  login all verified after migration and after pulling the published image.
+  (`After` belongs in `[Unit]`, not `[Container]`), added
+  `Requires=blombooru-db.service` so enabling the web service starts
+  PostgreSQL automatically, and added the container port env; README
+  appendix matches. Live `/healthz`, media API, admin login all verified
+  after migration and after pulling the published image.
 - **Live admin password rotated** (stored outside repo at
   `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt`;
   login verified against the Quadlet live stack).

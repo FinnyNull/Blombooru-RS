@@ -13,6 +13,7 @@ Volume=blombooru-data.volume:/app/data
 Volume=blombooru-media.volume:/app/media
 
 [Unit]
+Requires=blombooru-db.service
 After=blombooru-db.service
 
 [Service]

@@ -11,6 +11,14 @@ Runs on **Linux (`amd64`)** with either **Docker Compose** or **Podman +
 Quadlet**. Pick one for your install — switching an existing installation
 between Docker and Podman later is not supported.
 
+> **Already have a Blombooru library?** Point Blombooru-RS at your existing
+> `pgdata`, `data`, and `media` and swap only the `web` image to
+> `ghcr.io/finnynull/blombooru-rs:latest`. That is the whole upgrade. The
+> Rust app reads Python Blombooru's PostgreSQL 17 data, `data/settings.json`,
+> and media directly — existing users/logins, tags, albums, settings, and
+> files work immediately with no conversion, re-upload, or onboarding step.
+> See [Already have a Blombooru library?](#already-have-a-blombooru-library-plug-and-play).
+
 ## What runs
 
 - One Blombooru-RS web container (Rust app, includes ffmpeg)
@@ -27,8 +35,9 @@ between Docker and Podman later is not supported.
 - Port `8000` free on the host (or choose another — see below)
 - Optional, for local AI tagging: an NVIDIA GPU + NVIDIA Container
   Toolkit/CDI support
-- No build step: release images are pulled from
-  `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed)
+- No build step and nothing else to install: release images are pulled from
+  `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed). The
+  image contains the web UI, backend, ffmpeg, and database migrations.
 
 ---
 
@@ -136,9 +145,12 @@ Start the database and web services:
 ```bash
 loginctl enable-linger "$USER"     # keep containers running after logout
 systemctl --user daemon-reload
-systemctl --user enable --now blombooru-db.service blombooru-web.service
+systemctl --user enable --now blombooru-web.service
 journalctl --user -u blombooru-web -f
 ```
+
+The web unit requires `blombooru-db.service`, so PostgreSQL starts
+automatically with the web app.
 
 Copying `blombooru-redis.container` is harmless: it has no `[Install]`
 section and will not start until you start it yourself (see Optional
@@ -166,6 +178,10 @@ The container's internal port stays `8000`; only the host side changes.
 
 If you set the admin values in `.env`, log in with that username and
 password. Otherwise, finish the onboarding page in your browser.
+
+If you pointed Blombooru-RS at an **existing Blombooru library**, onboarding
+is already complete — your existing users, logins, settings, and library are
+used as-is; just log in with your existing account.
 
 After logging in, change the admin password in the admin panel. You can
 remove `BLOMBOORU_ADMIN_PASSWORD` from `.env` once the account exists.
@@ -317,23 +333,31 @@ together. `pgdata` must be from PostgreSQL 17.
 > removes your entire library. Use `docker compose down` (without `-v`) to
 > stop the stack.
 
-## Already have a Blombooru library?
+## Already have a Blombooru library? (plug and play)
 
-There is no data conversion or migration step.
+Blombooru-RS is designed as a drop-in replacement for an existing Blombooru
+installation. Keep your existing **`pgdata`**, **`data`**, and **`media`**
+volumes/folders and point the Rust `web` container at them. There is no data
+conversion, import, or re-upload step — existing PostgreSQL users, settings,
+and media populate the app immediately.
 
 - **Existing Docker Compose install:** stop it with `docker compose down`
   (never `-v`), change only the `web` image in `compose.yml` to
-  `ghcr.io/finnynull/blombooru-rs:latest`, keep `.env` and all volume lines
-  unchanged, then run `docker compose up -d`.
+  `ghcr.io/finnynull/blombooru-rs:latest`, keep `.env`, the project folder,
+  and all volume lines unchanged, then run `docker compose up -d`.
 - **Existing Podman install:** stop the web service, change only `Image=` in
-  the web unit to `ghcr.io/finnynull/blombooru-rs:latest`, run
-  `systemctl --user daemon-reload`, and start it again.
+  the web unit to `ghcr.io/finnynull/blombooru-rs:latest`, keep the same
+  volumes and `.env`, run `systemctl --user daemon-reload`, and start it
+  again. If your units use different data paths, keep mounting the existing
+  `pgdata` at `/var/lib/postgresql/data`, `data` at `/app/data`, and `media`
+  at `/app/media`.
 
-Your PostgreSQL data, `data/settings.json` (including the existing secret
+Your PostgreSQL 17 data, `data/settings.json` (including the existing secret
 key, so existing logins keep working), and media files are reused as-is.
-The Rust app applies only additive database changes; its own migration
-bookkeeping lives in an extra table that Python ignores. Rolling back is the
-reverse image swap on the same engine and volumes.
+The Rust app skips onboarding when users already exist and applies only
+additive database changes; its own migration bookkeeping lives in an extra
+table that Python ignores. Rolling back is the reverse image swap on the
+same engine and volumes.
 
 If your existing install uses **host folders (bind mounts)** instead of named
 volumes, keep mounting those same folders at `/app/media`, `/app/data`, and
@@ -352,6 +376,10 @@ services:
     volumes:
       - /your/host/root/pgdata:/var/lib/postgresql/data
 ```
+
+For Podman, replace the `Volume=` lines in the installed `web`/`db` units
+with those same plain bind mounts and add `SecurityOpt=label=disable` to each
+of those containers.
 
 ## Troubleshooting
 
