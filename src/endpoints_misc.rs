@@ -1,7 +1,6 @@
 //! P1/P2/P3 long-tail endpoints: media children reorder, legacy admin
 //! untracked-file serving, legacy booru/URL import wrappers, and the
-//! remaining Danbooru v2 compatibility surface (see route registrations
-//! reported to the integrator; this module is not wired in `main.rs`).
+//! remaining Danbooru v2 compatibility surface (wired in `main.rs`).
 
 use crate::api::pool as db_pool;
 use crate::auth;

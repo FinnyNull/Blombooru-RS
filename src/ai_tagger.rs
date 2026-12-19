@@ -1460,7 +1460,14 @@ fn build_session_with_providers(
     model_path: &Path,
     providers: &[ort::ep::ExecutionProviderDispatch],
 ) -> Result<ort::session::Session, String> {
-    let builder = ort::session::Session::builder(env).map_err(|e| e.to_string())?;
+    let builder = ort::session::Session::builder(env)
+        .map_err(|e| e.to_string())?
+        // `ort` defaults new session options to auto EP selection
+        // (`MaxEfficiency` -> prefer NPU). ORT 1.22 (the legacy-cuda image)
+        // crashes in that path when no NPU/EP devices are registered, and we
+        // register every provider explicitly below. Disable auto-selection.
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        .unwrap_or_else(|e| e.recover());
     let mut builder = builder
         .with_execution_providers(providers)
         .unwrap_or_else(|e| e.recover())

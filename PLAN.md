@@ -5,10 +5,16 @@ Goal: a Rust reimplementation of Blombooru (Python/FastAPI) that is a
 volumes — `pgdata`, `media`, `data`, `redisdata` — it works with no conversion,
 no re-login, and no re-upload: the user swaps the `web` image and restarts.
 
-**Status (2026-12-19):** P0–P6 code complete locally — `cargo test` 123
-passed, `cargo clippy --all-targets` clean, `cargo fmt` applied. GHCR images
-not yet published (workflow exists; canonical-tree/publish step pending — see
-P6 and HANDOFF.md).
+**Status (2026-12-19):** P0–P6 code complete — `cargo test` 191 passed,
+`cargo clippy --all-targets` clean, `cargo fmt --check` clean. All
+frontend-referenced endpoints implemented (admin/settings/themes, tags/
+implications/search, media relations, Danbooru compat, etc.) plus residual
+swarm fixes (range video, commit implications, embedded EXIF breadth, date
+bounds, AVIF stripped cache, P5 memory/checkpoints/download integrity).
+Public amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda`
+published; live migrated to Quadlet and pulled published digest; Docker
+Engine smoke passed. Final checkpoint release for the endpoint/residual
+swarm runs after this tree update.
 
 ## Scope
 
@@ -354,9 +360,14 @@ System panel:
   routes; `ort` 2.0.0-rc.15 `load-dynamic` + explicit CUDA provider,
   `BLOMBOORU_WD_TAGGER_DEVICE=auto|cuda|cpu` with cuda fail-loud (missing EP
   or no `/dev/nvidia*`); GPU-verified on RTX 4060 with `:test-cuda` (PixAI
-  fp16, `CUDAExecutionProvider`). Residuals: repeated large PixAI inferences
-  can OOM on a 14 GB box; job frame checkpoints/predict-stream hires progress
-  simplified; download hashes not verified; lenient filename model scan kept.)*
+  fp16, `CUDAExecutionProvider`). Residuals addressed: serialized
+  inference/load/unload, CPU arena off on CUDA, thread cap, adaptive batch
+  OOM halving, streamed cleanup, idle unload, on-disk job/stream checkpoints
+  + resume/frame progress/SSE progress, HF metadata size/SHA-256/etag
+  verification + atomic rename, strict snapshot model detection. Remaining:
+  huge repeated PixAI inference can still be memory-heavy on 14 GB boxes;
+  stream cancel stops between items; HF metadata-unreachable fallback uses
+  size/non-empty.)*
   Mechanism spike (§3), external-ready local WD ONNX inference from
   `data/models/` + `custom_models.json`, shipped in both `latest-cuda` and
   `legacy-cuda` images. Each CUDA image needs a real GPU inference smoke test
@@ -374,11 +385,12 @@ System panel:
   rollback smoke test `scripts/rollback-smoke.sh` **run on the test box**:
   upstream Python `ghcr.io/mrblomblo/blombooru:latest` booted on a copy of
   the Rust-migrated test library (`GET /` 200,
-  `GET /api/media/?limit=1` 200), live stack untouched. Docs-only checks:
-  range video serving is implemented in `batch_share::serve_with_range`
-  (single range, suffix/open-ended, `206` + `Content-Range` /
-  `Accept-Ranges`, chunked-video caps — code inspection only, not live
-  range-tested); **login rate limiting implemented** upstream-style in
+  `GET /api/media/?limit=1` 200), live stack untouched. **Range video serving
+  fixed + live-tested** (`serve_media_range` in `api.rs`/`batch_share.rs`;
+  shared + authenticated media `Range`, suffix/open-ended, 416 with
+  `Content-Range: bytes */len` for unsatisfiable/reversed/`-0`, 206 chunked
+  video, streamed range bodies, `Content-Length`; E2E passed on isolated
+  copy; multi-range serves first range only); **login rate limiting implemented** upstream-style in
   `src/login_rate_limiter.rs` (per-IP, 5 failures → 15-min ban, window
   anchored at first failure, success clears, `BLOMBOORU_TRUSTED_PROXIES` XFF
   parsing, 429 + remaining-attempts 401 details; E2E verified on test copy);

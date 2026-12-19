@@ -103,12 +103,12 @@ checks) → `cleanuptest.sh`.
 
 ## Repo state
 
-- Windows working copy: `C:\Users\Finny\Documents\blombooru-rs` (no git repo
-  initialized in this tree; nothing from this tree committed/pushed). Note:
-  a remote `github.com/FinnyNull/Blombooru-rs` repo **does** exist, but it
-  holds a divergent Containerfile-based tree (`-gpu` tags, its own
-  ci/release workflows) — it is not this tree's history. Deciding which
-  tree is canonical (and syncing) is required before anything is published.
+- Windows working copy: `C:\Users\Finny\Documents\blombooru-rs` (no `.git`
+  in this tree). This tree is pushed to branch `storage-port` of
+  `github.com/FinnyNull/Blombooru-rs`; remote `main` is a divergent
+  Containerfile-based tree (`-gpu` tags, own ci/release workflows) and was
+  left untouched. Images are built/published amd64-only from the
+  `storage-port` workflow.
 - Stack: Axum + sqlx (raw SQL) + MiniJinja rendering **upstream templates
   verbatim**; upstream `web/static` + `web/templates` vendored unchanged.
   Deps include: `zip`, `tar`, `flate2`, `reqwest` (rustls+socks+cookies+
@@ -119,10 +119,12 @@ checks) → `cleanuptest.sh`.
   updated. `README.md` is user-facing install docs.
 - Language/runtime: **Rust** (existing stack; no new deps without stating why).
   Test/lint: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
-- Last verified state: **`cargo test` 123 passed, `cargo clippy
-  --all-targets` clean, `cargo fmt` applied** (includes `ai_metadata`,
-  `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter tests),
-  deployed live on :18080 and smoke-tested read-only; test containers cleaned.
+- Last verified state: **`cargo test` 191 passed, `cargo clippy
+  --all-targets` clean, `cargo fmt --check` clean** (includes `ai_metadata`,
+  `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter, all new
+  endpoint modules, range parsing/serving, residual fixes). Test copy E2E
+  for new endpoints/range-video passed and was cleaned; latest code is being
+  published through the amd64-only release workflow and pulled to live.
 
 ### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
 
@@ -278,6 +280,69 @@ checks) → `cleanuptest.sh`.
   dates, name-aware implications, defaults, truthiness, XMP hardening);
   embedded-metadata E2E + sidecar e2e passed.
 
+## Endpoint audit + non-blocking residuals swarm (implemented + tested)
+
+- **Endpoint audit:** Rust 194 vs upstream 259 method+path routes initially;
+  31 frontend-called endpoints were missing (P0/P1). Implemented in three
+  new modules wired in `main.rs`:
+  - `src/endpoints_admin.rs`: PATCH/POST `/api/admin/settings` (unmask
+    `***`, unknown keys/secret_key preservation, bg sanitize), custom-bg
+    upload, custom-themes CRUD/import/export, near-duplicates PUT,
+    test-redis/test-shared/shared-tags status+sync+reconnect, system
+    update check/perform (perform returns explicit unsupported 400 instead
+    of mutating git/pip), acknowledgements, legacy untracked helpers
+    (wired from `endpoints_misc` instead).
+  - `src/endpoints_tags.rs`: tag POST, PATCH/DELETE id/name routes with
+    upstream query params, batch-validate, batch-resolve-combined,
+    tag-implications CRUD/expand/simulate-apply-all/backfill-implied-tags,
+    search random/syntax-guide, related/search-related tags,
+    preview-description.
+  - `src/endpoints_misc.rs`: media children reorder PUT/DELETE, legacy
+    admin untracked-file info/file, legacy booru-import fetch/download/
+    proxy-image + url-import/import, full Danbooru compatibility surface
+    (users/artists/pools/profile/autocomplete/related_tag/counts/explore
+    + empty stubs; `.json` suffix handled by existing `/posts/{id}` style
+    handlers), etc.
+  - E2E verified on throwaway test copy: settings PATCH persistence/secret
+    preservation, tag id ops with query params, implication CRUD/expand/
+    jobs, themes create/export/update/delete/import, near-dup, ack, bg
+    upload, search/tags related, preview-description, Danbooru routes,
+    video range (see below).
+- **Endpoint audit after fixes (re-run):** Rust **256 distinct routes** vs
+  upstream **259** (253 exact-common, 13 page GETs common); the only 6
+  strict misses are `.json`-suffix aliases handled by capture+strip in
+  `/posts/{id}`, `/users/{id}`, `/artists/{id}`, `/pools/{id}`,
+  `/wiki_pages/{name}`. **Frontend-called endpoints missing: 0** (all 31
+  formerly missing now covered). No route-registration conflicts; minor
+  P3 cosmetics documented (trailing-slash redirects absent, unencoded slash
+  tag names only).
+- **Range-request video fixed + live-tested on isolated throwaway stack:**
+  `api::media_file` now streams via `batch_share::serve_media_range`
+  honoring `Range`/`?chunked=true`; shared endpoint fixed reversed-range
+  panic (checked range parsing/streaming), 416 + `Content-Range: bytes */len`
+  for unsatisfiable/`-0`/reversed ranges, invalid syntax ignored 200,
+  `Content-Length` on full responses, range body streamed (no giant
+  allocation). E2E: shared/media full, `0-99`, suffix, open-ended,
+  clamped, 416, invalid, chunked, download all pass; live leftover cleanup
+  confirmed. Multi-range still serves first range only (no multipart).
+- **Parity residuals fixed:** commit-time implication expansion now
+  pattern/new-name aware in two-phase upstream algorithm; embedded metadata
+  now handles JPEG Extended XMP, AVIF/HEIF `Exif`/`mime` via meta/iinf/iloc,
+  JXL boxes + complete XMP, GIF XMP; automatic dates bounded via
+  `parse_candidate_ts` (explicit `parse_ts` alias; write PATCH custom date
+  explicit semantics); AVIF/HEIC/JXL/TIFF stripped-cache targets now
+  transcode to `.webp` with magic validation/migration and matching MIME.
+- **P5 residual improvements:** serialized inference/load/unload, CPU arena
+  off on CUDA, thread cap, adaptive batch doubling/halving on OOM, streamed
+  input/output cleanup, idle unload; on-disk checkpoints (NPZ local/JSON
+  external) + resume + frames_done/total + interrupted scan; SSE
+  predict-stream with heartbeat/frame_progress/upfront errors; HF metadata
+  size/SHA-256/etag verification + atomic rename + tmp cleanup; strict
+  snapshot/repo-scoped `is_downloaded`. Note: GPU re-verification after
+  these changes pending on published `latest-cuda`; repeated huge PixAI
+  inference can still be memory-heavy on the 14 GB box; cancelling a stream
+  mid-file still stops between items.
+
 ## Completed deployment / ops (final)
 
 - **Multi-arch / release publication:** pushed this tree to branch
@@ -308,19 +373,23 @@ checks) → `cleanuptest.sh`.
 
 ## Remaining after this slice
 
-- **P5 residuals:** repeated large PixAI inferences can OOM on the 14 GB
-  box; job frame checkpoints/predict-stream hires progress simplified;
-  download hashes not verified; lenient filename model scan kept.
-- **Parity residuals:** commit-time implication expansion ID-only for
-  pattern-only implications (preview `pre_implied` carries names); JPEG
-  Extended XMP/AVIF/JXL/GIF embedded EXIF not covered; `parse_ts`
-  explicit/unbounded (bounds in `resolve_date`); AVIF stripped-cache path
-  re-encodes via default PNG arm (extension/mime mismatch quirk).
-- **Range-request video** only code-inspected (`serve_with_range`), not
-  live-tested.
+- **P5 residuals:** repeated huge PixAI inference can still be memory-heavy on
+  the 14 GB box (mitigations above); GPU re-verification after residual
+  changes pending on published `latest-cuda`; cancelling a stream mid-file
+  still stops between media items; HF metadata-unreachable fallback uses
+  size/non-empty when no etag/hash.
+- **Parity residuals:** GIF EXIF has no standard slot and codestream-only
+  JXL EXIF sits behind frame data (both documented, not parsed); multi-range
+  HTTP serves first range only; `url_import` internal booru timestamps use
+  explicit parser but all owned consumers re-bound; endpoint deviations
+  documented in-code (e.g. update perform unsupported 400, markdown/CSS
+  renderer subsets, shared-tags schema must pre-exist, simulate/backfill
+  progress bars not updated since `patch_job` private).
 - **Remote `main` branch:** canonical repo decision still open (work is on
   `storage-port`; images publish from that branch workflow).
 - **Arm64 images:** not built or published (explicit user instruction).
+- **AVIF stripped-cache transcode -> WebP** not exercised on Windows host
+  (Linux-only decode); target/magic/migration tests pass.
 - Known correct 404: `/api/admin/custom-background/file` on live (settings
   reference a PNG not present in `data/custom_backgrounds/`).
 
