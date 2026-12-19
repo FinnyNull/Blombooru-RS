@@ -1,0 +1,1103 @@
+{% from "components/icons.html" import select_arrow_icon, reset_icon, upload_icon %}
+<!-- Settings Section -->
+<div id="settings-section">
+    <div class="surface p-2 sm:p-6 border mb-4">
+        <h2 class="text-base font-bold mb-4 pb-3 border-b">{{ t('common.settings') }}</h2>
+
+        <form id="settings-form">
+            <div class="space-y-4 mb-4">
+                <!-- Row 1: App Name + Items Per Page -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.app_name') }}
+                        </label>
+                        <input type="text" id="app-name" name="app_name"
+                            class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.items_per_page') }}
+                        </label>
+                        <input type="number" id="items-per-page" name="items_per_page" min="20" max="200"
+                            class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary">
+                    </div>
+                </div>
+
+                <!-- Row 2: Theme + Language -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.theme') }}
+                        </label>
+                        <div id="theme-select" class="custom-select" data-value="">
+                            <button
+                                class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                type="button">
+                                <span class="custom-select-value text">
+                                    {{ t('admin.settings.loading_themes') }}
+                                </span>
+                                {{ select_arrow_icon(size=12) }}
+                            </button>
+                            <div
+                                class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                            </div>
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.language') }}
+                        </label>
+                        <div id="language-select" class="custom-select" data-value="{{ current_language() }}">
+                            <button
+                                class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                type="button">
+                                <span class="custom-select-value text">
+                                    {{ t('common.loading') }}
+                                </span>
+                                {{ select_arrow_icon(size=12) }}
+                            </button>
+                            <div
+                                class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Row 3: Default Sort + Order | Popular Tags Mode + Limit -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.default_sort') }}
+                        </label>
+                        <div class="grid grid-cols-2 gap-2">
+                            <div id="default-sort" class="custom-select w-full" data-value="uploaded_at">
+                                <button
+                                    class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    type="button">
+                                    <span class="custom-select-value text">
+                                        {{ t('admin.settings.upload_date') }}
+                                    </span>
+                                    {{ select_arrow_icon(size=12) }}
+                                </button>
+                                <div
+                                    class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="uploaded_at">{{ t('admin.settings.upload_date') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="custom_date">{{ t('gallery.sort_custom_date') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="filename">{{ t('admin.settings.file_name') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="file_size">{{ t('admin.settings.file_size') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="file_type">{{ t('admin.settings.file_type') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="tag_count">{{ t('gallery.sort_tag_count') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="random">{{ t('gallery.sort_random') }}</div>
+                                </div>
+                            </div>
+                            <div id="default-order" class="custom-select w-full" data-value="desc">
+                                <button
+                                    class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    type="button">
+                                    <span class="custom-select-value text">
+                                        {{ t('admin.settings.descending') }}
+                                    </span>
+                                    {{ select_arrow_icon(size=12) }}
+                                </button>
+                                <div
+                                    class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="desc">{{ t('admin.settings.descending') }}</div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="asc">{{ t('admin.settings.ascending') }}</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.popular_tags_settings') }}
+                        </label>
+                        <div class="grid grid-cols-2 gap-2">
+                            <div id="popular-tags-mode" class="custom-select w-full" data-value="current_page">
+                                <button
+                                    class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    type="button">
+                                    <span class="custom-select-value text">
+                                        {{ t('admin.settings.popular_tags_mode_page') }}
+                                    </span>
+                                    {{ select_arrow_icon(size=12) }}
+                                </button>
+                                <div
+                                    class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="current_page">
+                                        {{ t('admin.settings.popular_tags_mode_page') }}
+                                    </div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="search_related">
+                                        {{ t('admin.settings.popular_tags_mode_related') }}
+                                    </div>
+                                </div>
+                            </div>
+                            <input type="number" id="popular-tags-limit" name="popular_tags_limit" min="1" max="100"
+                                value="20" title="{{ t('admin.settings.popular_tags_limit') }}"
+                                placeholder="{{ t('admin.settings.popular_tags_limit') }}"
+                                class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Row 4: External Share URL -->
+                <div>
+                    <label class="block text-xs font-bold mb-2">
+                        {{ t('admin.settings.external_share_url') }}
+                    </label>
+                    <input type="url" id="external-share-url" name="external_share_url"
+                        placeholder="https://example.com"
+                        class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary">
+                    <p class="text-xs text-secondary opacity-70 mt-1 ml-1">
+                        {{ t('admin.settings.external_share_url_hint') }}
+                    </p>
+                </div>
+
+                <!-- Row 5: Security + Sidebar Filter -->
+                <div class="space-y-4">
+                    <!-- Security -->
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.security') }}
+                        </label>
+                        <div class="bg p-4 border h-full">
+                            <div>
+                                <label class="flex items-center gap-2 cursor-pointer">
+                                    <input type="checkbox" id="require-auth" name="require_auth"
+                                        class="w-4 h-4 accent-primary">
+                                    <span class="text-xs font-bold">
+                                        {{ t('admin.settings.require_auth') }}
+                                    </span>
+                                </label>
+                                <p class="text-xs text-secondary opacity-70 ml-6">
+                                    {{ t('admin.settings.require_auth_hint') }}
+                                </p>
+                            </div>
+                            <div class="border-t mt-3 pt-3">
+                                <label class="flex items-center gap-2 cursor-pointer">
+                                    <input type="checkbox" id="blur-explicit-thumbnails" name="blur_explicit_thumbnails"
+                                        class="w-4 h-4 accent-primary">
+                                    <span class="text-xs font-bold">
+                                        {{ t('admin.settings.blur_explicit_thumbnails') }}
+                                    </span>
+                                </label>
+                                <p class="text-xs text-secondary opacity-70 ml-6">
+                                    {{ t('admin.settings.blur_explicit_thumbnails_hint') }}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Sidebar Filter -->
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.sidebar_filter') }}
+                        </label>
+                        <div class="bg p-4 border h-full flex flex-col gap-3">
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('admin.settings.sidebar_filter_mode') }}
+                                </label>
+                                <div id="sidebar-filter-mode" class="custom-select w-full" data-value="rating">
+                                    <button
+                                        class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                        type="button">
+                                        <span class="custom-select-value text">
+                                            {{ t('admin.settings.sidebar_mode_rating') }}
+                                        </span>
+                                        {{ select_arrow_icon(size=12) }}
+                                    </button>
+                                    <div
+                                        class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                        <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                            data-value="rating">
+                                            {{ t('admin.settings.sidebar_mode_rating') }}
+                                        </div>
+                                        <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                            data-value="custom">
+                                            {{ t('common.custom_buttons') }}
+                                        </div>
+                                        <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                            data-value="both">
+                                            {{ t('admin.settings.sidebar_mode_both') }}
+                                        </div>
+                                        <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                            data-value="off">
+                                            {{ t('admin.settings.sidebar_mode_off') }}
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="custom-buttons-container" style="display: none;">
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.custom_buttons') }}
+                                </label>
+                                <p class="text-xs text-secondary opacity-70 mb-2">
+                                    {{ t('admin.settings.custom_buttons_hint') }}
+                                </p>
+                                <div id="custom-buttons-list" class="space-y-2 mb-2 relative"></div>
+                                <button type="button" id="add-custom-button-btn"
+                                    class="btn-primary w-full px-3 py-2 cursor-pointer">
+                                    {{ t('admin.settings.add_button') }}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="border-t mt-4 pt-4">
+                <button type="submit" class="btn-primary cursor-pointer">
+                    {{ t('admin.settings.save_settings') }}
+                </button>
+            </div>
+        </form>
+    </div>
+
+    <!-- Theming Section -->
+    <div id="theming-section" class="surface p-2 sm:p-6 border mb-4">
+        <h2 class="text-base font-bold mb-4 pb-3 border-b">{{ t('admin.theming.title') }}</h2>
+
+        <!-- Custom Background Form -->
+        <form id="custom-bg-form" class="mb-6">
+            <label class="block text-xs font-bold mb-2">
+                {{ t('admin.settings.custom_background.title') }}
+            </label>
+            <div class="bg p-4 border">
+                <div>
+                    <label class="flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" id="custom-bg-enabled" class="accent-primary w-4 h-4">
+                        <span class="text-xs font-bold">
+                            {{ t('admin.settings.custom_background.enable') }}
+                        </span>
+                    </label>
+                    <p class="text-xs text-secondary opacity-70 ml-6">
+                        {{ t('admin.settings.custom_background.description') }}
+                    </p>
+                </div>
+
+                <div id="custom-bg-options" class="space-y-4 mt-4" style="display: none;">
+                    <!-- Media preview and selection -->
+                    <div class="flex items-center gap-4">
+                        <div id="custom-bg-preview"
+                            class="w-16 h-16 border bg flex items-center justify-center overflow-hidden flex-shrink-0 transition-colors">
+                            <span id="custom-bg-preview-text" class="text-xs text-secondary text-center px-1">
+                                {{ t('admin.settings.custom_background.no_media_selected') }}
+                            </span>
+                            <img id="custom-bg-preview-img" class="w-full h-full object-cover" style="display: none;"
+                                alt="">
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" id="custom-bg-select-btn"
+                                class="btn-primary px-3 py-1.5 text-xs cursor-pointer">
+                                {{ t('admin.settings.custom_background.select_media') }}
+                            </button>
+                            <button type="button" id="custom-bg-upload-btn"
+                                class="btn px-3 py-1.5 text-xs cursor-pointer">
+                                {{ t('nav.upload') }}
+                            </button>
+                            <input type="file" id="custom-bg-upload-input" name="custom_background_file" class="sr-only"
+                                accept="image/jpeg,image/png,image/webp,image/gif,image/avif,.jpg,.jpeg,.png,.webp,.gif,.avif,.bmp,.tif,.tiff,.heic,.heif,.jxl"
+                                aria-label="{{ t('nav.upload') }}">
+                            <button type="button" id="custom-bg-remove-btn"
+                                class="btn-danger px-3 py-1.5 text-xs cursor-pointer" style="display: none;">
+                                {{ t('admin.settings.custom_background.remove_media') }}
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Fit mode -->
+                    <div>
+                        <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                            {{ t('admin.settings.custom_background.fit_mode') }}
+                        </label>
+                        <div id="custom-bg-size" class="custom-select w-full sm:w-1/2" data-value="cover">
+                            <button
+                                class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                type="button">
+                                <span class="custom-select-value text">
+                                    {{ t('admin.settings.custom_background.fit_cover') }}
+                                </span>
+                                {{ select_arrow_icon(size=12) }}
+                            </button>
+                            <div
+                                class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                    data-value="cover">
+                                    {{ t('admin.settings.custom_background.fit_cover') }}
+                                </div>
+                                <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                    data-value="contain">
+                                    {{ t('admin.settings.custom_background.fit_contain') }}
+                                </div>
+                                <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                    data-value="tile">
+                                    {{ t('admin.settings.custom_background.fit_tile') }}
+                                </div>
+                                <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                    data-value="auto">
+                                    {{ t('admin.settings.custom_background.fit_auto') }}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Filter sliders -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.opacity') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-opacity" min="0" max="100" value="30" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*" id="custom-bg-opacity-val"
+                                        value="30"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.blur') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-blur" min="0" max="50" value="0" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*" id="custom-bg-blur-val"
+                                        value="0"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">px</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.brightness') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-brightness" min="0" max="200" value="100" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*"
+                                        id="custom-bg-brightness-val" value="100"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.saturation') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-saturation" min="0" max="200" value="100" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*"
+                                        id="custom-bg-saturation-val" value="100"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.contrast') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-contrast" min="0" max="200" value="100" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*" id="custom-bg-contrast-val"
+                                        value="100"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.zoom') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-zoom" min="10" max="500" value="100" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*" id="custom-bg-zoom-val"
+                                        value="100"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Position sliders -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.position_x') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-position-x" min="0" max="100" value="50" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*"
+                                        id="custom-bg-position-x-val" value="50"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_background.position_y') }}
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <input type="range" id="custom-bg-position-y" min="0" max="100" value="50" step="1"
+                                    class="flex-1 accent-primary">
+                                <div
+                                    class="flex items-center bg border text-xs hover:border-primary transition-colors focus-within:border-primary w-14">
+                                    <input type="text" inputmode="numeric" pattern="[0-9]*"
+                                        id="custom-bg-position-y-val" value="50"
+                                        class="w-full min-w-0 bg-transparent py-1 text-right focus:outline-none border-none">
+                                    <span class="text-xs text-secondary pr-2 ml-1 select-none">%</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="border-t pt-3">
+                        <button type="submit" class="btn-primary cursor-pointer">
+                            {{ t('admin.theming.save_background') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </form>
+
+        <!-- Custom Themes -->
+        <div>
+            <label class="block text-xs font-bold mb-2">
+                {{ t('admin.settings.custom_themes.title') }}
+            </label>
+            <div class="bg p-4 border">
+                <p class="text-xs text-secondary opacity-70 mb-4">
+                    {{ t('admin.settings.custom_themes.description') }}
+                </p>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <!-- Left: form -->
+                    <div id="custom-theme-form" class="space-y-3">
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_themes.theme_name') }}
+                            </label>
+                            <input type="text" id="custom-theme-name"
+                                class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                placeholder="{{ t('admin.settings.custom_themes.theme_name_placeholder') }}">
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_themes.is_dark') }}
+                            </label>
+                            <div id="custom-theme-is-dark" class="custom-select" data-value="true">
+                                <button
+                                    class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    type="button">
+                                    <span class="custom-select-value text">
+                                        {{ t('admin.settings.custom_themes.type_dark') }}
+                                    </span>
+                                    {{ select_arrow_icon(size=12) }}
+                                </button>
+                                <div
+                                    class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs selected"
+                                        data-value="true">
+                                        {{ t('admin.settings.custom_themes.type_dark') }}
+                                    </div>
+                                    <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs"
+                                        data-value="false">
+                                        {{ t('admin.settings.custom_themes.type_light') }}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_themes.backup_theme') }}
+                            </label>
+                            <div id="custom-theme-backup" class="custom-select" data-value="default_dark">
+                                <button
+                                    class="custom-select-trigger w-full flex items-center justify-between gap-3 px-3 py-2 bg border text-xs cursor-pointer focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    type="button">
+                                    <span class="custom-select-value text">Default Dark</span>
+                                    {{ select_arrow_icon(size=12) }}
+                                </button>
+                                <div
+                                    class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg">
+                                    <!-- Populated by JS -->
+                                </div>
+                            </div>
+                            <p class="text-[10px] opacity-50 mt-1">
+                                {{ t('admin.settings.custom_themes.backup_theme_hint') }}
+                            </p>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                {{ t('admin.settings.custom_themes.css_content') }}
+                            </label>
+                            <textarea id="custom-theme-css" rows="12"
+                                class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary font-mono resize-y"
+                                placeholder="{{ t('admin.settings.custom_themes.css_placeholder') }}">:root {
+  --primary-color: 
+  --primary-hover: color-mix(in srgb, var(--primary-color) 70%, var(--background));
+  --background: 
+  --surface: 
+  --surface-hover: color-mix(in srgb, var(--surface) 85%, white);
+  --surface-light: 
+  --surface-light-hover: color-mix(in srgb, var(--surface-light) 85%, white);
+  --text: 
+  --text-secondary: 
+  --text-tertiary: 
+  --tag-text: 
+  --primary-text: 
+  --border: 
+
+  --white: 
+  --black: 
+  --green: 
+  --orange: 
+  --red: 
+  --blue: 
+
+  --tag-artist: 
+  --tag-character: 
+  --tag-copyright: 
+  --tag-general: 
+  --tag-meta: 
+}</textarea>
+                        </div>
+
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" id="custom-theme-add-btn"
+                                class="btn-primary text-xs px-4 py-2 cursor-pointer">
+                                {{ t('admin.settings.custom_themes.add_theme') }}
+                            </button>
+                            <button type="button" id="custom-theme-import-bundle-btn"
+                                class="btn text-xs px-4 py-2 cursor-pointer">
+                                {{ t('admin.settings.custom_themes.import_bundle') }}
+                            </button>
+                            <button type="button" id="custom-theme-import-css-btn"
+                                class="btn text-xs px-4 py-2 cursor-pointer">
+                                {{ t('admin.settings.custom_themes.import_css') }}
+                            </button>
+                            <button type="button" id="custom-theme-cancel-btn"
+                                class="btn text-xs px-4 py-2 cursor-pointer" style="display:none">
+                                {{ t('common.cancel') }}
+                            </button>
+                            <input type="file" id="custom-theme-file-bundle" accept=".blombooru-theme,.zip"
+                                data-unsaved-ignore="true" class="hidden">
+                            <input type="file" id="custom-theme-file-css" accept=".css,text/css"
+                                data-unsaved-ignore="true" class="hidden">
+                        </div>
+                    </div>
+
+                    <!-- Right: installed themes table -->
+                    <div>
+                        <h3 class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                            {{ t('admin.settings.custom_themes.installed_themes') }}
+                        </h3>
+                        <div class="overflow-x-auto max-h-80 overflow-y-auto border">
+                            <table id="custom-themes-table" class="bg w-full text-left border-collapse">
+                                <thead class="border-b">
+                                    <tr class="text-secondary text-xs">
+                                        <th class="sticky top-0 z-10 bg p-2 font-medium">
+                                            {{ t('admin.settings.custom_themes.theme_name') }}
+                                        </th>
+                                        <th class="sticky top-0 z-10 bg p-2 font-medium">
+                                            {{ t('admin.settings.custom_themes.is_dark') }}
+                                        </th>
+                                        <th class="sticky top-0 z-10 bg p-2 font-medium text-right whitespace-nowrap">
+                                            {{ t('admin.settings.booru_config.action') }}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody id="custom-themes-tbody">
+                                    <!-- Populated by JS -->
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Booru Configuration Section -->
+    <div id="booru-config-section" class="surface p-2 sm:p-6 border mb-4">
+        <h2 class="text-base font-bold mb-4 pb-3 border-b">{{ t('admin.settings.booru_config.title') }}</h2>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <!-- Config Form -->
+            <div>
+                <form id="booru-config-form" class="space-y-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.booru_config.domain') }}
+                        </label>
+                        <input type="text" name="domain" placeholder="safebooru.org"
+                            class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors">
+                        <p class="text-[10px] text-secondary mt-1">
+                            {{ t('admin.settings.booru_config.domain_hint') }}
+                        </p>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.booru_config.username') }}
+                        </label>
+                        <input type="text" name="username" placeholder="123456"
+                            class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-2">
+                            {{ t('admin.settings.booru_config.api_key') }}
+                        </label>
+                        <input type="text" name="api_key" placeholder="1234567890abcdef1234567890abcdef"
+                            class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors">
+                        <p class="text-[10px] text-secondary mt-1">
+                            {{ t('admin.settings.booru_config.api_key_hint') }}
+                        </p>
+                    </div>
+                    <div class="mt-4">
+                        <button type="submit" class="btn-primary cursor-pointer">
+                            {{ t('common.save') }}
+                        </button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Config List -->
+            <div>
+                <h3 class="text-sm font-bold mb-1">
+                    {{ t('admin.settings.booru_config.configured_sites') }}
+                </h3>
+                <div class="overflow-x-auto max-h-60 overflow-y-auto border">
+                    <table id="booru-config-table" class="bg w-full text-left border-collapse">
+                        <thead class="border-b">
+                            <tr class="text-secondary text-xs">
+                                <th class="sticky top-0 z-10 p-2 font-medium">
+                                    {{ t('admin.settings.booru_config.domain') }}
+                                </th>
+                                <th class="sticky top-0 z-10 p-2 font-medium">
+                                    {{ t('admin.settings.booru_config.username') }}
+                                </th>
+                                <th class="sticky top-0 z-10 p-2 font-medium">
+                                    {{ t('admin.settings.booru_config.key') }}
+                                </th>
+                                <th class="sticky top-0 z-10 p-2 font-medium text-right whitespace-nowrap">
+                                    {{ t('admin.settings.booru_config.action') }}
+                                </th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <!-- Populated by JS -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- API Access Section -->
+    <div class="surface p-2 sm:p-6 border mb-4">
+        <h2 class="text-base font-bold mb-4 pb-3 border-b">{{ t('admin.api_access.title') }}</h2>
+
+        <p class="text-xs text-secondary mb-4">
+            {{ t('admin.api_access.description') }}
+        </p>
+
+        <div class="mb-4">
+            <button id="generate-api-key-btn" class="btn-primary cursor-pointer">
+                {{ t('admin.api_access.generate_key') }}
+            </button>
+
+            <div id="new-api-key-display" style="display: none;" class="mt-4 p-4 border border-primary bg bg-opacity-5">
+                <div class="flex items-center justify-between mb-2">
+                    <span class="text-xs font-bold uppercase tracking-wider text">
+                        {{ t('admin.api_access.new_api_key') }}
+                    </span>
+                    <span class="text-[10px] bg-danger tag-text px-1.5 py-0.5 font-bold">
+                        {{ t('admin.api_access.shown_once') }}
+                    </span>
+                </div>
+                <div class="flex gap-2">
+                    <input type="text" id="new-api-key-value"
+                        class="w-full surface px-3 py-2 border text-xs font-mono hover:border-primary transition-colors focus:outline-none focus:border-primary"
+                        readonly>
+                    <button id="copy-api-key-btn" class="btn-primary whitespace-nowrap cursor-pointer">
+                        {{ t('admin.api_access.copy_key') }}
+                    </button>
+                </div>
+                <p class="text-[10px] mt-2 opacity-70 italic font-bold">
+                    {{ t('admin.api_access.store_securely') }}
+                </p>
+            </div>
+        </div>
+
+        <div id="api-keys-container">
+            <h3 class="text-sm font-bold mb-3">{{ t('admin.api_access.active_keys') }}</h3>
+            <div id="api-keys-list" class="border max-h-66 overflow-y-auto">
+                <!-- Keys will be populated here as rows -->
+                <div class="bg p-4 text-center text-xs text-secondary">
+                    {{ t('admin.api_access.loading_keys') }}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Backend Section -->
+    <div id="backend-section" class="surface p-2 sm:p-6 border mb-4">
+        <h2 class="text-base font-bold mb-4 pb-3 border-b">{{ t('admin.backend.title') }}</h2>
+
+        <form id="backend-settings-form" class="space-y-4 mb-4">
+            <!-- Caching -->
+            <div>
+                <label class="block text-xs font-bold mb-2">{{ t('admin.caching.title') }}</label>
+                <div class="bg p-4 border h-full">
+                    <label class="flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" id="redis-enabled" name="redis_enabled" class="w-4 h-4 accent-primary">
+                        <span class="text-xs font-bold">{{ t('admin.caching.enable_redis') }}</span>
+                    </label>
+
+                    <div id="redis-settings-container" class="mt-4" style="display: none;">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.host') }}
+                                </label>
+                                <input type="text" id="redis-host"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="redis">
+                            </div>
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.port') }}
+                                </label>
+                                <input type="number" id="redis-port"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="6379">
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('admin.caching.db_index') }}
+                                </label>
+                                <input type="number" id="redis-db"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="0">
+                            </div>
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.password') }}
+                                </label>
+                                <input type="password" id="redis-password"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="{{ t('common.password_placeholder') }}">
+                            </div>
+                        </div>
+                        <button type="button" id="test-redis-btn" class="btn-primary w-full cursor-pointer">
+                            {{ t('common.test_connection') }}
+                        </button>
+                        <div id="redis-test-result" class="mt-2 text-xs" style="display: none;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Shared Tags -->
+            <div>
+                <label class="block text-xs font-bold mb-2">{{ t('admin.shared_tags.title') }}</label>
+                <div class="bg p-4 border h-full">
+                    <label class="flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" id="shared-tags-enabled" name="shared_tags_enabled"
+                            class="w-4 h-4 accent-primary">
+                        <span class="text-xs font-bold">{{ t('admin.shared_tags.enable') }}</span>
+                    </label>
+                    <p class="text-xs text-secondary opacity-70 ml-6">
+                        {{ t('admin.shared_tags.description') }}
+                    </p>
+
+                    <div id="shared-tags-settings-container" class="mt-4" style="display: none;">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.host') }}
+                                </label>
+                                <input type="text" id="shared-tags-host"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="shared-tag-db">
+                            </div>
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.port') }}
+                                </label>
+                                <input type="number" id="shared-tags-port"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="5432">
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.database') }}
+                                </label>
+                                <input type="text" id="shared-tags-name"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="shared_tags">
+                            </div>
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.username') }}
+                                </label>
+                                <input type="text" id="shared-tags-user"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="postgres">
+                            </div>
+                            <div>
+                                <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">
+                                    {{ t('common.password') }}
+                                </label>
+                                <input type="password" id="shared-tags-password"
+                                    class="w-full bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    placeholder="{{ t('common.password_placeholder') }}">
+                            </div>
+                        </div>
+                        <div class="flex gap-2 mb-2">
+                            <button type="button" id="test-shared-tags-btn" class="btn-primary flex-1 cursor-pointer">
+                                {{ t('common.test_connection') }}
+                            </button>
+                            <button type="button" id="sync-shared-tags-btn" class="btn-dark flex-1 cursor-pointer"
+                                style="display: none;">
+                                {{ t('admin.shared_tags.sync_now') }}
+                            </button>
+                        </div>
+                        <div id="shared-tags-test-result" class="mt-2 text-xs" style="display: none;">
+                        </div>
+                        <div id="shared-tags-status" class="mt-3 p-3 surface border text-xs" style="display: none;">
+                            <div class="flex items-center justify-between">
+                                <span id="shared-tags-connection-status"></span>
+                                <span id="shared-tags-counts"></span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Similarity Index Weights -->
+            <div>
+                <label class="block text-xs font-bold mb-2">{{ t('admin.similarity.title') }}</label>
+                <div class="bg p-4 border">
+                    <p class="text-xs text-secondary opacity-70 mb-3">
+                        {{ t('admin.similarity.description') }}
+                    </p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+                        {% set categories = [
+                        ('artist', 'common.tag_category_artist', '5'),
+                        ('character', 'common.tag_category_character', '4'),
+                        ('general', 'common.tag_category_general', '1'),
+                        ('copyright', 'common.tag_category_copyright', '0.5'),
+                        ('meta', 'common.tag_category_meta', '0.05'),
+                        ] %}
+                        {% for cat, label_key, default in categories %}
+                        <div>
+                            <label class="block text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70"
+                                for="sim-weight-{{ cat }}">
+                                {{ t(label_key) }}
+                            </label>
+                            <div class="flex gap-2">
+                                <input type="number" id="sim-weight-{{ cat }}" data-sim-default="{{ default }}" min="0"
+                                    max="99.99" step="0.05" placeholder="{{ default }}"
+                                    class="w-full flex-1 min-w-0 bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                                    value="{{ default }}">
+                                <button type="button"
+                                    onclick="document.getElementById('sim-weight-{{ cat }}').value = document.getElementById('sim-weight-{{ cat }}').dataset.simDefault"
+                                    title="{{ t('admin.similarity.reset') }}"
+                                    class="btn-dark p-2 text-xs text-secondary flex items-center justify-center hover:border-primary transition-colors shrink-0 cursor-pointer">
+                                    {{ reset_icon(size=14) }}
+                                </button>
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                </div>
+            </div>
+
+            <!-- Outbound External Media Importer Proxy -->
+            <div>
+                <label class="block text-xs font-bold mb-2">{{ t('admin.settings.booru_config.proxy_title') }}</label>
+                <div class="bg p-4 border">
+                    <p class="text-xs text-secondary opacity-70 mb-3">{{ t('admin.settings.booru_config.proxy_hint') }}
+                    </p>
+                    <div class="flex flex-col sm:flex-row gap-3">
+                        <input type="text" id="booru-proxy-url"
+                            class="flex-1 bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
+                            placeholder="socks5h://127.0.0.1:10808">
+                        <button id="test-booru-proxy-btn" type="button" class="btn whitespace-nowrap cursor-pointer">
+                            {{ t('admin.settings.booru_config.test_proxy') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-4">
+                <button type="submit" class="btn-primary cursor-pointer">
+                    {{ t('admin.backend.save_settings') }}
+                </button>
+            </div>
+        </form>
+
+        <!-- Backup & Restore -->
+        <div class="border-t mt-4 pt-4">
+            <h3 class="text-sm font-bold mb-3">{{ t('admin.backup.title') }}</h3>
+
+            <div class="mb-4">
+                <h4 class="text-xs font-bold mb-2">{{ t('admin.backup.export_data') }}</h4>
+                <p class="text-xs text-secondary mb-3">
+                    {{ t('admin.backup.export_warning_credentials') }}<br>
+                    {{ t('admin.backup.export_api_keys_notice') }}
+                </p>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <a href="/api/admin/backup/tags" download class="btn-dark w-full cursor-pointer">
+                        {{ t('admin.backup.export_tags') }}
+                    </a>
+                    <a href="/api/admin/backup/media" download class="btn-dark w-full cursor-pointer">
+                        {{ t('admin.backup.export_media') }}
+                    </a>
+                    <a href="/api/admin/backup/full" download class="btn-primary w-full cursor-pointer">
+                        {{ t('admin.backup.full_backup') }}
+                    </a>
+                </div>
+            </div>
+
+            <div>
+                <h4 class="text-xs font-bold mb-2">{{ t('admin.backup.import_backup') }}</h4>
+                <div class="bg p-4 border block">
+                    <p class="text-xs text-secondary mb-3">
+                        {{ t('admin.backup.import_hint') }}<br>
+                        {{ t('admin.backup.import_warning') }}<br>
+                        <strong>{{ t('common.warning') }}:</strong> {{ t('admin.backup.import_time_warning') }}
+                    </p>
+
+                    <div id="full-import-area" class="upload-area flex flex-col items-center justify-center gap-2">
+                        {{ upload_icon(size=32, class="text-secondary") }}
+                        <p class="text-xs text-secondary">{{ t('admin.backup.drop_backup') }}</p>
+                        <input type="file" id="full-import-input" accept=".zip" class="hidden">
+                    </div>
+
+                    <div id="full-import-status" style="display: none;" class="mt-3">
+                        <div class="text-xs">
+                            <div id="full-import-progress"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- System Update -->
+        <div class="border-t mt-4 pt-4">
+            <h3 class="text-sm font-bold mb-3">
+                {{ t('common.system_update') }}
+            </h3>
+            <p class="text-xs text-secondary mb-3">
+                <strong>{{ t('common.warning') }}:</strong> {{ t('admin.update.backup_warning') }}
+            </p>
+
+            <div id="update-initial-state">
+                <p class="text-xs text-secondary mb-3">
+                    {{ t('admin.update.contact_github') }}
+                </p>
+                <button id="btn-check-updates" class="btn-primary cursor-pointer">
+                    {{ t('admin.update.check_updates') }}
+                </button>
+            </div>
+
+            <div id="update-loading" class="bg p-2 border text-xs text-secondary hidden">
+                {{ t('admin.update.checking') }}
+            </div>
+
+            <div id="update-status" style="display: none;">
+                <div class="grid grid-cols-2 gap-4 mb-4">
+                    <div>
+                        <div class="text-xs text-secondary mb-1">{{ t('admin.update.current_version') }}</div>
+                        <div class="text-sm font-bold font-mono" id="current-version-display">...</div>
+                    </div>
+                    <div>
+                        <div class="text-xs text-secondary mb-1">{{ t('admin.update.latest_version') }}</div>
+                        <div class="text-sm font-bold font-mono" id="latest-version-display">...</div>
+                    </div>
+                </div>
+
+                <div id="update-notices" class="mb-4 hidden"></div>
+
+                <div id="update-instructions" class="mb-4 hidden">
+                    <div class="text-xs text-secondary mb-1">{{ t('admin.update.update_instructions') }}</div>
+                    <pre class="bg bg-opacity-20 p-2 border font-mono text-[10px] whitespace-pre-wrap select-all"
+                        id="update-command-text"></pre>
+                </div>
+
+                <div id="config-files-notice" class="mb-4 hidden">
+                    <div class="text-xs tag-text p-2 border border-warning bg-warning bg-opacity-10"
+                        id="config-files-message"></div>
+                    <div id="config-files-links" class="mt-2 flex flex-wrap gap-2"></div>
+                </div>
+
+                <div class="flex gap-3">
+                    <button id="btn-update-now" style="display: none;" class="btn-primary cursor-pointer">
+                        {{ t('admin.update.update_now') }}
+                    </button>
+                    <a id="btn-view-release" href="#" target="_blank" rel="noopener noreferrer"
+                        referrerpolicy="no-referrer" style="display: none;" class="btn-dark cursor-pointer">
+                        {{ t('admin.update.view_release') }}
+                    </a>
+                    <button id="btn-view-changelog" style="display: none;" class="btn-dark cursor-pointer">
+                        {{ t('admin.update.view_changelog') }}
+                    </button>
+                </div>
+            </div>
+
+            <div id="update-result" class="mt-4 hidden">
+                <h3 class="text-xs font-bold mb-2" id="update-result-title">
+                    {{ t('admin.update.update_output') }}
+                </h3>
+                <pre class="bg-black bg-opacity-20 p-2 border max-h-60 overflow-y-auto font-mono text-[10px] whitespace-pre-wrap"
+                    id="update-result-log"></pre>
+            </div>
+        </div>
+    </div>
+</div>

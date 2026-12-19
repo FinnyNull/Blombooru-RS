@@ -1,0 +1,17 @@
+[Container]
+Image=ghcr.io/finnynull/blombooru-rs:latest
+# GPU (optional): change Image to :latest-cuda (or :legacy-cuda) and uncomment:
+#Device=nvidia.com/gpu=all
+ContainerName=blombooru-web
+Network=blombooru.network
+EnvironmentFile=%h/blombooru/.env
+PublishPort=8000:8000
+Volume=blombooru-data.volume:/app/data
+Volume=blombooru-media.volume:/app/media
+After=blombooru-db.service
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

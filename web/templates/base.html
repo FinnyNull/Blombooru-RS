@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="{{ current_language() }}">
+{% from "components/icons.html" import icon_sprite, dice_icon, logo_icon, help_icon, upload_icon, logout_icon %}
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{{ app_name }}{% endblock %}</title>
+    {% set _robots_is_shared = is_shared_page if is_shared_page is defined else false %}
+    {% set _robots_is_home_or_search = (request.url.path == '/') %}
+    {% if _robots_is_shared %}
+    <meta name="robots" content="index, follow">
+    {% elif _robots_is_home_or_search %}
+    <meta name="robots" content="{{ 'noindex, nofollow' if require_auth() else 'index, follow' }}">
+    {% else %}
+    <meta name="robots" content="noindex, nofollow">
+    {% endif %}
+    {% block pwa %}
+    <link rel="manifest" href="/manifest.json?v={{ cache_buster }}">
+    <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/sw.js?v={{ cache_buster }}')
+                    .then(registration => {
+                        console.log('ServiceWorker registration successful');
+                    })
+                    .catch(err => {
+                        console.log('ServiceWorker registration failed: ', err);
+                    });
+            });
+        }
+    </script>
+    {% endblock %}
+    <link rel="icon" type="image/x-icon" href="/static/favicon.ico?v={{ cache_buster }}">
+    <link rel="stylesheet" href="/static/css/tailwind.css?v={{ cache_buster }}">
+    <link rel="stylesheet" href="/static/css/main.css?v={{ cache_buster }}">
+    <link id="theme-stylesheet" rel="stylesheet" href="{{ current_theme.css_path if current_theme else '' }}">
+    <script>
+        window.CURRENT_LANGUAGE = '{{ current_language() }}';
+        window.SIDEBAR_FILTER_MODE = '{{ sidebar_filter_mode if sidebar_filter_mode is defined else "" }}';
+        window._appName = '{{ app_name | e }}';
+        window.CACHE_BUSTER = '{{ cache_buster }}';
+    </script>
+    <script id="translations-data" type="application/json">
+        {{ get_translations_json() | safe }}
+    </script>
+    <script id="keybindings-data" type="application/json">
+        {{ get_keybindings_json() | safe }}
+    </script>
+    <script id="format-registry-data" type="application/json">
+        {{ get_supported_formats_json() | safe }}
+    </script>
+    {% if not current_theme %}
+    <script>
+        // Load theme on page load
+        (async function loadTheme() {
+            try {
+                const response = await fetch('/api/instance-info');
+                const data = await response.json();
+
+                const themeLink = document.getElementById('theme-stylesheet');
+                if (themeLink && data.theme?.css_path) {
+                    themeLink.href = data.theme.css_path + '?v={{ cache_buster }}';
+                }
+            } catch (error) {
+                console.error('Error loading theme:', error);
+                // Fallback to default dark theme
+                const themeLink = document.getElementById('theme-stylesheet');
+                if (themeLink) {
+                    themeLink.href = '/static/css/themes/default_dark.css?v={{ cache_buster }}';
+                }
+            }
+        })();
+    </script>
+    {% endif %}
+    {% block extra_css %}{% endblock %}
+    {% block head_extra %}{% endblock %}
+</head>
+
+<body class="bg text text-xs flex flex-col h-screen h-dvh overflow-hidden"
+    data-sidebar-mode="{{ sidebar_filter_mode if sidebar_filter_mode is defined else 'rating' }}"
+    data-blur-explicit="{{ 'true' if blur_explicit_thumbnails() else 'false' }}">
+    {{ icon_sprite() }}
+    {% set bg = custom_background() %}
+    {% set _is_login = is_login_page if is_login_page is defined else false %}
+    {% set _is_shared = is_shared_page if is_shared_page is defined else false %}
+    {% set bg_url = custom_background_url(bg) if (not _is_login and (not _is_shared or not require_auth())) else none %}
+    {% if bg_url %}
+    {% set z = (bg.zoom if bg.zoom is defined else 100) / 100.0 %}
+    {% set is_intrinsic = (bg.size in ['tile', 'auto']) %}
+    {% set inv_z = (1.0 / z) if (is_intrinsic and z > 0 and z < 1.0) else 1.0 %} <style>
+        #custom-background {
+        position: fixed; z-index: -1; pointer-events: none;
+        width: {{ 100 * inv_z }}%; height: {{ 100 * inv_z }}%;
+        left: {{ bg.position_x * (1.0 - inv_z) }}%; top: {{ bg.position_y * (1.0 - inv_z) }}%;
+        background-image: url('{{ bg_url }}');
+        background-size: {{ 'auto' if bg.size == 'tile' else bg.size }};
+        background-position: {{ bg.position_x }}% {{ bg.position_y }}%;
+        background-repeat: {{ 'repeat' if bg.size == 'tile' else 'no-repeat' }};
+        transform-origin: {{ bg.position_x }}% {{ bg.position_y }}%;
+        transform: scale({{ z }});
+        opacity: {{ bg.opacity / 100.0 }};
+        filter: blur({{ bg.blur }}px) brightness({{ bg.brightness }}%) saturate({{ bg.saturation }}%) contrast({{
+        bg.contrast }}%);
+        }
+        </style>
+        <div id="custom-background"></div>
+        {% endif %}
+        {% if show_header is not defined or show_header %}
+        {% block header %}
+        <header id="main-header"
+            class="surface border-b z-50 shrink-0 fixed top-0 w-full transition-transform duration-300 ease-in-out">
+            <div class="container mx-auto px-4 py-2">
+                <div class="flex items-center justify-between gap-4">
+                    <a href="/" class="text-lg font-bold text-primary transition-colors hover:text-primary">
+                        <span class="flex gap-2" id="header-logo">
+                            {{ logo_icon(size=28, id="header-logo-svg") }}
+                            <img id="header-logo-img" alt="{{ app_name }}">
+                            <span id="header-logo-title">{{ app_name }}</span>
+                        </span>
+                    </a>
+
+                    <!-- Desktop Search -->
+                    <div class="flex-1 max-w-2xl hidden sm:block">
+                        <form id="search-form" class="flex gap-2 items-center">
+                            <div class="relative flex-1">
+                                <input type="text" id="search-input" name="q" autocomplete="off"
+                                    placeholder="{{ t('nav.search_placeholder') }}"
+                                    value="{{ canonicalize_query(request_query_q) }}"
+                                    class="w-full bg px-3 py-1 border text text-xs focus:outline-none focus:border-primary hover:border-primary transition-colors">
+                            </div>
+                            <button type="button" id="search-random-btn"
+                                class="p-1 border bg text hover:border-primary transition-colors cursor-pointer"
+                                title="{{ t('search.random') }}">
+                                {{ dice_icon() }}
+                            </button>
+                            <button type="button" id="search-help-btn"
+                                class="p-1 border bg text hover:border-primary transition-colors cursor-pointer"
+                                title="{{ t('common.help') }}">
+                                {{ help_icon(size=16) }}
+                            </button>
+                        </form>
+                    </div>
+
+                    <!-- Desktop Navigation -->
+                    <nav class="hidden sm:block">
+                        <ul class="flex gap-2 items-center">
+                            <li>
+                                <a href="/tags"
+                                    class="block bg border px-3 py-1 hover:border-primary transition-colors {{ 'text-primary' if request.url.path is startingwith('/tags') or request.url.path is startingwith('/tags/') else 'text' }}">
+                                    {{ t('common.tags') }}
+                                </a>
+                            </li>
+                            <li id="nav-albums-item">
+                                <a href="/albums"
+                                    class="block bg border px-3 py-1 hover:border-primary transition-colors {{ 'text-primary' if request.url.path is startingwith('/albums') or request.url.path is startingwith('/album/') else 'text' }}">
+                                    {{ t('common.albums') }}
+                                </a>
+                            </li>
+                            {% if is_admin(request) %}
+                            <li>
+                                <a href="/admin"
+                                    class="block bg border px-3 py-1 hover:border-primary transition-colors {{ 'text-primary' if request.url.path is startingwith('/admin') else 'text' }}">
+                                    {{ t('common.admin_panel') }}
+                                </a>
+                            </li>
+                            {% else %}
+                            <li>
+                                <a href="/login"
+                                    class="block bg border px-3 py-1 hover:border-primary transition-colors {{ 'text-primary' if request.url.path is startingwith('/login') else 'text' }}">
+                                    {{ t('login.login_button') }}
+                                </a>
+                            </li>
+                            {% endif %}
+                            {% if is_admin(request) %}
+                            <li>
+                                <a href="/admin?tab=content#media-management" title="{{ t('nav.upload') }}"
+                                    class="block p-1 border bg hover:border-primary transition-colors text">
+                                    {{ upload_icon(size=16) }}
+                                </a>
+                            </li>
+                            {% endif %}
+                            <li>
+                                <a href="#" id="logout-btn" title="{{ t('nav.logout') }}"
+                                    class="block p-1 border bg hover:border-primary transition-colors text cursor-pointer">
+                                    {{ logout_icon(size=16) }}
+                                </a>
+                            </li>
+                        </ul>
+                    </nav>
+
+                    <div class="sm:hidden flex gap-2">
+                        <button type="button" id="search-help-btn-mobile"
+                            class="sm:hidden p-2 border bg hover:border-primary transition-colors cursor-pointer"
+                            title="{{ t('common.help') }}">
+                            {{ help_icon(size=16) }}
+                        </button>
+
+                        <!-- Mobile Nav Toggle -->
+                        <button id="mobile-menu-btn"
+                            class="group sm:hidden relative inline-flex items-center justify-center w-8 h-8 border bg hover:border-primary transition-colors focus:outline-none cursor-pointer"
+                            aria-controls="mobile-menu" aria-expanded="false">
+                            <span class="sr-only">Toggle navigation</span>
+                            <span
+                                class="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 h-0.5 w-5 rounded-full bg-current transition-all
+                            duration-200 ease-out -translate-y-2 group-[.is-active]:translate-y-0 group-[.is-active]:scale-x-0 group-[.is-active]:opacity-0"></span>
+
+                            <span
+                                class="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 h-0.5 w-5 rounded-full bg-current transition-all
+                            duration-200 ease-out group-[.is-active]:-rotate-45 group-[.is-active]:scale-x-110 group-[.is-active]:bg-primary"></span>
+                            <span
+                                class="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 h-0.5 w-5 rounded-full transition-all
+                            duration-200 ease-out group-[.is-active]:rotate-45 group-[.is-active]:scale-x-110 group-[.is-active]:bg-primary"></span>
+
+                            <span
+                                class="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 h-0.5 w-5 rounded-full bg-current transition-all
+                            duration-200 ease-out translate-y-2 group-[.is-active]:translate-y-0 group-[.is-active]:scale-x-0 group-[.is-active]:opacity-0"></span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Mobile Navigation -->
+                <nav id="mobile-menu" class="sm:hidden hidden border-y my-2">
+                    <ul class="flex flex-col py-2 gap-1">
+                        <li id="nav-tags-gallery-item-mobile">
+                            <a href="/tags"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer {{ 'text-primary' if request.url.path is startingwith('/tags') or request.url.path is startingwith('/tags/') else 'text' }}">
+                                {{ t('common.tags') }}
+                            </a>
+                        </li>
+                        <li id="nav-albums-item-mobile">
+                            <a href="/albums"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer {{ 'text-primary' if request.url.path is startingwith('/albums') or request.url.path is startingwith('/album/') else 'text' }}">
+                                {{ t('common.albums') }}
+                            </a>
+                        </li>
+                        {% if is_admin(request) %}
+                        <li>
+                            <a href="/admin?tab=content#media-management"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer">
+                                {{ t('nav.upload') }}
+                            </a>
+                        </li>
+                        {% endif %}
+                        {% if is_admin(request) %}
+                        <li>
+                            <a href="/admin"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer {{ 'text-primary' if request.url.path is startingwith('/admin') else 'text' }}">
+                                {{ t('common.admin_panel') }}
+                            </a>
+                        </li>
+                        {% else %}
+                        <li>
+                            <a href="/login"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer {{ 'text-primary' if request.url.path is startingwith('/login') else 'text' }}">
+                                {{ t('login.login_button') }}
+                            </a>
+                        </li>
+                        {% endif %}
+                        <li>
+                            <a href="#" id="logout-btn-mobile"
+                                class="btn-dark w-full justify-start px-4 py-2 cursor-pointer">
+                                {{ t('nav.logout') }}
+                            </a>
+                        </li>
+                    </ul>
+                </nav>
+
+                <!-- Mobile Search -->
+                <div class="mt-2 sm:hidden">
+                    <form id="search-form-mobile" class="flex gap-2 items-center">
+                        <div class="relative flex-1">
+                            <input type="text" id="search-input-mobile" name="q" autocomplete="off"
+                                placeholder="{{ t('nav.search_placeholder') }}"
+                                value="{{ canonicalize_query(request_query_q) }}"
+                                class="w-full bg px-3 py-2 border text text-xs focus:outline-none focus:border-primary hover:border-primary transition-colors">
+                        </div>
+                        <button type="button" id="search-random-btn-mobile"
+                            class="p-2 border bg hover:border-primary transition-colors cursor-pointer"
+                            title="{{ t('search.random') }}">
+                            {{ dice_icon() }}
+                        </button>
+                    </form>
+                </div>
+            </div>
+            {% if is_admin(request) %}
+            <div id="ai-tagger-job-banner" class="border-t surface-light" style="display: none;" role="status"
+                aria-live="polite"></div>
+            {% endif %}
+        </header>
+        {% endblock %}
+        {% endif %}
+
+        <main id="main-scroll" class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+            <div class="flex-1 w-full">
+                {% block content %}{% endblock %}
+            </div>
+
+            {% if show_footer is not defined or show_footer %}
+            {% block footer %}
+            <footer class="surface border-t mt-8 pb-8 sm:pb-0">
+                <div class="container mx-auto px-2 py-4 sm:px-4 sm:py-6">
+                    <div class="flex flex-col md:flex-row justify-between items-center gap-4">
+                        <div class="text-secondary text-xs">
+                            <p>&copy; <span id="footer-app-name">{{ app_name }}</span> {{ get_current_year() }}. Powered
+                                by
+                                <a href="https://github.com/mrblomblo/blombooru"
+                                    class="text-primary transition-colors hover:text-primary" target="_blank"
+                                    rel="noopener noreferrer" referrerPolicy="no-referrer">Blombooru</a>
+                                <span class="italic">v{{ app_version }}</span>.
+                            </p>
+                        </div>
+
+                        <div class="flex gap-4 text-xs">
+                            <button type="button" id="footer-acknowledgements-btn"
+                                class="text-secondary transition-colors hover:text-primary cursor-pointer">
+                                {{ t('footer.acknowledgements') }}
+                            </button>
+                            <span class="text-tertiary">&#x2022;</span>
+                            <a href="https://github.com/mrblomblo/blombooru"
+                                class="text-secondary transition-colors hover:text-primary" target="_blank"
+                                rel="noopener noreferrer" referrerPolicy="no-referrer">GitHub</a>
+                        </div>
+                    </div>
+                </div>
+            </footer>
+            {% endblock %}
+            {% endif %}
+        </main>
+
+        <script src="/static/js/components/icons.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/modal-helper.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/model-download-modal.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/keybinding-manager.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/changelog-modal.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/acknowledgements-modal.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/core/utils-i18n.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/core/auto-scroll.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/core/media-preview.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/pages/main.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/search-query.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/pdq-hasher.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/tag-rating.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/tag-preview.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/format-registry.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/tag-autocomplete.js?v={{ cache_buster }}"></script>
+        <script src="/static/js/components/ai-tagger-job-banner.js?v={{ cache_buster }}"></script>
+
+        {% if show_header is not defined or show_header %}
+        <script>
+            // Initialize tag autocomplete
+            const searchInput = document.getElementById('search-input');
+            const searchInputMobile = document.getElementById('search-input-mobile');
+            if (searchInput) {
+                new TagAutocomplete(searchInput, {
+                    multipleValues: true,
+                    enableQualifiers: true,
+                    enableRatingFilter: true
+                });
+            }
+            if (searchInputMobile) {
+                new TagAutocomplete(searchInputMobile, {
+                    multipleValues: true,
+                    enableQualifiers: true,
+                    enableRatingFilter: true
+                });
+            }
+        </script>
+        {% endif %}
+
+        <script>
+            document.addEventListener('DOMContentLoaded', () => {
+                const header = document.getElementById('main-header');
+                const mainScroll = document.getElementById('main-scroll');
+                const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+                const mobileMenu = document.getElementById('mobile-menu');
+                const logoutBtn = document.getElementById('logout-btn');
+                const logoutBtnMobile = document.getElementById('logout-btn-mobile');
+
+                if (!header || !mainScroll) return;
+
+                const adjustPadding = () => {
+                    const height = header.getBoundingClientRect().height;
+                    mainScroll.style.paddingTop = `${height}px`;
+                    mainScroll.style.scrollPaddingTop = `${height}px`;
+                    // For sticky elements
+                    document.documentElement.style.setProperty('--header-height', `${height}px`);
+                };
+
+                adjustPadding();
+                window.addEventListener('resize', adjustPadding);
+                if (window.ResizeObserver) {
+                    new ResizeObserver(adjustPadding).observe(header);
+                }
+
+                let lastScrollTop = 0;
+                let wasHeaderVisibleBeforeDrag = false;
+                let isDraggingActive = false;
+
+                const setDraggingState = (dragging) => {
+                    if (dragging) {
+                        if (!isDraggingActive) {
+                            wasHeaderVisibleBeforeDrag = !header.classList.contains('-translate-y-full');
+                            isDraggingActive = true;
+                        }
+                        document.body.classList.add('is-dragging');
+                        header.classList.add('-translate-y-full');
+                    } else {
+                        isDraggingActive = false;
+                        document.body.classList.remove('is-dragging');
+                        if (wasHeaderVisibleBeforeDrag || mainScroll.scrollTop <= 0) {
+                            header.classList.remove('-translate-y-full');
+                        } else {
+                            header.classList.add('-translate-y-full');
+                        }
+                    }
+                };
+
+                const bodyObserver = new MutationObserver(() => {
+                    const hasClass = document.body.classList.contains('is-dragging');
+                    if (hasClass !== isDraggingActive) {
+                        setDraggingState(hasClass);
+                    }
+                });
+                bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+                mainScroll.addEventListener('scroll', () => {
+                    const currentScroll = mainScroll.scrollTop;
+
+                    if (isDraggingActive || document.body.classList.contains('is-dragging')) {
+                        lastScrollTop = currentScroll;
+                        return;
+                    }
+
+                    if (currentScroll <= 0) {
+                        header.classList.remove('-translate-y-full');
+                        return;
+                    }
+
+                    if (currentScroll > lastScrollTop && currentScroll > 60) {
+                        header.classList.add('-translate-y-full');
+                    }
+                    else if (currentScroll < lastScrollTop) {
+                        header.classList.remove('-translate-y-full');
+                    }
+
+                    lastScrollTop = currentScroll;
+                });
+
+                if (mobileMenuBtn && mobileMenu) {
+                    mobileMenuBtn.addEventListener('click', () => {
+                        const isHidden = mobileMenu.classList.toggle('hidden');
+                        mobileMenuBtn.classList.toggle('is-active');
+                        mobileMenuBtn.setAttribute('aria-expanded', !isHidden);
+                        setTimeout(adjustPadding, 10);
+                    });
+
+                    document.addEventListener('click', (e) => {
+                        if (!header.contains(e.target) && !mobileMenu.classList.contains('hidden')) {
+                            mobileMenu.classList.add('hidden');
+                            mobileMenuBtn.classList.remove('is-active');
+                            mobileMenuBtn.setAttribute('aria-expanded', 'false');
+                            setTimeout(adjustPadding, 10);
+                        }
+                    });
+
+                    if (logoutBtnMobile && logoutBtn) {
+                        logoutBtnMobile.addEventListener('click', (e) => {
+                            e.preventDefault();
+                            logoutBtn.click();
+                        });
+                    }
+                }
+            });
+        </script>
+
+        {% block extra_js %}{% endblock %}
+</body>
+
+</html>

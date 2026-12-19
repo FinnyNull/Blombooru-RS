@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('errors.not_found') }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-16 flex flex-col items-center justify-center min-h-[60vh] text-center">
+    <div class="mb-8">
+        <h1 class="text-6xl font-bold text-primary mb-4">404</h1>
+        <h2 class="text-2xl font-bold mb-2">{{ t('errors.not_found') }}</h2>
+        <p class="text-secondary max-w-md mx-auto mb-8">
+            {{ t('errors.page_not_found_desc') }}
+        </p>
+    </div>
+
+    <div class="w-full max-w-md surface p-6 border shadow-sm">
+        <p class="text-sm mb-4 font-medium">{{ t('errors.try_searching') }}</p>
+        <form action="/" method="GET" class="flex gap-2 relative">
+            <div class="relative flex-1 text-left">
+                <input type="text" id="search-input-404" name="q" autocomplete="off"
+                    placeholder="{{ t('common.search_tags_placeholder') }}"
+                    class="w-full bg px-3 py-2 border text text-xs hover:border-primary focus:outline-none focus:border-primary transition-colors">
+            </div>
+            <button type="submit" class="btn-primary px-4 py-2 text-xs font-medium cursor-pointer">
+                {{ t('common.search') }}
+            </button>
+        </form>
+    </div>
+
+    <div class="mt-8">
+        <a href="/" class="btn px-6 py-2 text-sm cursor-pointer">{{ t('errors.return_home') }}</a>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    document.addEventListener('DOMContentLoaded', () => {
+        const searchInput404 = document.getElementById('search-input-404');
+        if (searchInput404 && typeof TagAutocomplete !== 'undefined') {
+            new TagAutocomplete(searchInput404, {
+                multipleValues: true,
+                enableRatingFilter: true
+            });
+        }
+    });
+</script>
+{% endblock %}

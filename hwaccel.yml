@@ -1,0 +1,16 @@
+# GPU passthrough for Docker (optional).
+# Usage: in compose.yml, uncomment the `extends:` block under `web`, then
+# `docker compose up -d`. Set BLOMBOORU_TAG=legacy in .env to use the
+# legacy runtime image (legacy-cuda) instead of latest-cuda.
+services:
+  cpu: {}
+
+  cuda:
+    image: ghcr.io/finnynull/blombooru-rs:${BLOMBOORU_TAG:-latest}-cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

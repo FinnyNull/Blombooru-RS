@@ -1,0 +1,318 @@
+# Blombooru-RS — Handoff
+
+Last updated: 2026-12-19 (evening). Read this first, then `PLAN.md`.
+
+## Goal
+
+Reimplement Blombooru (https://github.com/mrblomblo/blombooru, Python/FastAPI)
+in Rust as a **storage-drop-in replacement**: pointed at an existing Python
+install's volumes (`pgdata`, `media`, `data`, `redisdata`) it must just work —
+no conversion, no re-login, no re-upload. User swaps the `web` image and
+restarts. Continue until the feature set is complete (see Remaining).
+
+## Hard constraints (do not violate)
+
+- **Setup must stay as simple as possible for new users.** Docker Compose
+  (`compose.yml`, named volumes) and Podman Quadlet (`quadlet/`) installs
+  only; Linux only. No Docker↔Podman cross-migration in v1.
+- **Plug-and-play with existing data is the product.** If a user already has
+  `pgdata`, `data`, and `media`, the Rust app must populate and serve them
+  as-is. Never introduce a new storage format, renamed table/column,
+  new backup format, or a setup step. Upgrade path stays:
+  `docker compose down` (never `-v`) → change only the `web` image in the
+  existing `compose.yml` → `docker compose up -d`.
+- Redis, ffmpeg, local AI tagging, shared-tags DB are **runtime-optional** —
+  probed/configured at startup, never startup blockers (cache is fail-open).
+- UI branding/display name is **Blombooru-RS** (code default in
+  `config.rs`; live `settings.json` already set). Restore upstream
+  presentation/UI verbatim; don't invent a new look.
+- Additive-only DB migrations (raw SQL, verbatim upstream identifiers,
+  PG enum type names). `secret_key` in `data/settings.json` is never
+  regenerated for existing installs (would log everyone out).
+- Ship **two** local-ONNX CUDA images: recent runtime
+  (`onnxruntime-gpu==1.23.2`, `nvidia-cudnn-cu12==9.24.0.43`) and legacy
+  (`onnxruntime-gpu==1.22.0`, `nvidia-cudnn-cu12==9.10.2.21`). P5 is done:
+  the CUDA images now **implement local inference** — `ort` 2.0.0-rc.15
+  `load-dynamic` loads `libonnxruntime` supplied via `LD_LIBRARY_PATH`
+  (plain image boots with no ONNX lib at all). Not libs-only anymore.
+
+## The Linux box (all deployment/testing happens here)
+
+- **Host:** `192.168.1.13` (LAN), Fedora 45 KDE, x86_64
+- **SSH user:** `opencode` (password auth; password supplied by the user in
+  chat this session — stored for tooling at
+  `C:\Users\Finny\AppData\Local\Temp\opencode\ssh_secret.txt`, do not commit it)
+- Podman 6.2.1 (rootless; subuid range starts 589824), cargo 1.100.1,
+  linger enabled. **No Docker on the box** — Docker path is verified via
+  Podman-built OCI images only.
+- Live stack (manual `podman run`, network `blombooru-rs-live`):
+  containers `db` (postgres:17), `redis` (redis:7-alpine), `blombooru-web`
+  (image `localhost/blombooru-rs:test`; live :18080 serves the new image
+  `b12ab22e…`), published `18080->8000`, bind mounts
+  `/mnt/media/selfhost/blombooru/{pgdata,media,data,redisdata}` with
+  `--security-opt label=disable`. **Never use `:Z` on bind-mounted pgdata**
+  (SELinux relabel collision broke Postgres once: symptom
+  `could not open file "global/pg_filenode.map": Permission denied`).
+- Live URLs: `http://192.168.1.13:18080` (UI), `/healthz`,
+  `/api/media/?limit=1` → total 16 media, 128,784 tags.
+- Live admin: username `admin`; password rotated during the final session and
+  stored outside the repo at
+  `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt` (box
+  login verified with the new password). Test-only account
+  `rusttest`/`rusttest123` exists only in the test-copy DB.
+- Key paths on box: source of truth mirror `~/blombooru-rs`; real data
+  `/mnt/media/selfhost/blombooru/`; pre-switch backup
+  `~/blombooru-backup-20261219-020103`; throwaway test copy
+  `~/blombooru-test-root` was removed after final verification (recreate via
+  the box test scripts for future slices).
+
+## Tooling (Windows side, all under `C:\Users\Finny\AppData\Local\Temp\opencode\`)
+
+All take the secret-file path as first arg:
+- `remote_script.py <secret> 192.168.1.13 opencode <script.sh>` — run bash on box
+- `upload_file.py <secret> 192.168.1.13 opencode <local> <remote>` — SFTP put
+- `transfer.py <secret> 192.168.1.13 opencode` — tar source (excl. `target/`)
+  from `C:\Users\Finny\Documents\blombooru-rs` to `~/blombooru-rs` on box
+  (note: tar does not delete stale files on the box)
+
+Box-side scripts (same dir):
+- `buildonly.sh` — build image `:test` only (no deploy)
+- `buildweb.sh` — build + redeploy **live** web container + health check
+- `teststack2.sh` — (re)create test stack: network `blombooru-test-net`,
+  `db-test` (test pgdata) + `web-test` on **18081** (new image), patches
+  test settings host to `db-test`, redis disabled
+- `restarttest.sh` — restart only `web-test` with current `:test` image
+- `cleanuptest.sh` — remove test containers/network (restore box state)
+- `e2e_*.sh` — per-slice end-to-end scripts (maintenance, tags/albums,
+  backup, uploads, urlimport, batchshare, sharegate, bulkrating,
+  `e2e_sidecar.sh`, `e2e_avif.sh`, `e2e_auth_tagger.sh` — all passed on the
+  test copy in the latest swarm run)
+
+**Workflow per slice:** tests locally (`cargo test`, `cargo clippy
+--all-targets`) → `transfer.py` → `buildonly.sh` → `teststack2.sh` →
+e2e on test copy (:18081) → `buildweb.sh` (live) → live smoke (read-only
+checks) → `cleanuptest.sh`.
+
+## Repo state
+
+- Windows working copy: `C:\Users\Finny\Documents\blombooru-rs` (no git repo
+  initialized in this tree; nothing from this tree committed/pushed). Note:
+  a remote `github.com/FinnyNull/Blombooru-rs` repo **does** exist, but it
+  holds a divergent Containerfile-based tree (`-gpu` tags, its own
+  ci/release workflows) — it is not this tree's history. Deciding which
+  tree is canonical (and syncing) is required before anything is published.
+- Stack: Axum + sqlx (raw SQL) + MiniJinja rendering **upstream templates
+  verbatim**; upstream `web/static` + `web/templates` vendored unchanged.
+  Deps include: `zip`, `tar`, `flate2`, `reqwest` (rustls+socks+cookies+
+  multipart/json), `futures-core`, serde_json `preserve_order`, `ort`
+  2.0.0-rc.15 (`load-dynamic`, api-22, cuda, half) + `half` for local ONNX;
+  `image` gets `avif-native` on Linux only (target-specific).
+- `PLAN.md` is the phase plan (P0–P6) with per-slice status notes — keep it
+  updated. `README.md` is user-facing install docs.
+- Language/runtime: **Rust** (existing stack; no new deps without stating why).
+  Test/lint: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
+- Last verified state: **`cargo test` 123 passed, `cargo clippy
+  --all-targets` clean, `cargo fmt` applied** (includes `ai_metadata`,
+  `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter tests),
+  deployed live on :18080 and smoke-tested read-only; test containers cleaned.
+
+### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
+
+- `src/ai_metadata.rs` wired (`mod ai_metadata;` in `main.rs`); fixed compile
+  issues. `src/sidecar_parsers.rs` implements GalleryDlParser (`gallery-dl`),
+  LoliSnatcherParser (`LoliSnatcher`), ExifXmpParser (`EXIF/XMP`, `.xmp` +
+  embedded PNG/EXIF/XMP), factory ordering from `metadata_parsers` settings,
+  date parsing/bounds, rating map, HTML unescape, and `dtext_to_plain` /
+  `build_artist_commentary`.
+- `uploads.rs`: stage uses `parse_sidecars(file, sidecars, settings)` and sets
+  `metadata_source` from the chosen parser; session sidecar staged names carry
+  the item prefix so exact/stem matching works; untracked collection matches
+  `{filename}.json`, `{stem}.json`, `{filename}.xmp`, `{stem}.xmp`
+  (case-insensitive); `auto_apply_ai_tags` adds `extract_media_metadata`'s
+  `ai.prompt_tags` as staging candidates.
+- `batch_share.rs`: `extract_media_metadata` quarantines PNG/EXIF prompt graph
+  vs text, parses PNG XMP via `parse_xmp_packet`, runs `normalize_ai_metadata`
+  into `metadata["ai"]` (pops normalized workflow when top-level workflow exists),
+  keeps `metadata["prompt"]` a string; `batch_scan_dates` uses the suite.
+- E2E: `e2e_sidecar.sh` on test copy passed all checks (gallery-dl exact
+  `{filename}.json`, LoliSnatcher stem `.json`, XMP sidecar with
+  `dc:subject`/`photoshop:DateCreated`, A1111 PNG with `auto_apply_ai_tags`,
+  untracked full-name sibling sidecar, commit tag categories/dates, batch
+  scan-dates sidecar origin). Test copy settings were patched with
+  `auto_apply_ai_tags: true` (disposable; test containers cleaned, files remain).
+
+### Implemented earlier (all verified live, plug-and-play intact)
+
+- P0/P1: config/settings merge semantics, additive migrations (no-op on real
+  Python pgdata), auth (legacy PBKDF2, HS256 JWT, `blom_` API keys), read
+  APIs (media/search/tags/albums/Danbooru), Redis cache, upstream UI via
+  MiniJinja, `Blombooru-RS` branding.
+- Maintenance: scan-media, relink-media, thumbnail generate/regenerate,
+  transcode + status, near-duplicate pHash backfill, toggle-admin-mode,
+  update-admin-username.
+- Tag/album writes: tag CRUD/merge/bulk-category/bulk-rating/bulk-create/
+  clear/search/check-alias/cleanup-aliased/CSV import, simulate
+  apply-aliases/tag-ratings, album CRUD/membership/reorder/recalculate/prune.
+- Backup/restore (P4): tags CSV export, media ZIP, full backup ZIP
+  (`backup.json` schema_version 19), full restore, onboarding-with-backup.
+- Upload sessions/archives: sessions CRUD, staged+untracked add, PATCH/
+  bulk-update/delete/analyze items, pending tags/albums, folder mapping,
+  session near-duplicates, commit; chunked uploads + upload-finalize;
+  archive-chunk/extract-archive (zip+tar.gz)/archive-file/archive-cleanup;
+  startup+periodic expiry cleanup.
+- URL import + update-post: probe/proxy (SSRF-validated manual redirects),
+  booru clients (Danbooru/Gelbooru/Philomena/Szurubooru/Shimmie/Blombooru),
+  update-file-finalize, update-from-source (replace semantics validated
+  before any mutation — deliberate deviation, noted in code).
+- Batch + sharing: batch projections (tags_only/ai_metadata/info/full),
+  batch-metadata, batch-scan-dates, bulk-update-tags/ratings/metadata,
+  share create/remove/settings, public `/api/shared/*` with stripped-cache
+  serving (legacy migration, animated GIF preservation, LRU eviction).
+
+## Sidecar/AI slice verification notes (done)
+
+- Unit: `cargo test` (123 passed at last verified state), `cargo clippy
+  --all-targets` clean, `cargo fmt`.
+- E2E: `e2e_sidecar.sh` on test copy passed all assertions; then deployed live
+  via `buildweb.sh` with read-only smoke and cleaned test containers via
+  `cleanuptest.sh`.
+- Post-review hardening (parity review vs upstream): fixed non-ASCII/loop
+  panics in prompt-tag extraction, non-ASCII DText slicing, zTXt/compressed
+  iTXt PNG chunks, EXIF UserComment decoding via the upstream-compatible
+  decoder, truthy `parameters` selection, staging embedded EXIF/container
+  date fallback (`exif` origin), A1111/Fooocus/ComfyUI/SwarmUI parser parity
+  fixes, XMP empty-attribute precedence, sidecar `user_assigned` and
+  invalid `base_rating` staging semantics.
+- Follow-ups from the review now done (parity slice): shared embedded
+  metadata (PNG eXIf, JPEG APP1 XMP+EXIF, WebP EXIF/XMP chunks, bare TIFF),
+  broader date parsing/offset/digitized/XMP dates + explicit date coercion,
+  name-aware implication expansion for not-yet-DB proposed tags
+  (`implied_by` tag names), default `metadata_parsers` in
+  `default_settings()`, `auto_apply_ai_tags` Python truthiness, hardened
+  `parse_xmp_packet`. Residuals: commit-time expansion still ID-only for
+  pattern-only implications (preview `pre_implied` carries names); JPEG
+  Extended XMP/AVIF/JXL/GIF embedded EXIF not covered; `parse_ts`
+  explicit/unbounded with bounds in `resolve_date`. Embedded-metadata E2E
+  and sidecar e2e passed (sidecar e2e rerun green after all changes).
+- Upstream reference clone: `C:\Users\Finny\AppData\Local\Temp\blombooru-upstream`.
+
+## P6 hardening/docs/deployment slice — done (docs + CI + rollback test)
+
+- **GHCR names resolved:** owner `FinnyNull` determinable locally (`gh auth
+  status`, existing `FinnyNull/Blombooru-rs` repo). All
+  `ghcr.io/YOURNAME/blombooru-rs:...` placeholders replaced with
+  `ghcr.io/finnynull/blombooru-rs:...` in `compose.yml`, `hwaccel.yml`,
+  `quadlet/blombooru-web.container`, `README.md`, `Dockerfile` comments.
+  **Not published yet:** local `gh` token scopes are
+  `gist/read:org/repo/workflow` (no `packages` — local push impossible,
+  token not printed), and the remote repo is the divergent tree noted
+  above. The new workflow's `GITHUB_TOKEN` (`packages: write`) can publish
+  once this tree is the canonical repo content and a release runs.
+- **Release pipeline:** `.github/workflows/release.yml` — `validate` job
+  (placeholder grep + `docker compose config`) then matrix build/push of
+  `latest` (`final`, amd64+arm64), `latest-cuda` (`cuda-latest`, amd64),
+  `legacy-cuda` (`cuda-legacy`, amd64) to GHCR with metadata/semver tags.
+  YAML parsed/validated on the box (python3+yaml); **not yet run on GitHub**.
+- **Upgrade/downgrade docs:** `README.md` gained "Images and tags" and
+  "Upgrading, downgrading, and rolling back" (Compose + Quadlet, never
+  `-v`, web-image-only swap, Python↔Rust both ways, additive migrations,
+  runtime-optional subsystems).
+- **Rollback smoke test run:** `scripts/rollback-smoke.sh` (copies a
+  Rust-migrated test library, patches only the copy's settings host,
+  boots upstream Python `ghcr.io/mrblomblo/blombooru:latest` on :18082
+  with throwaway containers) — **passed on the box: `GET /` 200,
+  `GET /api/media/?limit=1` 200**; containers/network/copy cleaned up,
+  live stack verified untouched (`/healthz` ok). First run had a script
+  bug (`curl || echo 000` masking failure as `000000`) — caught, fixed,
+  re-ran clean.
+- **Rate-limiting / range-video:** range serving exists
+  (`batch_share::serve_with_range`: single range, suffix/open-ended, 206
+  `Content-Range`, `Accept-Ranges`, chunked caps) — still code-inspected
+  only, not live range-tested. **Login rate limiting now implemented**
+  upstream-style in `src/login_rate_limiter.rs`, wired in `main.rs`
+  (per-IP, 5 failures → 15-min ban, window anchored at first failure,
+  success clears, trusted-proxy XFF via `BLOMBOORU_TRUSTED_PROXIES`, 429
+  detail, remaining-attempts 401 detail) — E2E on test copy passed all 4
+  remaining-attempt details, 5th failure, 6th 429, correct password blocked
+  while banned. README updated (no longer says absent).
+
+## P5 / AVIF / rate-limit / parity swarm — done, locally verified
+
+- **P5 local ONNX tagger** (`src/ai_tagger.rs` + `interface_api`/main wiring):
+  model registry/labels (CSV/PixAI/Camie/TXT), WD/EVA02/PixAI preprocessing,
+  threshold/category extraction, multi-frame aggregation, blacklist/DB
+  alias+implication postprocess; `ort` 2.0.0-rc.15 `load-dynamic` CPU +
+  explicit CUDA provider; `BLOMBOORU_WD_TAGGER_DEVICE=auto|cuda|cpu` with
+  cuda fail-loud (missing EP or no `/dev/nvidia*`); HF cache downloads;
+  custom models in `data/custom_models/` + `data/custom_models.json`;
+  external HTTP clients (`blombooru_tagger`/`danbooru_autotagger`/generic)
+  with `fallback_to_local`; background jobs/jobs CRUD. Routes: PUT|POST
+  settings, load, test, predict/{id}, predict-batch, predict-stream,
+  external/test-connection, custom-models, model delete/status,
+  download+cancel, jobs CRUD/resume/promote. `ort` + `half` in `Cargo.toml`;
+  reqwest multipart/json. Plain image boots without ONNX lib; CUDA images
+  provide `libonnxruntime` via `LD_LIBRARY_PATH`. GPU verified on Linux box
+  RTX 4060 with `localhost/blombooru-rs:test-cuda` (PixAI fp16,
+  `CUDAExecutionProvider`; predict + `/test` succeeded; cuda-without-GPU
+  returns 500). Residuals: repeated large PixAI inferences can OOM on the
+  14 GB box; job frame checkpoints/predict-stream hires progress simplified;
+  download hashes not verified; lenient filename model scan kept.
+- **AVIF decoding (Linux):** `image` feature `avif-native` (target-specific:
+  Linux gets it, Windows dev stays light). Dockerfile builder installs
+  meson+ninja-build+nasm, `SYSTEM_DEPS_DAV1D_BUILD_INTERNAL=always` (dav1d
+  built statically for dav1d-sys); runtime unchanged; Dockerfile copies
+  `Cargo.lock`. Verified on test copy (`e2e_avif.sh`): uploaded AVIF decoded
+  64×48, `file_type=image` (`sniff_type` recognizes `ftyp avif/avis` before
+  mp4), phash present, thumbnail generated/served. Backup background
+  validation still accepts AVIF via ftyp check.
+- **Login rate limiting:** see P6 note above (`e2e_auth_tagger.sh` passed).
+- **Parity follow-ups:** see Sidecar/AI notes above (embedded metadata,
+  dates, name-aware implications, defaults, truthiness, XMP hardening);
+  embedded-metadata E2E + sidecar e2e passed.
+
+## Remaining after this slice
+
+- **Publish GHCR images (blocked):** images are **not yet published**.
+  Local `gh` token lacks `packages:write`; remote `FinnyNull/Blombooru-rs`
+  has a divergent, distinct Rust codebase (v0.1.34, different deps/tree)
+  sharing the same package name, so pushing this tree could overwrite it.
+  The release workflow (`.github/workflows/release.yml`, `packages:write`
+  via `GITHUB_TOKEN`) never ran on GitHub, so multi-arch publish is
+  unverified. Decide canonical repo/package before publishing.
+- **Docker Engine verification still not done** (Podman-only box); verified
+  via Podman-built OCI images + host binary only.
+- **Optional Quadlet install on the live box — not done:** shipped units
+  use named volumes, so installing them requires migrating the live bind
+  mounts to named volumes (or writing a custom bind unit); needs user
+  confirmation before touching live data paths.
+- **Optional Quadlet install on the live box - not done:** shipped units
+  use named volumes, so installing them requires migrating the live bind
+  mounts to named volumes (or writing a custom bind unit); did not touch
+  live data paths.
+- **`~/blombooru-test-root` removed** after final verification; recreate via
+  the box test scripts if a throwaway test copy is needed again.
+- **P5 residuals:** repeated large PixAI inferences can OOM on the 14 GB
+  box; job frame checkpoints/predict-stream hires progress simplified;
+  download hashes not verified; lenient filename model scan kept.
+- **Parity residuals:** commit-time implication expansion ID-only for
+  pattern-only implications (preview `pre_implied` carries names); JPEG
+  Extended XMP/AVIF/JXL/GIF embedded EXIF not covered; `parse_ts`
+  explicit/unbounded (bounds in `resolve_date`).
+- **Range-request video** only code-inspected (`serve_with_range`), not
+  live-tested.
+- Known correct 404: `/api/admin/custom-background/file` on live (settings
+  reference a PNG not present in `data/custom_backgrounds/`).
+
+## Pitfalls learned (save yourself the debugging)
+
+- PowerShell quoting mangles inline `python -c` with regexes — write scripts
+  to files with the write tool instead (see temp dir `*.py` helpers).
+- `zip` crate: `ZipWriter` needs `Write + Seek`; `unix_mode()` returns
+  `Option<u32>` (Linux-only code paths don't compile on Windows — verify on box).
+- Axum default 2 MB body limit silently breaks multipart uploads — upload
+  routes live in a sub-router with `DefaultBodyLimit::disable()` in `main.rs`.
+- serde_json needs `preserve_order` for meta.json insertion order (done).
+- Test-copy state persists between e2e runs (tags/shares/ratings) — two
+  "failures" in the batch/share e2e were state artifacts, verified correct
+  upstream semantics with targeted checks. Design e2e checks to be idempotent.
+- `cargo fmt` must run before clippy checks in scripts (fmt rewrites code).

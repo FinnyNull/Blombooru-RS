@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% from "components/macros.html" import rating_filter, sorting_options, bulk_actions, page_jump_modal,
+loading_indicator, page_navigation, popular_tags_section, sidebar_start, sidebar_end %}
+
+{% block title %}{{ t('common.albums') }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set album_view_sort_options = {
+    'uploaded_at': t('admin.settings.upload_date'),
+    'custom_date': t('gallery.sort_custom_date'),
+    'filename': t('admin.settings.file_name'),
+    'file_size': t('admin.settings.file_size'),
+    'file_type': t('admin.settings.file_type'),
+    'tag_count': t('gallery.sort_tag_count'),
+    'random': t('gallery.sort_random')
+} %}
+{% if default_sort == 'last_modified' %}
+    {% set album_view_sort_options = dict(album_view_sort_options, last_modified=t('albums.sort_last_modified')) %}
+{% endif %}
+{% if has_manual_order or default_sort == 'manual' or is_admin(request) %}
+    {% set album_view_sort_options = dict(album_view_sort_options, manual=t('gallery.sort_manual')) %}
+{% endif %}
+<div class="container mx-auto px-4 py-4">
+    <div class="grid grid-cols-1 xl:grid-cols-5 lg:grid-cols-4 gap-4">
+        <!-- Main Content -->
+        <div class="xl:col-span-4 lg:col-span-3">
+
+            <!-- Album Info -->
+            <div class="surface p-3 border mb-4">
+                <div id="album-breadcrumb" class="text-xs text-secondary"></div>
+                <h1 id="album-name" class="text-lg font-bold">{{ t('common.loading') }}</h1>
+            </div>
+
+            {{ rating_filter('mobile', mode=sidebar_filter_mode, custom_buttons=sidebar_custom_buttons) }}
+            {{ sorting_options(sort_options=album_view_sort_options, default_sort=default_sort, default_order=default_order, location='mobile', is_admin=is_admin(request), show_set_default=true, album_default_sort=album_default_sort, album_default_order=album_default_order) }}
+            {{ bulk_actions(['select_all', 'deselect_all', 'remove', 'album', 'manage_tags', 'rating', 'custom_date', 'source', 'delete']) }}
+
+            <!-- Sub-albums Section -->
+            <div id="sub-albums-container" style="display: none;" class="mb-8">
+                <h2 id="sub-albums-title" class="text-sm font-bold mb-4 pb-1 border-b">
+                    {{ t('albums.sub_albums') }}
+                </h2>
+                <div id="sub-albums-grid"
+                    class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 2xl:grid-cols-8 gap-2">
+                </div>
+            </div>
+
+            <!-- Media Section -->
+            <div id="media-container" style="display: none;">
+                <h2 id="media-title" class="text-sm font-bold mb-4 pb-1 border-b">
+                    {{ t('albums.media') }}
+                </h2>
+                <div id="album-contents" data-album-id="{{ album_id }}"
+                    class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 2xl:grid-cols-8 gap-2">
+                </div>
+            </div>
+
+            {{ loading_indicator() }}
+            {{ page_navigation() }}
+        </div>
+
+        <!-- Sidebar -->
+        {{ sidebar_start() }}
+
+        <h3 class="text-sm font-bold mb-3 pb-2 border-b">{{ t('albums.album_details') }}</h3>
+        <div id="album-details" class="text-xs mb-4"></div>
+
+        {{ rating_filter('desktop', mode=sidebar_filter_mode, custom_buttons=sidebar_custom_buttons) }}
+        {{ sorting_options(sort_options=album_view_sort_options, default_sort=default_sort, default_order=default_order, is_admin=is_admin(request), show_set_default=true, album_default_sort=album_default_sort, album_default_order=album_default_order) }}
+        {{ popular_tags_section() }}
+        {{ sidebar_end() }}
+    </div>
+</div>
+
+{{ page_jump_modal() }}
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/components/fullscreen-mediaviewer.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tooltip-helper.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/custom-select.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-tree.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-create-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-picker.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tag-input-helper.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/ai-tag-utils.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-tag-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-field-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-manage-tags-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-manual-tag-editor-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-ai-tags-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-wd-tagger-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-rating-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-custom-date-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-source-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/base-gallery.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-filters-sort.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-pagination-keys.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-selection-bulk.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-rendering.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/manual-reorder.js?v={{ cache_buster }}"></script>
+<script src="/static/js/pages/album.js?v={{ cache_buster }}"></script>
+{% endblock %}

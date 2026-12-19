@@ -1,0 +1,15 @@
+# Optional cache. No [Install] section on purpose: copying this file in does
+# not autostart it. Start it manually when wanted:
+#   systemctl --user start blombooru-redis.service
+# No password: this container is only reachable on the internal Quadlet
+# network (no published port). Leave REDIS_PASSWORD empty in .env for Podman.
+[Container]
+Image=docker.io/library/redis:7-alpine
+ContainerName=blombooru-redis
+Network=blombooru.network
+EnvironmentFile=%h/blombooru/.env
+Exec=redis-server --save 60 1 --loglevel warning
+Volume=blombooru-redisdata.volume:/data
+
+[Service]
+Restart=always

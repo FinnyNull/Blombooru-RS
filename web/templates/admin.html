@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('common.admin_panel') }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-2 py-4 sm:px-4 max-w-4xl">
+    <div id="admin-panel">
+        <!-- Header & Tab Navigation -->
+        <div class="flex flex-col sm:flex-row sm:items-end justify-between border-b mb-6">
+            <h1 class="text-lg font-bold py-2 sm:pb-3">{{ t('common.admin_panel') }}</h1>
+
+            <div class="flex w-full sm:w-auto">
+                <button type="button"
+                    class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
+                    data-tab="system">
+                    {{ t('admin.tabs.system') }}
+                </button>
+                <button type="button"
+                    class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
+                    data-tab="content">
+                    {{ t('admin.tabs.content') }}
+                </button>
+                <button type="button"
+                    class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
+                    data-tab="stats">
+                    {{ t('admin.tabs.stats') }}
+                </button>
+                <button type="button"
+                    class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
+                    data-tab="account">
+                    {{ t('admin.tabs.account') }}
+                </button>
+            </div>
+        </div>
+
+        <!-- System Tab -->
+        <div id="tab-system" class="tab-content hidden">
+            {% include "admin/system.html" %}
+        </div>
+
+        <!-- Content Tab -->
+        <div id="tab-content" class="tab-content hidden">
+            {% include "admin/content.html" %}
+        </div>
+
+        <!-- Account Tab -->
+        <div id="tab-account" class="tab-content hidden">
+            {% include "admin/account.html" %}
+        </div>
+
+        <!-- Stats Tab -->
+        <div id="tab-stats" class="tab-content hidden">
+            {% include "admin/stats.html" %}
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/components/media-picker-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/fullscreen-mediaviewer.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tag-input-helper.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-tree.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-create-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/custom-select.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-tag-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-field-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-manual-tag-editor-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-wd-tagger-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-rating-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/vendor/chart.min.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-session.js?v={{ cache_buster }}"></script>
+<script src="/static/js/update-post/update-post-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/update-post/update-post-url-import.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-near-duplicates.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-media-editor.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-media-editor-single.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-media-editor-bulk.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-media-editor-relations.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-queue-grid.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/pending-entities-panel.js?v={{ cache_buster }}"></script>
+<script src="/static/js/upload/upload-uploader-shell.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/booru-config.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/maintenance-jobs.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/tag-implications.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/stats.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/api-key-manage-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system/system-appearance.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system/system-backend.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system/system-api-keys.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system/system-updates-backup.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/system/system-custom-themes.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tag-manage-modals.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/content.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/content/content-ai.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/content/content-near-dup.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/content/content-tags.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/content/content-albums.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/account.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/keybindings.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/upload.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/url-import.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/admin.js?v={{ cache_buster }}"></script>
+{% endblock %}

@@ -1,0 +1,394 @@
+{% from "components/icons.html" import dice_icon, chevron_down_icon, check_icon, select_arrow_icon, icon_use %}
+
+{# Rating Filter Component #}
+{% macro rating_filter(location='desktop', mode='rating', custom_buttons=[]) %}
+{% if mode == 'off' %}
+{# Hidden mode - render nothing #}
+{% elif mode == 'both' %}
+{# Both mode - collapsible dropdown with rating filter and custom buttons #}
+{% if location == 'mobile' %}
+<div class="surface p-3 mb-3 border block lg:hidden">
+    <details class="group">
+        <summary
+            class="flex items-center justify-between cursor-pointer font-bold text-xs uppercase tracking-wider hover:text-primary transition-colors list-none [&::-webkit-details-marker]:hidden select-none">
+            <span>{{ t('gallery.filtering') }}</span>
+            {{
+            chevron_down_icon(size=14, class="transition-transform duration-200 group-open:rotate-180 flex-shrink-0")
+            }}
+        </summary>
+        <div class="mt-2.5 pt-2.5 border-t space-y-2.5">
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">{{
+                    t('gallery.rating_filter') }}</div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {{ _rating_options('py-2') }}
+                </div>
+            </div>
+            {% if custom_buttons %}
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">{{ t('gallery.quick_filter')
+                    }}</div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {{ _custom_buttons(custom_buttons, 'py-2') }}
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </details>
+</div>
+{% else %}
+<div class="hidden lg:block mb-3">
+    <details class="group">
+        <summary
+            class="text-sm font-bold pb-1 border-b flex items-center justify-between cursor-pointer hover:text-primary transition-colors list-none [&::-webkit-details-marker]:hidden select-none group-open:mb-2.5">
+            <span>{{ t('gallery.filtering') }}</span>
+            {{
+            chevron_down_icon(size=14, class="transition-transform duration-200 group-open:rotate-180 flex-shrink-0")
+            }}
+        </summary>
+        <div class="space-y-2.5">
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">{{
+                    t('gallery.rating_filter') }}</div>
+                <div class="grid grid-cols-1 gap-1.5">
+                    {{ _rating_options('py-1') }}
+                </div>
+            </div>
+            {% if custom_buttons %}
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider mb-1 opacity-70">{{ t('gallery.quick_filter')
+                    }}</div>
+                <div class="grid grid-cols-1 gap-1.5">
+                    {{ _custom_buttons(custom_buttons, 'py-1') }}
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </details>
+</div>
+{% endif %}
+{% elif mode == 'custom' and custom_buttons %}
+{# Custom button mode #}
+{% if location == 'mobile' %}
+<div class="surface p-3 mb-4 border block lg:hidden">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        {{ _custom_buttons(custom_buttons, 'py-2') }}
+    </div>
+</div>
+{% else %}
+<div class="hidden lg:block mb-4">
+    <h3 class="text-sm font-bold mb-3 pb-1 border-b">{{ t('gallery.quick_filter') }}</h3>
+    <div class="grid grid-cols-1 gap-2 mb-3">
+        {{ _custom_buttons(custom_buttons, 'py-1') }}
+    </div>
+</div>
+{% endif %}
+{% else %}
+{# Default rating mode #}
+{% if location == 'mobile' %}
+<div class="surface p-3 mb-4 border block lg:hidden">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        {{ _rating_options('py-2') }}
+    </div>
+</div>
+{% else %}
+<div class="hidden lg:block mb-4">
+    <h3 class="text-sm font-bold mb-3 pb-1 border-b">{{ t('gallery.rating_filter') }}</h3>
+    <div class="grid grid-cols-1 gap-2 mb-3">
+        {{ _rating_options('py-1') }}
+    </div>
+</div>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% macro _rating_options(padding='py-1') %}
+{% for rating in ['safe', 'questionable', 'explicit'] %}
+<label class="flex-1">
+    <input type="checkbox" name="rating" value="{{ rating }}" class="hidden rating-filter-input">
+    <span
+        class="relative block text-center px-3 {{ padding }} border-1 cursor-pointer bg hover:border-primary transition-colors rating-filter-label">
+        {{ check_icon(size=12, stroke_width=3, class="absolute left-2 top-1/2 -translate-y-1/2 filter-check-icon") }}
+        <span>{{ t('common.' + rating) }}</span>
+    </span>
+</label>
+{% endfor %}
+{% endmacro %}
+
+{% macro _custom_buttons(buttons, padding='py-1') %}
+{% for button in buttons %}
+<label class="flex-1">
+    <input type="checkbox" name="custom_filter" value="{{ button.tags }}" class="hidden custom-filter-input">
+    <span
+        class="relative block text-center px-3 {{ padding }} border-1 cursor-pointer bg hover:border-primary transition-colors custom-filter-label">
+        {{ check_icon(size=12, stroke_width=3, class="absolute left-2 top-1/2 -translate-y-1/2 filter-check-icon") }}
+        <span>{{ button.title }}</span>
+    </span>
+</label>
+{% endfor %}
+{% endmacro %}
+
+
+{# Sorting Options Component #}
+
+{% macro sorting_options(sort_options=none, default_sort='uploaded_at', default_order='desc', show_wrapper=true,
+location='desktop', is_admin=false, show_set_default=false, album_default_sort=none, album_default_order=none) %}
+{% set standard_sort_options = {
+'uploaded_at': t('admin.settings.upload_date'),
+'custom_date': t('gallery.sort_custom_date'),
+'filename': t('admin.settings.file_name'),
+'file_size': t('admin.settings.file_size'),
+'file_type': t('admin.settings.file_type'),
+'tag_count': t('gallery.sort_tag_count'),
+'random': t('gallery.sort_random')
+} %}
+{% set options = sort_options if sort_options else standard_sort_options %}
+{% set suffix = '-mobile' if location == 'mobile' else '' %}
+
+{% if location == 'mobile' %}
+<div class="surface p-3 mb-4 border block lg:hidden">
+    {% elif show_wrapper %}
+    <div class="hidden lg:block mb-4">
+        <h3 class="text-sm font-bold mb-3 pb-1 border-b">{{ t('gallery.sort_by') }}</h3>
+        {% endif %}
+
+        {% if location != 'mobile' %}<div class="mb-3">{% endif %}
+
+            <div id="sort-controls{{ suffix }}" class="js-sort-controls flex gap-2 w-full items-stretch"
+                data-default-order="{{ default_order }}">
+                <div id="sort-by-select{{ suffix }}" class="custom-select js-sort-by-select flex-1 min-w-0"
+                    data-value="{{ default_sort }}">
+                    <button
+                        class="custom-select-trigger w-full flex items-center justify-between gap-3 px-2 py-1 bg border text-xs cursor-pointer hover:border-primary focus:outline-none focus:border-primary transition-colors"
+                        type="button">
+                        <span class="custom-select-value text">
+                            {{ options[default_sort] if default_sort in options else options[options|first] }}
+                        </span>
+                        {{ _select_arrow() }}
+                    </button>
+                    <div class="custom-select-dropdown bg border border-primary max-h-60 overflow-y-auto shadow-lg"
+                        style="z-index: 50;">
+                        {% for value in options %}
+                        <div class="custom-select-option px-3 py-2 cursor-pointer hover:surface text-xs transition-colors"
+                            data-value="{{ value }}">{{ options[value] }}</div>
+                        {% endfor %}
+                    </div>
+                </div>
+                <button id="sort-order-toggle{{ suffix }}" type="button"
+                    class="js-sort-order-toggle sort-order-toggle p-1 border bg text hover:border-primary transition-colors flex-shrink-0 cursor-pointer {{ default_order }}"
+                    data-order="{{ default_order }}" aria-label="{{ t('gallery.sort_toggle_order') }}"
+                    title="{{ t('gallery.sort_toggle_order') }}">
+                    {{ chevron_down_icon(size=16, class="sort-order-chevron") }}
+                </button>
+                <button id="sort-random-regen{{ suffix }}" type="button"
+                    class="js-sort-random-regen sort-random-regen p-1 border bg text hover:border-primary transition-colors flex-shrink-0 cursor-pointer hidden"
+                    aria-label="{{ t('gallery.sort_regen_random') }}" title="{{ t('gallery.sort_regen_random') }}">
+                    {{ dice_icon() }}
+                </button>
+                {% if is_admin %}
+                <button id="sort-edit-order{{ suffix }}" type="button"
+                    class="js-sort-edit-order sort-edit-order p-1 border bg text hover:border-primary transition-colors flex-shrink-0 cursor-pointer hidden"
+                    aria-label="{{ t('gallery.sort_edit_order') }}" title="{{ t('gallery.sort_edit_order') }}">
+                    {{ icon_use("edit", size=16) }}
+                </button>
+                {% endif %}
+                {% if is_admin and show_set_default %}
+                {% set is_current_album_default = album_default_sort is not none and album_default_sort == default_sort and (default_sort in ['manual', 'random'] or album_default_order == default_order) %}
+                <button id="sort-set-default{{ suffix }}" type="button"
+                    class="js-sort-set-default sort-set-default p-1 border transition-colors flex-shrink-0 cursor-pointer {{ 'border-primary bg-primary primary-text' if is_current_album_default else 'bg text hover:border-primary' }}"
+                    aria-label="{{ t('albums.clear_default_sort') if is_current_album_default else t('albums.set_default_sort') }}"
+                    title="{{ t('albums.clear_default_sort') if is_current_album_default else t('albums.set_default_sort') }}"
+                    aria-pressed="{{ 'true' if is_current_album_default else 'false' }}">
+                    {{ icon_use("pin", size=16) }}
+                </button>
+                {% endif %}
+            </div>
+
+            {% if location != 'mobile' %}
+        </div>
+        {% endif %}
+        {% if location == 'mobile' %}
+    </div>
+    {% elif show_wrapper %}
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro _select_arrow() %}
+{{ select_arrow_icon(size=12) }}
+{% endmacro %}
+
+{# Category Filter Component for Tags Gallery #}
+{% macro category_filter(location='desktop') %}
+{% if location == 'mobile' %}
+<div class="surface p-3 mb-3 border block lg:hidden">
+    <details class="group">
+        <summary
+            class="flex items-center justify-between cursor-pointer font-bold text-xs uppercase tracking-wider hover:text-primary transition-colors list-none [&::-webkit-details-marker]:hidden select-none">
+            <span>{{ t('admin.tags_management.categories') }}</span>
+            {{ chevron_down_icon(size=14, class="transition-transform duration-200 group-open:rotate-180 flex-shrink-0")
+            }}
+        </summary>
+        <div class="mt-2.5 pt-2.5 border-t">
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {{ _category_options('py-2') }}
+            </div>
+        </div>
+    </details>
+</div>
+{% else %}
+<div class="hidden lg:block pt-3 border-t">
+    <h3 class="text-sm font-bold mb-3 pb-1 border-b">{{ t('admin.tags_management.categories') }}</h3>
+    <div id="category-filters-container" class="grid grid-cols-1 gap-2">
+        {{ _category_options('py-1') }}
+    </div>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro _category_options(padding='py-1') %}
+{% for cat in ['general', 'artist', 'character', 'copyright', 'meta'] %}
+<label class="flex-1">
+    <input type="checkbox" name="tag_category" value="{{ cat }}"
+        class="hidden category-filter-input category-filter-checkbox" checked>
+    <span
+        class="relative block text-center px-3 {{ padding }} border-1 cursor-pointer bg transition-colors category-filter-label category-filter-label-{{ cat }} select-none"
+        data-category="{{ cat }}">
+        {{ check_icon(size=12, stroke_width=3, class="absolute left-2 top-1/2 -translate-y-1/2 filter-check-icon") }}
+        <span>{{ t('common.tag_category_' + cat) }}</span>
+    </span>
+</label>
+{% endfor %}
+{% endmacro %}
+
+{# Bulk Actions Component #}
+{% macro bulk_actions(buttons=['select_all', 'deselect_all', 'delete']) %}
+<div id="bulk-actions" style="display: none;" class="surface p-3 mb-4 border sticky z-20">
+    <p class="mb-2">{{ t('common.items_selected', count='<span id="selected-count">0</span>') | safe }}</p>
+    <div class="flex gap-2 flex-wrap">
+        {% if 'select_all' in buttons %}
+        <button id="select-all-btn" class="btn-primary px-3 py-1 cursor-pointer">
+            {{ t('gallery.select_all') }}
+        </button>
+        {% endif %}
+        {% if 'deselect_all' in buttons %}
+        <button id="deselect-all-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('gallery.deselect_all') }}
+        </button>
+        {% endif %}
+        {% if 'album' in buttons %}
+        <button id="bulk-album-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('common.add_to_albums') }}
+        </button>
+        {% endif %}
+        {% if 'manage_tags' in buttons %}
+        <button id="bulk-manage-tags-btn" class="btn px-3 py-1 flex items-center gap-1.5 cursor-pointer">
+            {{ t('common.manage_tags') }}
+        </button>
+        {% endif %}
+        {% if 'rating' in buttons %}
+        <button id="bulk-rating-btn" class="btn px-3 py-1 flex items-center gap-1.5 cursor-pointer">
+            {{ t('modal.bulk_rating.title') }}
+        </button>
+        {% endif %}
+        {% if 'custom_date' in buttons %}
+        <button id="bulk-custom-date-btn" class="btn px-3 py-1 flex items-center gap-1.5 cursor-pointer">
+            {{ t('modal.bulk_custom_date.title') }}
+        </button>
+        {% endif %}
+        {% if 'source' in buttons %}
+        <button id="bulk-source-btn" class="btn px-3 py-1 flex items-center gap-1.5 cursor-pointer">
+            {{ t('modal.bulk_source.title') }}
+        </button>
+        {% endif %}
+        {% if 'tag_category' in buttons %}
+        <button id="bulk-tag-category-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('admin.tags_management.tag_category') }}
+        </button>
+        {% endif %}
+        {% if 'tag_rating' in buttons %}
+        <button id="bulk-tag-rating-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('admin.tags_management.tag_rating') }}
+        </button>
+        {% endif %}
+        {% if 'tag_implies' in buttons %}
+        <button id="bulk-tag-implies-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('admin.tags_implications.implies_tags') }}
+        </button>
+        {% endif %}
+        {% if 'tag_merge' in buttons %}
+        <button id="bulk-tag-merge-btn" class="btn px-3 py-1 cursor-pointer">
+            {{ t('admin.tags_management.merge_into') }}
+        </button>
+        {% endif %}
+        {% if 'tag_remove' in buttons %}
+        <button id="bulk-tag-remove-btn" class="btn-danger px-3 py-1 cursor-pointer">
+            {{ t('common.remove') }}
+        </button>
+        {% endif %}
+        {% if 'remove' in buttons %}
+        <button id="bulk-remove-btn" class="btn-danger px-3 py-1 cursor-pointer">
+            {{ t('modal.bulk_remove_from_album.title') }}
+        </button>
+        {% endif %}
+        {% if 'delete' in buttons %}
+        <button id="bulk-delete-btn" class="btn-danger px-3 py-1 cursor-pointer">
+            {{ t('gallery.delete_selected') }}
+        </button>
+        {% endif %}
+    </div>
+</div>
+{% endmacro %}
+
+{# Page Jump Modal #}
+{% macro page_jump_modal() %}
+<div id="page-jump-modal" class="modal" style="display: none;">
+    <div class="modal-content surface border p-4" style="max-width: 300px;">
+        <h3 class="text-sm font-bold mb-3">{{ t('gallery.jump_to_page') }}</h3>
+        <input type="number" id="page-jump-input" min="1"
+            class="w-full bg px-3 py-2 border text-xs mb-3 focus:outline-none focus:border-primary hover:border-primary transition-colors">
+        <div class="flex gap-2">
+            <button id="page-jump-go" class="btn-primary flex-1 px-3 py-2 cursor-pointer">
+                {{ t('common.go') }}
+            </button>
+            <button id="page-jump-cancel" class="btn flex-1 px-3 py-2 cursor-pointer">
+                {{ t('common.cancel') }}
+            </button>
+        </div>
+    </div>
+</div>
+{% endmacro %}
+
+{# Loading Indicator #}
+{% macro loading_indicator(id='loading-indicator', text=None) %}
+<div id="{{ id }}" class="text-center py-8">
+    <div class="spinner"></div>
+    <p class="text-secondary mt-2">{{ text if text is not none else t('common.loading') }}</p>
+</div>
+{% endmacro %}
+
+{# Page Navigation #}
+{% macro page_navigation(id='page-nav') %}
+<div id="{{ id }}" class="surface p-3 mt-4 border" style="display: none;">
+    <div class="flex items-center justify-center gap-2 text-xs flex-wrap"></div>
+</div>
+{% endmacro %}
+
+{# Popular Tags Sidebar Section #}
+{% macro popular_tags_section() %}
+<h3 id="popular-tags-title" class="text-sm font-bold mb-2 pb-1 border-b">{{ t('gallery.popular_tags') }}</h3>
+<div id="popular-tags" class="text-xs">
+    <p class="text-secondary">{{ t('common.loading') }}</p>
+</div>
+{% endmacro %}
+
+{# Sidebar Container #}
+{% macro sidebar_start(class="") %}
+<div class="xl:col-span-1 lg:col-span-1{{ ' ' + class if class else '' }}">
+    <div class="surface p-3 border top-4">
+        {% endmacro %}
+
+        {% macro sidebar_end() %}
+    </div>
+</div>
+{% endmacro %}

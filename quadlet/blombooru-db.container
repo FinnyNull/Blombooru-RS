@@ -1,0 +1,12 @@
+[Container]
+Image=docker.io/library/postgres:17
+ContainerName=blombooru-db
+Network=blombooru.network
+EnvironmentFile=%h/blombooru/.env
+Volume=blombooru-pgdata.volume:/var/lib/postgresql/data
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

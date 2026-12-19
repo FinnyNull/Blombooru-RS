@@ -1,0 +1,6810 @@
+//! Local ONNX AI tagger (P5) plus the external HTTP tagger client.
+//!
+//! Ports upstream `backend/app/services/wd_tagger/*` semantics: model
+//! registry, label parsing (CSV / PixAI JSON / Camie JSON / TXT), WD14 /
+//! EVA02 / PixAI preprocessing, threshold + category extraction, multi-frame
+//! aggregation, blacklists, custom-model management, HF-cache downloads and
+//! the persistent background-job files under `data/ai_tagger_jobs/`.
+//!
+//! Inference runs through the `ort` crate with `load-dynamic`: the binary
+//! does not link ONNX Runtime. The CUDA images ship the runtime libraries
+//! on `LD_LIBRARY_PATH`; `ort::init_from` loads them explicitly. When
+//! `BLOMBOORU_WD_TAGGER_DEVICE=cuda` the CUDA execution provider is required
+//! and its absence is a hard error — never a silent CPU fallback.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Registry (upstream registry.py)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MODEL_NAME: &str = "wd-eva02-large-tagger-v3";
+pub const CUSTOM_MODEL_PREFIX: &str = "custom:";
+pub const MODEL_FILENAME: &str = "model.onnx";
+pub const LABEL_FILENAME: &str = "selected_tags.csv";
+
+pub const AVAILABLE_MODELS: &[(&str, &str)] = &[
+    ("pixai-tagger-v1.0", "noaione/pixai-tagger-v1.0-onnx"),
+    (
+        "wd-eva02-large-tagger-v3",
+        "SmilingWolf/wd-eva02-large-tagger-v3",
+    ),
+    (
+        "wd-vit-large-tagger-v3",
+        "SmilingWolf/wd-vit-large-tagger-v3",
+    ),
+    ("wd-swinv2-tagger-v3", "SmilingWolf/wd-swinv2-tagger-v3"),
+    ("wd-convnext-tagger-v3", "SmilingWolf/wd-convnext-tagger-v3"),
+    ("wd-vit-tagger-v3", "SmilingWolf/wd-vit-tagger-v3"),
+];
+
+const LEGACY_MODEL_VARIANTS: &[(&str, &[&str])] =
+    &[("pixai-tagger-v1.0", &["A1yCE/pixai-tagger-v1.0-onnx-fp16"])];
+
+fn repo_spec(repo_id: &str) -> Option<(&'static [&'static str], &'static str, &'static str, u64)> {
+    match repo_id {
+        "noaione/pixai-tagger-v1.0-onnx" => Some((
+            &["model.onnx", "model.onnx.data", "tags.json"],
+            "model.onnx",
+            "tags.json",
+            (1980.0 * 1024.0 * 1024.0) as u64,
+        )),
+        "A1yCE/pixai-tagger-v1.0-onnx-fp16" => Some((
+            &["model.onnx", "tags.json"],
+            "model.onnx",
+            "tags.json",
+            (935.4 * 1024.0 * 1024.0) as u64,
+        )),
+        _ => None,
+    }
+}
+
+fn repo_files(repo_id: &str) -> (Vec<&'static str>, &'static str, &'static str) {
+    match repo_spec(repo_id) {
+        Some((files, mf, lf, _)) => (files.to_vec(), mf, lf),
+        None => (
+            vec![MODEL_FILENAME, LABEL_FILENAME],
+            MODEL_FILENAME,
+            LABEL_FILENAME,
+        ),
+    }
+}
+
+fn speed_rank(model: &str) -> i64 {
+    match model {
+        "wd-vit-tagger-v3" => 1,
+        "wd-convnext-tagger-v3" => 2,
+        "wd-swinv2-tagger-v3" => 3,
+        "wd-eva02-large-tagger-v3" => 4,
+        "wd-vit-large-tagger-v3" => 5,
+        "pixai-tagger-v1.0" => 6,
+        _ => 99,
+    }
+}
+
+fn accuracy_rank(model: &str) -> i64 {
+    match model {
+        "pixai-tagger-v1.0" => 1,
+        "wd-eva02-large-tagger-v3" => 2,
+        "wd-vit-large-tagger-v3" => 3,
+        "wd-swinv2-tagger-v3" => 4,
+        "wd-convnext-tagger-v3" => 5,
+        "wd-vit-tagger-v3" => 6,
+        _ => 99,
+    }
+}
+
+fn optimal_batch_size(model: &str) -> i64 {
+    match model {
+        "pixai-tagger-v1.0" | "wd-convnext-tagger-v3" => 1,
+        "wd-eva02-large-tagger-v3" => 2,
+        "wd-vit-large-tagger-v3" => 5,
+        "wd-vit-tagger-v3" => 10,
+        "wd-swinv2-tagger-v3" => 15,
+        _ => 4,
+    }
+}
+
+fn download_size_bytes(model: &str, repo_id: &str) -> u64 {
+    if let Some((_, _, _, sz)) = repo_spec(repo_id) {
+        return sz;
+    }
+    let mb = match model {
+        "wd-vit-tagger-v3" => 379.3,
+        "wd-convnext-tagger-v3" => 375.3,
+        "wd-swinv2-tagger-v3" => 445.3,
+        "wd-eva02-large-tagger-v3" => 850.3,
+        "wd-vit-large-tagger-v3" => 1200.3,
+        "pixai-tagger-v1.0" => 1980.0,
+        _ => 500.0,
+    };
+    (mb * 1024.0 * 1024.0) as u64
+}
+
+pub fn builtin_repo(model: &str) -> Option<&'static str> {
+    AVAILABLE_MODELS
+        .iter()
+        .find(|(n, _)| *n == model)
+        .map(|(_, r)| *r)
+}
+
+pub fn is_custom_model_id(model: &str) -> bool {
+    model.starts_with(CUSTOM_MODEL_PREFIX)
+}
+
+/// Directory context resolved from settings by the caller.
+#[derive(Debug, Clone)]
+pub struct TaggerCtx {
+    pub models_dir: PathBuf,
+    pub custom_models_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl TaggerCtx {
+    pub fn custom_models_json(&self) -> PathBuf {
+        self.data_dir.join("custom_models.json")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model inference config (upstream ModelInferenceConfig + clamps)
+// ---------------------------------------------------------------------------
+
+pub const VALID_INPUT_LAYOUTS: &[&str] = &["auto", "nhwc", "nchw"];
+pub const VALID_COLOR_SPACES: &[&str] = &["bgr", "rgb"];
+pub const VALID_RESIZE_MODES: &[&str] = &["pad_white", "pad_black", "stretch"];
+pub const VALID_INTERPOLATIONS: &[&str] = &["bicubic", "bilinear", "lanczos"];
+pub const VALID_NORMALIZATIONS: &[&str] = &[
+    "none_255",
+    "zero_to_one",
+    "minus_one_to_one",
+    "imagenet",
+    "custom",
+];
+pub const VALID_OUTPUT_ACTIVATIONS: &[&str] = &["auto", "sigmoid", "none"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInferenceConfig {
+    pub batch_size: i64,
+    pub temperature: f64,
+    pub input_size: i64,
+    pub input_layout: String,
+    pub color_space: String,
+    pub resize_mode: String,
+    pub interpolation: String,
+    pub normalization: String,
+    pub norm_mean: [f64; 3],
+    pub norm_std: [f64; 3],
+    pub output_activation: String,
+    pub output_index: i64,
+}
+
+impl Default for ModelInferenceConfig {
+    fn default() -> Self {
+        ModelInferenceConfig {
+            batch_size: 1,
+            temperature: 1.0,
+            input_size: 448,
+            input_layout: "nhwc".into(),
+            color_space: "bgr".into(),
+            resize_mode: "pad_white".into(),
+            interpolation: "bicubic".into(),
+            normalization: "none_255".into(),
+            norm_mean: [0.5, 0.5, 0.5],
+            norm_std: [0.5, 0.5, 0.5],
+            output_activation: "none".into(),
+            output_index: 0,
+        }
+    }
+}
+
+impl ModelInferenceConfig {
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+}
+
+fn clamp_int(v: Option<&Value>, low: i64, high: i64, default: i64) -> i64 {
+    let parsed = v.and_then(|x| {
+        if x.is_boolean() {
+            None
+        } else {
+            x.as_f64().map(|f| f.round() as i64)
+        }
+    });
+    parsed.unwrap_or(default).clamp(low, high)
+}
+
+fn clamp_float(v: Option<&Value>, low: f64, high: f64, default: f64) -> f64 {
+    let parsed = v.and_then(|x| {
+        if x.is_boolean() {
+            None
+        } else {
+            x.as_f64().filter(|f| f.is_finite())
+        }
+    });
+    parsed.unwrap_or(default).clamp(low, high)
+}
+
+fn clamp_vec3(v: Option<&Value>, low: f64, high: f64, default: [f64; 3]) -> [f64; 3] {
+    if let Some(arr) = v.and_then(Value::as_array) {
+        if arr.len() == 3 {
+            return [
+                clamp_float(Some(&arr[0]), low, high, default[0]),
+                clamp_float(Some(&arr[1]), low, high, default[1]),
+                clamp_float(Some(&arr[2]), low, high, default[2]),
+            ];
+        }
+    }
+    [0.5, 0.5, 0.5]
+        .iter()
+        .enumerate()
+        .map(|(i, _)| clamp_float(None, low, high, default[i]))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or(default)
+}
+
+fn clean_enum(v: Option<&Value>, allowed: &[&str], default: &str) -> String {
+    if let Some(s) = v.and_then(Value::as_str) {
+        let lowered = s.trim().to_lowercase();
+        if allowed.contains(&lowered.as_str()) {
+            return lowered;
+        }
+    }
+    if allowed.contains(&default) {
+        default.to_string()
+    } else {
+        allowed[0].to_string()
+    }
+}
+
+pub fn clamp_model_config(
+    raw: Option<&Value>,
+    base: Option<&ModelInferenceConfig>,
+) -> ModelInferenceConfig {
+    let b = base.cloned().unwrap_or_default();
+    let get = |k: &str| raw.and_then(|r| r.get(k));
+    ModelInferenceConfig {
+        batch_size: clamp_int(get("batch_size"), 1, 64, b.batch_size),
+        temperature: clamp_float(get("temperature"), 0.05, 5.0, b.temperature),
+        input_size: clamp_int(get("input_size"), 64, 2048, b.input_size),
+        input_layout: clean_enum(get("input_layout"), VALID_INPUT_LAYOUTS, &b.input_layout),
+        color_space: clean_enum(get("color_space"), VALID_COLOR_SPACES, &b.color_space),
+        resize_mode: clean_enum(get("resize_mode"), VALID_RESIZE_MODES, &b.resize_mode),
+        interpolation: clean_enum(get("interpolation"), VALID_INTERPOLATIONS, &b.interpolation),
+        normalization: clean_enum(get("normalization"), VALID_NORMALIZATIONS, &b.normalization),
+        norm_mean: clamp_vec3(get("norm_mean"), -10.0, 10.0, b.norm_mean),
+        norm_std: clamp_vec3(get("norm_std"), 0.001, 10.0, b.norm_std),
+        output_activation: clean_enum(
+            get("output_activation"),
+            VALID_OUTPUT_ACTIVATIONS,
+            &b.output_activation,
+        ),
+        output_index: clamp_int(get("output_index"), 0, 15, b.output_index),
+    }
+}
+
+pub fn clamp_threshold(v: Option<&Value>, default: f64) -> f64 {
+    clamp_float(v, 0.0, 1.0, default)
+}
+
+pub fn builtin_default_config(model: &str) -> Option<ModelInferenceConfig> {
+    if model == "pixai-tagger-v1.0" {
+        return Some(ModelInferenceConfig {
+            batch_size: optimal_batch_size(model),
+            input_size: 1008,
+            input_layout: "nchw".into(),
+            color_space: "rgb".into(),
+            resize_mode: "pad_black".into(),
+            interpolation: "bilinear".into(),
+            normalization: "minus_one_to_one".into(),
+            output_activation: "sigmoid".into(),
+            ..ModelInferenceConfig::default()
+        });
+    }
+    if builtin_repo(model).is_some() {
+        return Some(ModelInferenceConfig {
+            batch_size: optimal_batch_size(model),
+            ..ModelInferenceConfig::default()
+        });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Labels (upstream parse_label_data)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TagData {
+    pub names: Vec<String>,
+    pub categories: Vec<String>,
+    pub is_pixai: bool,
+    pub label_format: String,
+}
+
+impl TagData {
+    pub fn num_labels(&self) -> usize {
+        self.names.len()
+    }
+    pub fn indices_for(&self, category: &str) -> Vec<usize> {
+        self.categories
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.as_str() == category)
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+pub fn normalize_category_name(raw: Option<&Value>) -> String {
+    match raw {
+        None | Some(Value::Null) => "general".into(),
+        Some(Value::Bool(_)) => "general".into(),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(0) => "general",
+            Some(1) => "artist",
+            Some(3) => "copyright",
+            Some(4) => "character",
+            Some(5) => "meta",
+            Some(9) => "rating",
+            _ => "general",
+        }
+        .into(),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_lowercase();
+            if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<i64>() {
+                    return normalize_category_name(Some(&json!(n)));
+                }
+            }
+            match t.as_str() {
+                "general" | "gen" => "general",
+                "character" | "char" | "characters" => "character",
+                "copyright" | "series" | "ip" | "copyrights" => "copyright",
+                "artist" | "style" | "creator" | "artists" => "artist",
+                "meta" | "metadata" | "year" => "meta",
+                "rating" | "ratings" => "rating",
+                _ => "general",
+            }
+            .into()
+        }
+        _ => "general".into(),
+    }
+}
+
+fn finalize_labels(
+    names: Vec<String>,
+    cats: Vec<String>,
+    format: &str,
+    is_pixai: bool,
+) -> Result<TagData, String> {
+    if names.is_empty() || !names.iter().any(|n| !n.trim().is_empty()) {
+        return Err("Label file contains no valid tags".into());
+    }
+    Ok(TagData {
+        names,
+        categories: cats,
+        is_pixai,
+        label_format: format.into(),
+    })
+}
+
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            row.push(std::mem::take(&mut field));
+        } else if c == '\n' || c == '\r' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(c);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.into_iter()
+        .filter(|r| !(r.len() == 1 && r[0].trim().is_empty()))
+        .collect()
+}
+
+pub fn parse_label_data(label_path: &Path) -> Result<TagData, String> {
+    let lower = label_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let text = std::fs::read_to_string(label_path)
+        .map_err(|e| format!("Failed to read label file '{}': {e}", label_path.display()))?;
+
+    if lower == "json" {
+        let data: Value =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid label JSON: {e}"))?;
+        return parse_label_json(&data);
+    }
+    if lower == "txt" {
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let n = lines.len();
+        return finalize_labels(lines, vec!["general".into(); n], "txt", false);
+    }
+    // CSV
+    let rows = parse_csv_rows(&text);
+    if rows.is_empty() {
+        return Err("CSV label file is empty".into());
+    }
+    let header = &rows[0];
+    let col = |names: &[&str]| -> Option<usize> {
+        header
+            .iter()
+            .position(|h| names.contains(&h.trim().to_lowercase().as_str()))
+    };
+    let name_col =
+        col(&["name", "tag", "tag_name"]).or(if header.len() == 1 { Some(0) } else { None });
+    let Some(name_col) = name_col else {
+        return Err("CSV label file must contain a 'name' or 'tag' column".into());
+    };
+    let cat_col = col(&["category"]);
+    let mut names = Vec::new();
+    let mut cats = Vec::new();
+    for r in &rows[1..] {
+        names.push(
+            r.get(name_col)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        );
+        cats.push(match cat_col.and_then(|c| r.get(c)) {
+            Some(v) => normalize_category_name(Some(&Value::String(v.clone()))),
+            None => "general".into(),
+        });
+    }
+    finalize_labels(names, cats, "csv", false)
+}
+
+fn parse_label_json(data: &Value) -> Result<TagData, String> {
+    if let Some(obj) = data.as_object() {
+        // PixAI v1.0
+        if let Some(cats) = obj.get("categories").and_then(Value::as_array) {
+            let mut max_end: i64 = 0;
+            for c in cats {
+                if let (Some(off), Some(tags)) = (
+                    c.get("offset").and_then(Value::as_i64),
+                    c.get("tags").and_then(Value::as_array),
+                ) {
+                    max_end = max_end.max(off + tags.len() as i64);
+                }
+            }
+            let num_classes = obj
+                .get("num_classes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(max_end);
+            if num_classes <= 0 {
+                return Err("PixAI label JSON contains no tag classes".into());
+            }
+            let n = num_classes as usize;
+            let mut names = vec![String::new(); n];
+            let mut all_cats = vec!["general".to_string(); n];
+            for c in cats {
+                let cname = normalize_category_name(c.get("name"));
+                let offset = c.get("offset").and_then(Value::as_i64).unwrap_or(0) as usize;
+                if let Some(tags) = c.get("tags").and_then(Value::as_array) {
+                    for (i, tag) in tags.iter().enumerate() {
+                        if offset + i < n {
+                            names[offset + i] = tag.as_str().unwrap_or_default().to_string();
+                            all_cats[offset + i] = cname.clone();
+                        }
+                    }
+                }
+            }
+            return finalize_labels(names, all_cats, "pixai_json", true);
+        }
+        // PixAI v0.9
+        if let (Some(tag_map), Some(tag_split)) = (
+            obj.get("tag_map").and_then(Value::as_object),
+            obj.get("tag_split").and_then(Value::as_object),
+        ) {
+            if tag_map.is_empty() {
+                return Err("tag_map in label JSON is empty".into());
+            }
+            let max_idx = tag_map
+                .values()
+                .filter_map(Value::as_i64)
+                .max()
+                .unwrap_or(0);
+            let n = (max_idx + 1) as usize;
+            let mut names = vec![String::new(); n];
+            let mut all_cats = vec!["general".to_string(); n];
+            let gen = tag_split
+                .get("gen_tag_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let char_count = tag_split
+                .get("character_tag_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            for (tag, idx_val) in tag_map {
+                if let Some(idx) = idx_val.as_i64() {
+                    if idx >= 0 && (idx as usize) < n {
+                        names[idx as usize] = tag.clone();
+                        if idx >= gen && idx < gen + char_count {
+                            all_cats[idx as usize] = "character".into();
+                        }
+                    }
+                }
+            }
+            return finalize_labels(names, all_cats, "pixai_v09_json", true);
+        }
+        // Camie
+        let tag_mapping = obj
+            .get("dataset_info")
+            .and_then(|d| d.get("tag_mapping"))
+            .or_else(|| obj.get("tag_mapping"))
+            .or_else(|| {
+                if obj.contains_key("idx_to_tag") {
+                    Some(data)
+                } else {
+                    None
+                }
+            });
+        if let Some(tm) = tag_mapping
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("idx_to_tag"))
+            .and_then(Value::as_object)
+        {
+            if tm.is_empty() {
+                return Err("idx_to_tag in label JSON is empty".into());
+            }
+            let tag_to_cat: HashMap<String, Value> = tag_mapping
+                .and_then(|m| m.get("tag_to_category"))
+                .and_then(Value::as_object)
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let max_idx = tm
+                .keys()
+                .filter_map(|k| k.parse::<i64>().ok())
+                .max()
+                .unwrap_or(0);
+            let n = (max_idx + 1) as usize;
+            let mut names = vec![String::new(); n];
+            let mut all_cats = vec!["general".to_string(); n];
+            for (k2, tag) in tm {
+                if let Ok(idx) = k2.parse::<usize>() {
+                    if idx < n {
+                        let ts = tag.as_str().unwrap_or_default().to_string();
+                        all_cats[idx] = normalize_category_name(tag_to_cat.get(&ts));
+                        names[idx] = ts;
+                    }
+                }
+            }
+            return finalize_labels(names, all_cats, "camie_json", false);
+        }
+        if !obj.is_empty() {
+            // {"tag": idx}
+            if obj.values().all(|v| v.is_i64() && !v.is_boolean()) {
+                let max_idx = obj.values().filter_map(Value::as_i64).min();
+                let _ = max_idx;
+                let hi = obj.values().filter_map(Value::as_i64).max().unwrap_or(0);
+                if hi < 0 {
+                    return Err("Tag index in JSON cannot be negative".into());
+                }
+                let n = (hi + 1) as usize;
+                let mut names = vec![String::new(); n];
+                for (tag, idx_val) in obj {
+                    if let Some(idx) = idx_val.as_i64() {
+                        if idx >= 0 && (idx as usize) < n {
+                            names[idx as usize] = tag.clone();
+                        }
+                    }
+                }
+                return finalize_labels(names, vec!["general".into(); n], "dict_json", false);
+            }
+            // {"0": "tag"} / {"0": {"name":..,"category":..}}
+            if obj
+                .keys()
+                .all(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()))
+            {
+                let hi = obj
+                    .keys()
+                    .filter_map(|k| k.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0);
+                let n = hi + 1;
+                let mut names = vec![String::new(); n];
+                let mut all_cats = vec!["general".to_string(); n];
+                for (k2, v) in obj {
+                    if let Ok(idx) = k2.parse::<usize>() {
+                        if idx < n {
+                            if let Some(d) = v.as_object() {
+                                names[idx] = d
+                                    .get("name")
+                                    .or_else(|| d.get("tag"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                all_cats[idx] = normalize_category_name(d.get("category"));
+                            } else {
+                                names[idx] = v.as_str().unwrap_or_default().to_string();
+                            }
+                        }
+                    }
+                }
+                return finalize_labels(names, all_cats, "dict_json", false);
+            }
+        }
+        return Err("Unsupported JSON label file structure".into());
+    }
+    if let Some(arr) = data.as_array() {
+        if arr.is_empty() {
+            return Err("Unsupported JSON label file structure".into());
+        }
+        let mut names = Vec::new();
+        let mut cats = Vec::new();
+        for item in arr {
+            if let Some(d) = item.as_object() {
+                names.push(
+                    d.get("name")
+                        .or_else(|| d.get("tag"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                cats.push(normalize_category_name(d.get("category")));
+            } else {
+                names.push(item.as_str().unwrap_or_default().to_string());
+                cats.push("general".into());
+            }
+        }
+        return finalize_labels(names, cats, "list_json", false);
+    }
+    Err("Unsupported JSON label file structure".into())
+}
+
+// ---------------------------------------------------------------------------
+// Custom models (data/custom_models.json + data/custom_models/<slug>/)
+// ---------------------------------------------------------------------------
+
+pub fn load_custom_models_map(ctx: &TaggerCtx) -> Map<String, Value> {
+    match std::fs::read_to_string(ctx.custom_models_json()) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default(),
+        Err(_) => Map::new(),
+    }
+}
+
+fn save_custom_models_map(ctx: &TaggerCtx, map: &Map<String, Value>) -> Result<(), String> {
+    let path = ctx.custom_models_json();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", random_hex(8)));
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&Value::Object(map.clone())).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+pub fn custom_model_entry(ctx: &TaggerCtx, model_id: &str) -> Option<Value> {
+    load_custom_models_map(ctx).get(model_id).cloned()
+}
+
+pub fn custom_model_ids(ctx: &TaggerCtx) -> Vec<String> {
+    load_custom_models_map(ctx).keys().cloned().collect()
+}
+
+fn safe_model_dir(ctx: &TaggerCtx, slug: &str) -> Result<PathBuf, String> {
+    if slug.is_empty()
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains("..")
+        || slug.starts_with('.')
+    {
+        return Err("Invalid custom model slug".into());
+    }
+    let root = ctx.custom_models_dir.clone();
+    let candidate = root.join(slug);
+    let root_c = root.canonicalize().unwrap_or(root.clone());
+    match candidate.canonicalize() {
+        Ok(c) => {
+            if !c.starts_with(&root_c) || c == root_c {
+                return Err("Custom model path escapes storage root".into());
+            }
+            Ok(c)
+        }
+        Err(_) => Ok(candidate),
+    }
+}
+
+pub fn custom_model_paths(ctx: &TaggerCtx, model_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    let entry = custom_model_entry(ctx, model_id)
+        .ok_or_else(|| format!("Custom model '{model_id}' not found"))?;
+    let slug = entry
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let dir = safe_model_dir(ctx, &slug)?;
+    let mf = entry
+        .get("model_file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let lf = entry
+        .get("label_file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mf_name = Path::new(mf)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lf_name = Path::new(lf)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok((dir.join(mf_name), dir.join(lf_name)))
+}
+
+pub fn custom_files_present(ctx: &TaggerCtx, model_id: &str) -> bool {
+    match custom_model_paths(ctx, model_id) {
+        Ok((m, l)) => m.is_file() && l.is_file(),
+        Err(_) => false,
+    }
+}
+
+pub fn custom_default_config(ctx: &TaggerCtx, model_id: &str) -> Option<ModelInferenceConfig> {
+    let entry = custom_model_entry(ctx, model_id)?;
+    Some(clamp_model_config(entry.get("default_config"), None))
+}
+
+pub fn custom_effective_config(ctx: &TaggerCtx, model_id: &str) -> Option<ModelInferenceConfig> {
+    let entry = custom_model_entry(ctx, model_id)?;
+    let default = clamp_model_config(entry.get("default_config"), None);
+    Some(clamp_model_config(entry.get("config"), Some(&default)))
+}
+
+pub fn custom_update_config(
+    ctx: &TaggerCtx,
+    model_id: &str,
+    raw: &Value,
+) -> Result<ModelInferenceConfig, String> {
+    let mut map = load_custom_models_map(ctx);
+    let entry = map
+        .get_mut(model_id)
+        .ok_or_else(|| format!("Custom model '{model_id}' not found"))?;
+    let default_cfg = clamp_model_config(entry.get("default_config"), None);
+    let current = clamp_model_config(entry.get("config"), Some(&default_cfg));
+    let mut merged = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
+    if let (Some(mo), Some(ro)) = (merged.as_object_mut(), raw.as_object()) {
+        for (k, v) in ro {
+            mo.insert(k.clone(), v.clone());
+        }
+    }
+    let clamped = clamp_model_config(Some(&merged), Some(&default_cfg));
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("config".into(), clamped.to_value());
+        obj.insert("updated_at".into(), json!(utc_now_iso()));
+    }
+    save_custom_models_map(ctx, &map)?;
+    Ok(clamped)
+}
+
+pub fn custom_delete_model(ctx: &TaggerCtx, model_id: &str) -> Result<Value, String> {
+    let mut map = load_custom_models_map(ctx);
+    let entry = map
+        .remove(model_id)
+        .ok_or_else(|| format!("Custom model '{model_id}' not found"))?;
+    if let Some(slug) = entry.get("slug").and_then(Value::as_str) {
+        if let Ok(dir) = safe_model_dir(ctx, slug) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    save_custom_models_map(ctx, &map)?;
+    Ok(entry)
+}
+
+pub fn custom_size_bytes(ctx: &TaggerCtx, model_id: &str) -> u64 {
+    let Some(entry) = custom_model_entry(ctx, model_id) else {
+        return 0;
+    };
+    if let Some(slug) = entry.get("slug").and_then(Value::as_str) {
+        if let Ok(dir) = safe_model_dir(ctx, slug) {
+            let mut total = 0u64;
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if e.path().is_file() {
+                        total += e.metadata().map(|m| m.len()).unwrap_or(0);
+                    }
+                }
+            }
+            return total;
+        }
+    }
+    entry.get("size_bytes").and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in name.chars() {
+        let mapped = if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            c.to_ascii_lowercase()
+        } else if c.is_whitespace() {
+            '-'
+        } else {
+            continue;
+        };
+        if mapped == '-' || mapped == '_' {
+            if last_dash || out.is_empty() {
+                continue;
+            }
+            last_dash = true;
+            out.push('-');
+        } else {
+            last_dash = false;
+            out.push(mapped);
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.', '_']).to_string();
+    let cut: String = trimmed.chars().take(64).collect();
+    let cut = cut.trim_end_matches(['-', '.', '_']).to_string();
+    if cut.is_empty() {
+        "model".into()
+    } else {
+        cut
+    }
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).unwrap_or_else(|_| {
+        // Fallback: time-based (only used for temp file names).
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((t >> ((i % 8) * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(31);
+        }
+    });
+    hex::encode(buf)
+}
+
+pub fn utc_now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+pub fn sanitize_uploaded_filename(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Uploaded file is missing a filename".into());
+    }
+    let cleaned = raw.trim().replace('\\', "/");
+    let base = Path::new(&cleaned)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if base.is_empty() || base == "." || base == ".." || base.starts_with('.') {
+        return Err(format!("Invalid filename: '{raw}'"));
+    }
+    if base.len() > 200 {
+        let prefix: String = base.chars().take(40).collect();
+        return Err(format!("Filename is too long: '{prefix}...'"));
+    }
+    if base
+        .chars()
+        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
+        return Err("Filename contains invalid control characters".into());
+    }
+    Ok(base)
+}
+
+/// Returns (safe_name, role) where role is model|label|config|extra.
+pub fn classify_uploaded_filename(filename: &str) -> Result<(String, String), String> {
+    let safe = sanitize_uploaded_filename(filename)?;
+    let lower = safe.to_lowercase();
+    if [
+        "config.json",
+        "preprocessor_config.json",
+        "model_config.json",
+    ]
+    .contains(&lower.as_str())
+    {
+        return Ok((safe, "config".into()));
+    }
+    let ext = Path::new(&lower)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let role = match ext.as_str() {
+        ".onnx" => "model",
+        ".csv" | ".json" | ".txt" => "label",
+        ".data" | ".onnx_data" | ".pb" | ".bin" | ".weights" => "extra",
+        _ => {
+            return Err(format!(
+                "Unsupported file type '{safe}'. Allowed extensions: .onnx (model), .csv/.json/.txt (labels or config.json), .data/.onnx_data/.pb/.bin/.weights (external weights)."
+            ))
+        }
+    };
+    Ok((safe, role.into()))
+}
+
+fn is_model_config_json(path: &Path) -> bool {
+    if path.extension().map(|e| e.to_string_lossy().to_lowercase()) != Some("json".into()) {
+        return false;
+    }
+    let Ok(data) = std::fs::read_to_string(path).and_then(|t| {
+        serde_json::from_str::<Value>(&t)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) else {
+        return false;
+    };
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    if ["categories", "tag_map", "idx_to_tag", "tag_mapping"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        return false;
+    }
+    if obj
+        .get("dataset_info")
+        .and_then(|d| d.get("tag_mapping"))
+        .is_some()
+    {
+        return false;
+    }
+    [
+        "input_size",
+        "test_input_size",
+        "pretrained_cfg",
+        "mean",
+        "std",
+        "image_mean",
+        "image_std",
+        "interpolation",
+        "crop_mode",
+        "architecture",
+        "hf_hub_id",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+}
+
+const IMAGENET_MEAN: [f64; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f64; 3] = [0.229, 0.224, 0.225];
+
+type ParsedModelConfig = (
+    Map<String, Value>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse_model_config_json(path: &Path) -> Result<ParsedModelConfig, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to parse config file '{}': {e}", path.display()))?;
+    let raw: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Failed to parse config file '{}': {e}", path.display()))?;
+    let Some(raw_obj) = raw.as_object() else {
+        return Err(format!(
+            "Config file '{}' must be a JSON object.",
+            path.display()
+        ));
+    };
+    let mut merged: Map<String, Value> = Map::new();
+    if let Some(pc) = raw_obj.get("pretrained_cfg").and_then(Value::as_object) {
+        for (k, v) in pc {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in raw_obj {
+        merged.insert(k.clone(), v.clone());
+    }
+    let get = |k: &str| merged.get(k);
+    let mut overrides: Map<String, Value> = Map::new();
+
+    let size_spec = get("test_input_size")
+        .or_else(|| get("input_size"))
+        .cloned();
+    match &size_spec {
+        Some(Value::Array(a)) if (a.len() == 3 || a.len() == 4) => {
+            let dims: Vec<i64> = a.iter().filter_map(Value::as_i64).collect();
+            if dims.len() == a.len() && dims.iter().all(|d| *d > 0) {
+                let dims3: &[i64] = if dims.len() == 4 { &dims[1..] } else { &dims };
+                if dims3[0] == 3 {
+                    overrides.insert("input_layout".into(), json!("nchw"));
+                    overrides.insert("input_size".into(), json!(dims3[1]));
+                } else if dims3[2] == 3 {
+                    overrides.insert("input_layout".into(), json!("nhwc"));
+                    overrides.insert("input_size".into(), json!(dims3[0]));
+                }
+            }
+        }
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i > 0 {
+                    overrides.insert("input_size".into(), json!(i));
+                }
+            }
+        }
+        _ => {
+            if let Some(size) = get("size").and_then(Value::as_object) {
+                let dim = size
+                    .get("height")
+                    .or_else(|| size.get("width"))
+                    .or_else(|| size.get("shortest_edge"))
+                    .and_then(Value::as_i64);
+                if let Some(d) = dim {
+                    if d > 0 {
+                        overrides.insert("input_size".into(), json!(d));
+                    }
+                }
+            }
+        }
+    }
+
+    match get("interpolation").and_then(Value::as_str) {
+        Some(interp) => {
+            let mapped = match interp.trim().to_lowercase().as_str() {
+                "bicubic" | "cubic" => Some("bicubic"),
+                "bilinear" | "linear" => Some("bilinear"),
+                "lanczos" => Some("lanczos"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                overrides.insert("interpolation".into(), json!(m));
+            }
+        }
+        None => {
+            if let Some(r) = get("resample").and_then(Value::as_i64) {
+                let m = match r {
+                    1 => Some("lanczos"),
+                    2 => Some("bilinear"),
+                    3 => Some("bicubic"),
+                    _ => None,
+                };
+                if let Some(m) = m {
+                    overrides.insert("interpolation".into(), json!(m));
+                }
+            }
+        }
+    }
+
+    if let Some(cm) = get("crop_mode").and_then(Value::as_str) {
+        match cm.trim().to_lowercase().as_str() {
+            "squash" => {
+                overrides.insert("resize_mode".into(), json!("stretch"));
+            }
+            "border" | "pad" | "letterbox" => {
+                let fill = get("fill_color");
+                let black = matches!(fill, Some(Value::Number(n)) if n.as_i64() == Some(0))
+                    || matches!(fill, Some(Value::Array(a)) if a.len() == 3 && a.iter().all(|v| v.as_i64() == Some(0)));
+                overrides.insert(
+                    "resize_mode".into(),
+                    json!(if black { "pad_black" } else { "pad_white" }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let raw_mean = get("mean").or_else(|| get("image_mean")).cloned();
+    let raw_std = get("std").or_else(|| get("image_std")).cloned();
+    let vec3 = |v: &Option<Value>| -> Option<[f64; 3]> {
+        let arr = v.as_ref()?.as_array()?;
+        if arr.len() != 3 {
+            return None;
+        }
+        Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+    };
+    if let (Some(m), Some(s)) = (vec3(&raw_mean), vec3(&raw_std)) {
+        overrides.insert("color_space".into(), json!("rgb"));
+        overrides.insert("norm_mean".into(), json!(m));
+        overrides.insert("norm_std".into(), json!(s));
+        let close =
+            |a: [f64; 3], b: [f64; 3]| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 1e-3);
+        let norm = if close(m, IMAGENET_MEAN) && close(s, IMAGENET_STD) {
+            "imagenet"
+        } else if close(m, [0.5, 0.5, 0.5]) && close(s, [0.5, 0.5, 0.5]) {
+            "minus_one_to_one"
+        } else if close(m, [0.0, 0.0, 0.0]) && close(s, [1.0, 1.0, 1.0]) {
+            "zero_to_one"
+        } else {
+            "custom"
+        };
+        overrides.insert("normalization".into(), json!(norm));
+    } else if get("do_rescale") == Some(&Value::Bool(false)) {
+        overrides.insert("normalization".into(), json!("none_255"));
+    }
+
+    let suggested = get("hf_hub_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().rsplit('/').next().unwrap_or(s).to_string())
+        .or_else(|| {
+            get("architecture")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        });
+    let num_classes = get("num_classes")
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0);
+    let hf = get("hf_hub_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    let arch = get("architecture")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    Ok((overrides, suggested, num_classes, hf, arch))
+}
+
+// ---------------------------------------------------------------------------
+// ONNX Runtime plumbing (load-dynamic, explicit providers)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePref {
+    Auto,
+    Cuda,
+    Cpu,
+}
+
+pub fn device_pref() -> DevicePref {
+    match std::env::var("BLOMBOORU_WD_TAGGER_DEVICE")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
+        "cuda" => DevicePref::Cuda,
+        "cpu" => DevicePref::Cpu,
+        _ => DevicePref::Auto,
+    }
+}
+
+fn ort_lib_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        if !p.trim().is_empty() {
+            out.push(PathBuf::from(p.trim()));
+            return out;
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["onnxruntime.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libonnxruntime.dylib"]
+    } else {
+        &["libonnxruntime.so"]
+    };
+    if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+        for dir in ld.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            for n in names {
+                out.push(Path::new(dir).join(n));
+            }
+            // versioned sonames (libonnxruntime.so.1.x)
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if names.iter().any(|n| name.starts_with(n)) {
+                        out.push(e.path());
+                    }
+                }
+            }
+        }
+    }
+    for dir in [
+        "/usr/local/lib",
+        "/usr/lib",
+        "/usr/lib64",
+        "/opt/cuda-libs/onnxruntime/capi",
+    ] {
+        for n in names {
+            out.push(Path::new(dir).join(n));
+        }
+    }
+    out.push(PathBuf::from(names[0]));
+    out
+}
+
+fn ort_env() -> Result<&'static ort::environment::Environment, String> {
+    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+    let cell = ENV.get_or_init(|| {
+        let mut last_err: Option<String> = None;
+        for cand in ort_lib_candidates() {
+            match ort::init_from(&cand) {
+                Ok(builder) => match builder.build() {
+                    Ok(env) => return Ok(env),
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "ONNX Runtime init failed ({}): {e}",
+                            cand.display()
+                        ))
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(format!(
+                        "failed to load ONNX Runtime from {}: {e}",
+                        cand.display()
+                    ));
+                }
+            }
+            // init_from loads the dylib globally on first success; a failed
+            // build() is terminal, a failed load lets us try the next path.
+            if last_err
+                .as_deref()
+                .map(|m| m.contains("init failed"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        Err(format!(
+            "ONNX Runtime library is not available (set ORT_DYLIB_PATH or use a CUDA image): {}",
+            last_err.unwrap_or_default()
+        ))
+    });
+    match cell {
+        Ok(env) => Ok(env),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+pub fn ort_available() -> bool {
+    ort_env().is_ok()
+}
+
+fn cuda_provider_available() -> bool {
+    use ort::ep::ExecutionProvider;
+    matches!(
+        <ort::ep::CUDA as ExecutionProvider>::is_available(),
+        Ok(true)
+    )
+}
+
+/// Whether an NVIDIA GPU device node is visible (CDI/nvidia-container
+/// passthrough creates /dev/nvidia0 etc.; bare-metal driver does too).
+/// ONNX Runtime will happily register the CUDA EP and then silently run
+/// ops on CPU when no device exists, so `device=cuda` gates on this to
+/// fail loud instead.
+fn cuda_device_visible() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/dev") {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                let rest = name.strip_prefix("nvidia").unwrap_or("");
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Resolves execution providers honoring BLOMBOORU_WD_TAGGER_DEVICE.
+/// `cuda` with no CUDA provider is a hard error (fail loud, no fallback).
+fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, String), String> {
+    use ort::ep::ArenaExtendStrategy;
+    let cpu = || ort::ep::CPU::default().with_arena_allocator(true).build();
+    match device_pref() {
+        DevicePref::Cpu => Ok((vec![cpu()], "CPUExecutionProvider".into())),
+        DevicePref::Cuda => {
+            if !cuda_provider_available() {
+                return Err(
+                    "BLOMBOORU_WD_TAGGER_DEVICE=cuda was set, but this ONNX Runtime build has no \
+                     CUDAExecutionProvider. Are you running the -cuda image / installed onnxruntime-gpu?"
+                        .into(),
+                );
+            }
+            if !cuda_device_visible() {
+                return Err(
+                    "BLOMBOORU_WD_TAGGER_DEVICE=cuda was set, but no NVIDIA GPU device is visible \
+                     (/dev/nvidia* not present). Refusing to silently fall back to CPU."
+                        .into(),
+                );
+            }
+            let cuda = ort::ep::CUDA::default()
+                .with_device_id(0)
+                .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                .build();
+            Ok((vec![cuda, cpu()], "CUDAExecutionProvider".into()))
+        }
+        DevicePref::Auto => {
+            if cuda_provider_available() && cuda_device_visible() {
+                let cuda = ort::ep::CUDA::default()
+                    .with_device_id(0)
+                    .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    .build();
+                Ok((vec![cuda, cpu()], "CUDAExecutionProvider".into()))
+            } else {
+                Ok((vec![cpu()], "CPUExecutionProvider".into()))
+            }
+        }
+    }
+}
+
+fn build_session(model_path: &Path, cpu_only: bool) -> Result<ort::session::Session, String> {
+    let env = ort_env()?;
+    let (providers, _name) = if cpu_only {
+        (
+            vec![ort::ep::CPU::default().with_arena_allocator(true).build()],
+            "CPUExecutionProvider".to_string(),
+        )
+    } else {
+        resolve_providers()?
+    };
+    build_session_with_providers(env, model_path, &providers)
+}
+
+fn build_session_with_providers(
+    env: &ort::environment::Environment,
+    model_path: &Path,
+    providers: &[ort::ep::ExecutionProviderDispatch],
+) -> Result<ort::session::Session, String> {
+    let builder = ort::session::Session::builder(env).map_err(|e| e.to_string())?;
+    let mut builder = builder
+        .with_execution_providers(providers)
+        .unwrap_or_else(|e| e.recover())
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
+        .unwrap_or_else(|e| e.recover());
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    builder = builder
+        .with_intra_threads(threads)
+        .unwrap_or_else(|e| e.recover())
+        .with_inter_threads((threads / 2).max(1))
+        .unwrap_or_else(|e| e.recover());
+    builder
+        .commit_from_file(model_path)
+        .map_err(|e| format!("failed to load ONNX model '{}': {e}", model_path.display()))
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub input_name: String,
+    pub input_shape: Vec<i64>,
+    pub input_is_f16: bool,
+    pub is_nchw: bool,
+    pub static_spatial_size: Option<i64>,
+    pub detected_size: i64,
+    pub fixed_batch_one: bool,
+    pub outputs: Vec<Value>,
+}
+
+fn inspect_session(sess: &ort::session::Session) -> Result<SessionMeta, String> {
+    let inputs = sess.inputs();
+    if inputs.is_empty() {
+        return Err("ONNX model defines no input tensors".into());
+    }
+    let outputs_slice = sess.outputs();
+    if outputs_slice.is_empty() {
+        return Err("ONNX model defines no output tensors".into());
+    }
+    let in0 = &inputs[0];
+    let shape: Vec<i64> = in0
+        .dtype()
+        .tensor_shape()
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    let input_is_f16 = in0.dtype().tensor_type() == Some(ort::value::TensorElementType::Float16);
+    let is_nchw = shape.len() == 4 && shape[1] == 3;
+    let static_spatial_size = if is_nchw {
+        let h = shape.get(2).copied().filter(|d| *d > 0);
+        let w = shape.get(3).copied().filter(|d| *d > 0);
+        h.or(w)
+    } else {
+        let h = shape.get(1).copied().filter(|d| *d > 0);
+        let w = shape.get(2).copied().filter(|d| *d > 0);
+        h.or(w)
+    };
+    let detected_size = static_spatial_size.unwrap_or(if is_nchw { 1008 } else { 448 });
+    let fixed_batch_one = shape.first().copied() == Some(1);
+    let outputs: Vec<Value> = outputs_slice
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let oshape: Vec<Value> = o
+                .dtype()
+                .tensor_shape()
+                .map(|s| {
+                    s.iter()
+                        .map(|d| if *d >= 0 { json!(*d) } else { json!("dynamic") })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "index": i,
+                "name": o.name(),
+                "shape": oshape,
+                "type": o.dtype().tensor_type().map(|t| format!("{t:?}")).unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(SessionMeta {
+        input_name: in0.name().to_string(),
+        input_shape: shape,
+        input_is_f16,
+        is_nchw,
+        static_spatial_size,
+        detected_size,
+        fixed_batch_one,
+        outputs,
+    })
+}
+
+fn shape_to_value(shape: &[i64]) -> Vec<Value> {
+    shape
+        .iter()
+        .map(|d| if *d >= 0 { json!(*d) } else { json!("dynamic") })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Model resolution: HF cache, custom models, descriptors
+// ---------------------------------------------------------------------------
+
+fn hf_repo_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
+    models_dir.join(format!("models--{}", repo_id.replace('/', "--")))
+}
+
+pub fn find_repo_file(models_dir: &Path, repo_id: &str, filename: &str) -> Option<PathBuf> {
+    let repo_dir = hf_repo_dir(models_dir, repo_id);
+    let snapshots = repo_dir.join("snapshots");
+    if let Ok(rd) = std::fs::read_dir(&snapshots) {
+        let found = rd
+            .flatten()
+            .map(|e| e.path().join(filename))
+            .find(|p| p.exists());
+        if let Some(p) = found {
+            return Some(p);
+        }
+    }
+    // Direct layouts tolerated for manually staged models.
+    [
+        repo_dir.join(filename),
+        models_dir.join(repo_id.replace('/', "--")).join(filename),
+        models_dir.join(filename),
+    ]
+    .into_iter()
+    .find(|cand| cand.exists())
+}
+
+pub fn repo_downloaded(models_dir: &Path, repo_id: &str) -> bool {
+    let (files, _, _) = repo_files(repo_id);
+    files
+        .iter()
+        .all(|f| find_repo_file(models_dir, repo_id, f).is_some())
+}
+
+pub fn active_repo_id(ctx: &TaggerCtx, model: &str) -> Option<String> {
+    let primary = builtin_repo(model)?;
+    if repo_downloaded(&ctx.models_dir, primary) {
+        return Some(primary.to_string());
+    }
+    if let Some((_, legacy)) = LEGACY_MODEL_VARIANTS.iter().find(|(n, _)| *n == model) {
+        for lr in *legacy {
+            if repo_downloaded(&ctx.models_dir, lr) {
+                return Some(lr.to_string());
+            }
+        }
+    }
+    Some(primary.to_string())
+}
+
+pub fn is_valid_model(ctx: &TaggerCtx, model: &str) -> bool {
+    if is_custom_model_id(model) {
+        return custom_model_entry(ctx, model).is_some();
+    }
+    builtin_repo(model).is_some()
+}
+
+pub fn is_model_downloaded(ctx: &TaggerCtx, model: &str) -> bool {
+    if is_custom_model_id(model) {
+        return custom_files_present(ctx, model);
+    }
+    let Some(primary) = builtin_repo(model) else {
+        return false;
+    };
+    if repo_downloaded(&ctx.models_dir, primary) {
+        return true;
+    }
+    if let Some((_, legacy)) = LEGACY_MODEL_VARIANTS.iter().find(|(n, _)| *n == model) {
+        for lr in *legacy {
+            if repo_downloaded(&ctx.models_dir, lr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn all_model_ids(ctx: &TaggerCtx) -> Vec<String> {
+    let mut ids: Vec<String> = AVAILABLE_MODELS
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    ids.extend(custom_model_ids(ctx));
+    ids
+}
+
+pub fn get_display_name(ctx: &TaggerCtx, model: &str) -> String {
+    if is_custom_model_id(model) {
+        if let Some(e) = custom_model_entry(ctx, model) {
+            if let Some(d) = e.get("display_name").and_then(Value::as_str) {
+                if !d.is_empty() {
+                    return d.to_string();
+                }
+            }
+        }
+    }
+    model.to_string()
+}
+
+pub fn default_config_for(ctx: &TaggerCtx, model: &str) -> Option<ModelInferenceConfig> {
+    if is_custom_model_id(model) {
+        return custom_default_config(ctx, model);
+    }
+    builtin_default_config(model)
+}
+
+pub fn effective_config_for(
+    ctx: &TaggerCtx,
+    wd: &Value,
+    model: &str,
+) -> Option<ModelInferenceConfig> {
+    if is_custom_model_id(model) {
+        return custom_effective_config(ctx, model);
+    }
+    let default = builtin_default_config(model)?;
+    let overrides = wd
+        .get("model_settings")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(model))
+        .cloned();
+    Some(clamp_model_config(overrides.as_ref(), Some(&default)))
+}
+
+pub fn model_download_size_mb(ctx: &TaggerCtx, model: &str) -> Value {
+    if is_custom_model_id(model) {
+        let b = custom_size_bytes(ctx, model);
+        return json!((b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0);
+    }
+    let repo = active_repo_id(ctx, model).unwrap_or_default();
+    let bytes = download_size_bytes(model, &repo);
+    json!((bytes as f64 / (1024.0 * 1024.0)).round() as i64)
+}
+
+pub fn build_model_descriptor(
+    ctx: &TaggerCtx,
+    wd: &Value,
+    model_id: &str,
+    current_loaded: Option<&str>,
+    svc_fixed_batch: Option<bool>,
+) -> Result<Value, String> {
+    let is_custom = is_custom_model_id(model_id);
+    let (display_name, model_info, repo_id, srank, arank): (
+        String,
+        Value,
+        Option<String>,
+        i64,
+        i64,
+    ) = if is_custom {
+        let entry = custom_model_entry(ctx, model_id)
+            .ok_or_else(|| format!("Custom model '{model_id}' not found"))?;
+        let dn = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model_id)
+            .to_string();
+        let mi = entry.get("model_info").cloned().unwrap_or(Value::Null);
+        (dn, mi, None, 99, 99)
+    } else {
+        let repo = active_repo_id(ctx, model_id);
+        (
+            model_id.to_string(),
+            Value::Null,
+            repo,
+            speed_rank(model_id),
+            accuracy_rank(model_id),
+        )
+    };
+    let fixed_batch_one = if let Some(f) = svc_fixed_batch {
+        f
+    } else if is_custom {
+        custom_model_entry(ctx, model_id)
+            .and_then(|e| {
+                e.get("model_info")
+                    .and_then(|m| m.get("fixed_batch_one"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
+    } else {
+        model_id == "pixai-tagger-v1.0"
+    };
+    let default_cfg = default_config_for(ctx, model_id);
+    let eff_cfg = effective_config_for(ctx, wd, model_id);
+    Ok(json!({
+        "id": model_id,
+        "name": model_id,
+        "display_name": display_name,
+        "is_custom": is_custom,
+        "repo_id": repo_id,
+        "is_downloaded": is_model_downloaded(ctx, model_id),
+        "is_loaded": current_loaded == Some(model_id),
+        "is_downloading": false,
+        "download_size_mb": model_download_size_mb(ctx, model_id),
+        "fixed_batch_one": fixed_batch_one,
+        "speed_rank": srank,
+        "accuracy_rank": arank,
+        "default_config": default_cfg.as_ref().map(|c| c.to_value()),
+        "effective_config": eff_cfg.as_ref().map(|c| c.to_value()),
+        "model_info": model_info,
+    }))
+}
+
+pub fn build_all_models_list(
+    ctx: &TaggerCtx,
+    wd: &Value,
+    current_loaded: Option<&str>,
+    fixed_batch_one: Option<bool>,
+) -> Vec<Value> {
+    let mut builtin: Vec<Value> = AVAILABLE_MODELS
+        .iter()
+        .filter_map(|(id, _)| {
+            build_model_descriptor(ctx, wd, id, current_loaded, fixed_batch_one).ok()
+        })
+        .collect();
+    builtin.sort_by_key(|m| m.get("accuracy_rank").and_then(Value::as_i64).unwrap_or(99));
+    let mut custom: Vec<Value> = custom_model_ids(ctx)
+        .iter()
+        .filter_map(|id| build_model_descriptor(ctx, wd, id, current_loaded, fixed_batch_one).ok())
+        .collect();
+    let _ = &mut custom;
+    builtin.extend(custom);
+    builtin
+}
+
+// ---------------------------------------------------------------------------
+// Loaded model service
+// ---------------------------------------------------------------------------
+
+pub struct LoadedModel {
+    pub model_name: String,
+    pub provider: String,
+    pub session: ort::session::Session,
+    pub meta: SessionMeta,
+    pub tags: TagData,
+}
+
+pub struct TaggerService {
+    loaded: Mutex<Option<LoadedModel>>,
+    downloads: Mutex<HashMap<String, Arc<DownloadTask>>>,
+}
+
+pub struct DownloadTask {
+    #[allow(dead_code)]
+    pub model_name: String,
+    pub cancelled: AtomicBool,
+    pub listeners: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Value>>>,
+    pub last_progress: Mutex<Option<Value>>,
+    pub done: AtomicBool,
+}
+
+impl DownloadTask {
+    fn new(model_name: &str) -> Self {
+        DownloadTask {
+            model_name: model_name.to_string(),
+            cancelled: AtomicBool::new(false),
+            listeners: Mutex::new(Vec::new()),
+            last_progress: Mutex::new(None),
+            done: AtomicBool::new(false),
+        }
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+    pub fn notify(&self, event: Value) {
+        if event.get("type").and_then(Value::as_str) == Some("progress") {
+            *self.last_progress.lock().unwrap() = Some(event.clone());
+        }
+        let listeners = self.listeners.lock().unwrap().clone();
+        for tx in listeners {
+            let _ = tx.send(event.clone());
+        }
+    }
+    pub fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Some(lp) = self.last_progress.lock().unwrap().clone() {
+            let _ = tx.send(lp);
+        }
+        self.listeners.lock().unwrap().push(tx);
+        rx
+    }
+}
+
+impl TaggerService {
+    pub fn new() -> Self {
+        TaggerService {
+            loaded: Mutex::new(None),
+            downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn current_model(&self) -> Option<String> {
+        self.loaded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| l.model_name.clone())
+    }
+
+    pub fn is_loaded_model(&self, model: &str) -> bool {
+        self.current_model().as_deref() == Some(model)
+    }
+
+    pub fn fixed_batch_one(&self) -> Option<bool> {
+        self.loaded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| l.meta.fixed_batch_one)
+    }
+
+    pub fn unload_model(&self, model: Option<&str>) -> bool {
+        let mut g = self.loaded.lock().unwrap();
+        if let Some(l) = g.as_ref() {
+            if model.map(|m| m == l.model_name).unwrap_or(true) {
+                *g = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_downloading(&self, model: &str) -> bool {
+        self.downloads
+            .lock()
+            .unwrap()
+            .get(model)
+            .map(|t| !t.done.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    pub fn register_download(&self, model: &str) -> (Arc<DownloadTask>, bool) {
+        let mut g = self.downloads.lock().unwrap();
+        if let Some(t) = g.get(model) {
+            if !t.done.load(Ordering::SeqCst) {
+                return (t.clone(), false);
+            }
+        }
+        let t = Arc::new(DownloadTask::new(model));
+        g.insert(model.to_string(), t.clone());
+        (t, true)
+    }
+
+    pub fn unregister_download(&self, model: &str) {
+        self.downloads.lock().unwrap().remove(model);
+    }
+
+    pub fn cancel_download(&self, model: &str) {
+        if let Some(t) = self.downloads.lock().unwrap().get(model) {
+            t.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn cancel_all_downloads(&self) {
+        for t in self.downloads.lock().unwrap().values() {
+            t.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn resolve_model_paths(ctx: &TaggerCtx, model: &str) -> Result<(PathBuf, PathBuf), String> {
+        if is_custom_model_id(model) {
+            let (m, l) = custom_model_paths(ctx, model)?;
+            if !m.is_file() || !l.is_file() {
+                return Err(format!(
+                    "Files for custom model '{model}' are missing on disk."
+                ));
+            }
+            return Ok((m, l));
+        }
+        let repo = active_repo_id(ctx, model).ok_or_else(|| format!("Unknown model: {model}"))?;
+        let (req, mf, lf) = repo_files(&repo);
+        let mut paths = HashMap::new();
+        for f in &req {
+            let p = find_repo_file(&ctx.models_dir, &repo, f)
+                .ok_or_else(|| format!("Model '{model}' is not downloaded (missing {f})"))?;
+            paths.insert(f.to_string(), p);
+        }
+        Ok((paths[mf].clone(), paths[lf].clone()))
+    }
+
+    /// Blocking load; call via spawn_blocking from async handlers.
+    pub fn ensure_loaded_blocking(
+        &self,
+        ctx: &TaggerCtx,
+        wd: &Value,
+        model: &str,
+    ) -> Result<(), String> {
+        {
+            let g = self.loaded.lock().unwrap();
+            if let Some(l) = g.as_ref() {
+                if l.model_name == model {
+                    return Ok(());
+                }
+            }
+        }
+        let (model_path, label_path) = Self::resolve_model_paths(ctx, model)?;
+        let tags = parse_label_data(&label_path)?;
+        let session = build_session(&model_path, false)?;
+        let meta = inspect_session(&session)?;
+        let provider = resolve_providers()
+            .map(|(_, n)| n)
+            .unwrap_or_else(|_| "CPUExecutionProvider".into());
+        let mut g = self.loaded.lock().unwrap();
+        *g = Some(LoadedModel {
+            model_name: model.to_string(),
+            provider,
+            session,
+            meta,
+            tags,
+        });
+        let _ = wd;
+        Ok(())
+    }
+
+    fn loaded_meta_snapshot(&self, model: &str) -> Result<(SessionMeta, TagData, String), String> {
+        let g = self.loaded.lock().unwrap();
+        let l = g
+            .as_ref()
+            .ok_or_else(|| "AI tagger model is not loaded".to_string())?;
+        if l.model_name != model {
+            return Err(format!(
+                "Loaded model '{}' does not match requested '{model}'",
+                l.model_name
+            ));
+        }
+        Ok((l.meta.clone(), l.tags.clone(), l.provider.clone()))
+    }
+
+    /// Effective config adjusted for a loaded session (upstream
+    /// `_resolve_loaded_config`): static spatial size wins for built-ins
+    /// unless the user explicitly overrode input_size.
+    fn resolve_loaded_config(
+        &self,
+        ctx: &TaggerCtx,
+        wd: &Value,
+        model: &str,
+        cfg_override: Option<&ModelInferenceConfig>,
+    ) -> ModelInferenceConfig {
+        if let Some(o) = cfg_override {
+            return o.clone();
+        }
+        let mut cfg = effective_config_for(ctx, wd, model).unwrap_or_default();
+        if !is_custom_model_id(model) {
+            if let Some(l) = self.loaded.lock().unwrap().as_ref() {
+                if let Some(ss) = l.meta.static_spatial_size {
+                    if ss != cfg.input_size {
+                        let saved_has_input_size = wd
+                            .get("model_settings")
+                            .and_then(Value::as_object)
+                            .and_then(|m| m.get(model))
+                            .and_then(Value::as_object)
+                            .map(|o| o.contains_key("input_size"))
+                            .unwrap_or(false);
+                        if !saved_has_input_size {
+                            cfg = clamp_model_config(Some(&json!({"input_size": ss})), Some(&cfg));
+                        }
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    fn run_batch(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        batch: &[Vec<f32>],
+        dims_without_batch: &[usize],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if batch.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut g = self.loaded.lock().unwrap();
+        let l = g
+            .as_mut()
+            .ok_or_else(|| "AI tagger model is not loaded".to_string())?;
+        if l.model_name != model {
+            return Err(format!(
+                "Loaded model '{}' does not match requested '{model}'",
+                l.model_name
+            ));
+        }
+        let per = dims_without_batch.iter().product::<usize>();
+        let flat_len = batch.len() * per;
+        let mut flat: Vec<f32> = Vec::with_capacity(flat_len);
+        for item in batch {
+            if item.len() != per {
+                return Err(format!(
+                    "preprocessed frame has {} values, expected {per}",
+                    item.len()
+                ));
+            }
+            flat.extend_from_slice(item);
+        }
+        let mut shape: Vec<i64> = vec![batch.len() as i64];
+        shape.extend(dims_without_batch.iter().map(|d| *d as i64));
+        let mut inputs: HashMap<String, ort::value::DynTensor> = HashMap::new();
+        if l.meta.input_is_f16 {
+            let flat16: Vec<half::f16> = flat.iter().map(|v| half::f16::from_f32(*v)).collect();
+            let tensor =
+                ort::value::Tensor::<half::f16>::from_array((shape, flat16.into_boxed_slice()))
+                    .map_err(|e| e.to_string())?;
+            inputs.insert(l.meta.input_name.clone(), tensor.upcast());
+        } else {
+            let tensor = ort::value::Tensor::<f32>::from_array((shape, flat.into_boxed_slice()))
+                .map_err(|e| e.to_string())?;
+            inputs.insert(l.meta.input_name.clone(), tensor.upcast());
+        }
+        let outputs = l.session.run(inputs).map_err(|e| e.to_string())?;
+        let out_idx =
+            (cfg.output_index.max(0) as usize).min(l.meta.outputs.len().saturating_sub(1));
+        let value = &outputs[out_idx];
+        // f32 fast path, f16 fallback (half feature).
+        let (oshape, data): (Vec<i64>, Vec<f32>) = match value.try_extract_tensor::<f32>() {
+            Ok((s, d)) => (s.iter().copied().collect(), d.to_vec()),
+            Err(e1) => match value.try_extract_tensor::<half::f16>() {
+                Ok((s, d)) => (
+                    s.iter().copied().collect(),
+                    d.iter().map(|v| v.to_f32()).collect(),
+                ),
+                Err(_) => return Err(format!("unexpected model output type: {e1}")),
+            },
+        };
+        let rows = if oshape.len() == 1 {
+            1usize
+        } else if oshape.len() >= 2 {
+            oshape[0].max(0) as usize
+        } else {
+            batch.len()
+        };
+        let cols = data.len().checked_div(rows).unwrap_or(0);
+        if cols == 0 {
+            return Err("model returned an empty output tensor".into());
+        }
+        Ok(data.chunks_exact(cols).map(|c| c.to_vec()).collect())
+    }
+
+    fn infer_frames(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        frames: &[Vec<f32>],
+        dims: &[usize],
+        fixed_batch_one: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if frames.is_empty() {
+            return Ok(vec![]);
+        }
+        let step = if fixed_batch_one {
+            1
+        } else {
+            (cfg.batch_size.max(1)) as usize
+        };
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
+        let mut i = 0;
+        while i < frames.len() {
+            let end = (i + step).min(frames.len());
+            match self.run_batch(model, cfg, &frames[i..end], dims) {
+                Ok(rows) => out.extend(rows),
+                Err(e) => {
+                    let lower = e.to_lowercase();
+                    let is_oom =
+                        (lower.contains("memory") || lower.contains("alloc")) && end - i > 1;
+                    if !is_oom {
+                        return Err(e);
+                    }
+                    tracing::warn!("AI tagger OOM at batch {}, halving and retrying", end - i);
+                    let mid = i + (end - i) / 2;
+                    let first =
+                        self.infer_frames(model, cfg, &frames[i..mid], dims, fixed_batch_one)?;
+                    let second =
+                        self.infer_frames(model, cfg, &frames[mid..end], dims, fixed_batch_one)?;
+                    out.extend(first);
+                    out.extend(second);
+                }
+            }
+            i = end;
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Predicted tags
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PredictedTag {
+    pub name: String,
+    pub category: String,
+    pub confidence: f64,
+    pub rating: String,
+}
+
+impl PredictedTag {
+    pub fn new(name: &str, category: &str, confidence: f64) -> Self {
+        PredictedTag {
+            name: name.to_string(),
+            category: category.to_string(),
+            confidence,
+            rating: "none".into(),
+        }
+    }
+    pub fn to_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "category": self.category,
+            "confidence": self.confidence,
+            "rating": self.rating,
+        })
+    }
+}
+
+fn stable_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Returns (probs, resolved_activation).
+pub fn apply_output_postprocessing(
+    raw: &[f32],
+    output_activation: &str,
+    temperature: f64,
+) -> (Vec<f32>, String) {
+    let temp = temperature.max(0.05);
+    let act = output_activation.to_lowercase();
+    let resolved = if act == "auto" {
+        if !raw.is_empty() {
+            let (minv, maxv) = raw
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| {
+                    (mn.min(*v), mx.max(*v))
+                });
+            if minv < -1e-4 || maxv > 1.0 + 1e-4 {
+                "sigmoid"
+            } else {
+                "none"
+            }
+        } else {
+            "none"
+        }
+    } else if act == "sigmoid" {
+        "sigmoid"
+    } else {
+        "none"
+    };
+    if resolved == "sigmoid" {
+        let probs: Vec<f32> = raw
+            .iter()
+            .map(|v| stable_sigmoid((*v as f64) / temp) as f32)
+            .collect();
+        return (probs, resolved.into());
+    }
+    if (temp - 1.0).abs() < 1e-6 {
+        return (raw.to_vec(), resolved.into());
+    }
+    let probs: Vec<f32> = raw
+        .iter()
+        .map(|v| {
+            let clipped = (*v as f64).clamp(1e-7, 1.0 - 1e-7);
+            stable_sigmoid((clipped / (1.0 - clipped)).ln() / temp) as f32
+        })
+        .collect();
+    (probs, resolved.into())
+}
+
+pub fn extract_tags_from_scores(
+    tag_data: &TagData,
+    scores: &[f32],
+    general_threshold: f64,
+    character_threshold: f64,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+) -> Vec<PredictedTag> {
+    let specs: Vec<(&str, f64, bool)> = {
+        let mut v = vec![
+            ("character", character_threshold, false),
+            ("copyright", general_threshold, false),
+            ("artist", general_threshold, false),
+            ("general", general_threshold, false),
+            ("meta", general_threshold, false),
+        ];
+        if !hide_rating_tags {
+            v.push(("rating", 0.5, true));
+        }
+        v
+    };
+    let mut grouped: HashMap<&str, Vec<PredictedTag>> = HashMap::new();
+    for (category, threshold, strict_gt) in &specs {
+        let mut cat_tags: Vec<PredictedTag> = Vec::new();
+        for idx in tag_data.indices_for(category) {
+            if idx >= scores.len() || tag_data.names[idx].is_empty() {
+                continue;
+            }
+            let s = scores[idx] as f64;
+            let keep = if *strict_gt {
+                s > *threshold
+            } else {
+                s >= *threshold
+            };
+            if keep {
+                cat_tags.push(PredictedTag::new(&tag_data.names[idx], category, s));
+            }
+        }
+        if !cat_tags.is_empty() {
+            grouped.insert(category, cat_tags);
+        }
+    }
+    if character_tags_first {
+        let mut out = Vec::new();
+        for (category, _, _) in &specs {
+            if let Some(mut t) = grouped.remove(category) {
+                t.sort_by(|a, b| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                out.extend(t);
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<PredictedTag> = grouped.into_values().flatten().collect();
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+pub fn extract_top_raw_tags(tag_data: &TagData, scores: &[f32], limit: usize) -> Vec<PredictedTag> {
+    let n = tag_data.names.len().min(scores.len());
+    if n == 0 || limit == 0 {
+        return vec![];
+    }
+    let mut idxs: Vec<usize> = (0..n).collect();
+    idxs.sort_by(|a, b| {
+        scores[*b]
+            .partial_cmp(&scores[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    idxs.truncate(limit.min(n));
+    idxs.iter()
+        .filter(|i| !tag_data.names[**i].is_empty())
+        .map(|i| {
+            let cat = tag_data
+                .categories
+                .get(*i)
+                .cloned()
+                .unwrap_or_else(|| "general".into());
+            PredictedTag::new(&tag_data.names[*i], &cat, scores[*i] as f64)
+        })
+        .collect()
+}
+
+pub fn required_frame_hits(num_frames: usize, consistency: f64) -> usize {
+    (((consistency * num_frames as f64) - 1e-9).ceil() as usize).max(1)
+}
+
+fn rating_severity(name: &str) -> Option<i64> {
+    let key = name.trim().to_lowercase();
+    let key = key.rsplit(':').next().unwrap_or(&key);
+    match key {
+        "general" | "safe" => Some(0),
+        "sensitive" => Some(1),
+        "questionable" => Some(2),
+        "explicit" => Some(3),
+        _ => None,
+    }
+}
+
+pub fn aggregate_frame_scores(
+    tag_data: &TagData,
+    scores: &[Vec<f32>],
+    general_threshold: f64,
+    character_threshold: f64,
+    consistency: f64,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+) -> Vec<PredictedTag> {
+    if scores.is_empty() {
+        return vec![];
+    }
+    if scores.len() == 1 {
+        return extract_tags_from_scores(
+            tag_data,
+            &scores[0],
+            general_threshold,
+            character_threshold,
+            hide_rating_tags,
+            character_tags_first,
+        );
+    }
+    let num_frames = scores.len();
+    let num_scores = scores.iter().map(|s| s.len()).min().unwrap_or(0);
+    let min_hits = required_frame_hits(num_frames, consistency);
+    let specs: Vec<(&str, f64, usize)> = vec![
+        ("character", character_threshold, 1),
+        ("copyright", general_threshold, min_hits),
+        ("artist", general_threshold, min_hits),
+        ("general", general_threshold, min_hits),
+        ("meta", general_threshold, min_hits),
+    ];
+    let mut grouped: HashMap<&str, Vec<PredictedTag>> = HashMap::new();
+    for (category, threshold, hits_needed) in &specs {
+        let mut cat_tags = Vec::new();
+        for idx in tag_data.indices_for(category) {
+            if idx >= num_scores || tag_data.names[idx].is_empty() {
+                continue;
+            }
+            let mut hits = 0usize;
+            let mut conf_sum = 0f64;
+            for frame in scores {
+                let s = frame[idx] as f64;
+                if s >= *threshold {
+                    hits += 1;
+                    conf_sum += s;
+                }
+            }
+            if hits >= *hits_needed && hits > 0 {
+                cat_tags.push(PredictedTag::new(
+                    &tag_data.names[idx],
+                    category,
+                    conf_sum / hits as f64,
+                ));
+            }
+        }
+        if !cat_tags.is_empty() {
+            grouped.insert(category, cat_tags);
+        }
+    }
+    if !hide_rating_tags {
+        // Most explicit rating scoring >0.5 in any frame.
+        let mut best: Option<(i64, f64, usize, f64)> = None;
+        for idx in tag_data.indices_for("rating") {
+            if idx >= num_scores || tag_data.names[idx].is_empty() {
+                continue;
+            }
+            let mut passed: Vec<f64> = Vec::new();
+            let mut peak = f64::NEG_INFINITY;
+            for frame in scores {
+                let s = frame[idx] as f64;
+                peak = peak.max(s);
+                if s > 0.5 {
+                    passed.push(s);
+                }
+            }
+            if passed.is_empty() {
+                continue;
+            }
+            let sev = rating_severity(&tag_data.names[idx]).unwrap_or(-1);
+            let conf = passed.iter().sum::<f64>() / passed.len() as f64;
+            let cand = (sev, peak, idx, conf);
+            if best.map(|b| (cand.0, cand.1) > (b.0, b.1)).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, idx, conf)) = best {
+            grouped.insert(
+                "rating",
+                vec![PredictedTag::new(&tag_data.names[idx], "rating", conf)],
+            );
+        }
+    }
+    let order = [
+        "character",
+        "copyright",
+        "artist",
+        "general",
+        "meta",
+        "rating",
+    ];
+    if character_tags_first {
+        let mut out = Vec::new();
+        for category in order {
+            if let Some(mut t) = grouped.remove(category) {
+                t.sort_by(|a, b| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                out.extend(t);
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<PredictedTag> = grouped.into_values().flatten().collect();
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Multi-frame settings + frame sampling
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MultiFrameSettings {
+    pub enabled: bool,
+    pub max_frames: i64,
+    pub consistency_percent: i64,
+    pub dedup_max_distance: i64,
+}
+
+impl MultiFrameSettings {
+    pub fn effective_max_frames(&self) -> usize {
+        if self.enabled {
+            (self.max_frames.clamp(1, 32)) as usize
+        } else {
+            1
+        }
+    }
+    pub fn consistency(&self) -> f64 {
+        self.consistency_percent.clamp(1, 100) as f64 / 100.0
+    }
+}
+
+pub fn clamp_multi_frame_max_frames(v: Option<&Value>, default: i64) -> i64 {
+    clamp_int(v, 1, 32, default)
+}
+
+pub fn clamp_multi_frame_consistency(v: Option<&Value>, default: i64) -> i64 {
+    clamp_int(v, 1, 100, default)
+}
+
+pub fn multi_frame_settings(wd: &Value, dedup_max_distance: i64) -> MultiFrameSettings {
+    MultiFrameSettings {
+        enabled: wd
+            .get("multi_frame_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        max_frames: clamp_multi_frame_max_frames(wd.get("multi_frame_max_frames"), 12),
+        consistency_percent: clamp_multi_frame_consistency(wd.get("multi_frame_consistency"), 30),
+        dedup_max_distance: dedup_max_distance.max(0),
+    }
+}
+
+pub fn target_frame_count(duration_s: Option<f64>, max_frames: usize) -> usize {
+    let max_frames = max_frames.clamp(1, 32);
+    let k: f64 = match duration_s {
+        None => 1.0,
+        Some(d) if d <= 0.0 => 1.0,
+        Some(d) if d <= 10.0 => 4.0,
+        Some(d) if d <= 60.0 => 4.0 + 4.0 * (d - 10.0) / 50.0,
+        Some(d) => 8.0 + 2.0 * (d / 60.0).log2(),
+    };
+    ((k.round() as usize).max(1)).min(max_frames)
+}
+
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "mpg", "mpeg",
+    "3gp",
+];
+
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| VIDEO_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn flatten_to_rgb(img: &image::DynamicImage) -> image::DynamicImage {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let rgba = img.to_rgba8();
+    let mut out = image::RgbImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as f32 / 255.0;
+        out.put_pixel(
+            x,
+            y,
+            image::Rgb([
+                (px[0] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+                (px[1] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+                (px[2] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+            ]),
+        );
+    }
+    image::DynamicImage::ImageRgb8(out)
+}
+
+fn luma_stats(img: &image::DynamicImage) -> (f64, f64) {
+    let gray = img.to_luma8();
+    let small = image::imageops::resize(&gray, 64, 64, image::imageops::FilterType::Triangle);
+    let mut sum = 0f64;
+    let mut sumsq = 0f64;
+    let mut n = 0f64;
+    for p in small.pixels() {
+        let v = p[0] as f64;
+        sum += v;
+        sumsq += v * v;
+        n += 1.0;
+    }
+    if n == 0.0 {
+        return (0.0, 0.0);
+    }
+    let mean = sum / n;
+    let var = (sumsq / n - mean * mean).max(0.0);
+    (mean, var.sqrt())
+}
+
+fn thumb_vec(img: &image::DynamicImage) -> Vec<f32> {
+    let gray = img.to_luma8();
+    let small = image::imageops::resize(&gray, 32, 32, image::imageops::FilterType::Triangle);
+    small.pixels().map(|p| p[0] as f32).collect()
+}
+
+fn mean_abs_diff(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return f64::MAX;
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs() as f64)
+        .sum::<f64>()
+        / a.len() as f64
+}
+
+fn probe_duration(path: &Path) -> Option<f64> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let idx = text.find("Duration:")?;
+    let rest = &text[idx + "Duration:".len()..];
+    let parts: Vec<&str> = rest.trim().split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let h: f64 = parts[0].trim().parse().ok()?;
+    let m: f64 = parts[1].trim().parse().ok()?;
+    let s_str: String = parts[2]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let s: f64 = s_str.parse().ok()?;
+    let d = h * 3600.0 + m * 60.0 + s;
+    if d > 0.0 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn extract_video_frame(path: &Path, t: f64) -> Option<image::DynamicImage> {
+    let out = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-ss",
+        ])
+        .arg(format!("{:.3}", t.max(0.0)))
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=w='min(768,iw)':h='min(768,ih)':force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png).ok()
+}
+
+/// Samples frames for tagging: one for stills, evenly spaced distinct
+/// content frames for videos / animated GIFs (upstream frame_sampler subset).
+pub fn sample_frames(
+    path: &Path,
+    max_frames: usize,
+    duration_hint: Option<f64>,
+    is_video_flag: bool,
+) -> Vec<image::DynamicImage> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return vec![],
+    };
+    let video = is_video_flag || is_video_path(path);
+    if video {
+        let duration = duration_hint
+            .filter(|d| *d > 0.0)
+            .or_else(|| probe_duration(path));
+        let target = target_frame_count(duration, max_frames);
+        let mut timestamps: Vec<f64> = Vec::new();
+        match duration {
+            Some(d) if d > 0.0 => {
+                let (lo, hi) = if d < 1.0 {
+                    (0.0, d)
+                } else {
+                    (d * 0.03, d * 0.97)
+                };
+                for i in 0..target {
+                    timestamps.push(lo + (hi - lo) * (i as f64 + 0.5) / target as f64);
+                }
+            }
+            _ => timestamps.push(0.0),
+        }
+        let mut accepted: Vec<image::DynamicImage> = Vec::new();
+        let mut thumbs: Vec<Vec<f32>> = Vec::new();
+        let mut fallback: Option<image::DynamicImage> = None;
+        for t in &timestamps {
+            let Some(frame) = extract_video_frame(path, *t) else {
+                continue;
+            };
+            let frame = flatten_to_rgb(&frame);
+            let (mean, std) = luma_stats(&frame);
+            if mean < 8.0 || mean > 247.0 || std < 6.0 {
+                if fallback.is_none() {
+                    fallback = Some(frame);
+                }
+                continue;
+            }
+            let th = thumb_vec(&frame);
+            if thumbs.iter().any(|o| mean_abs_diff(o, &th) <= 2.0) {
+                continue;
+            }
+            thumbs.push(th);
+            accepted.push(frame);
+            if accepted.len() >= target {
+                break;
+            }
+        }
+        if accepted.is_empty() {
+            if let Some(f) = fallback {
+                return vec![f];
+            }
+            if timestamps.first().copied() != Some(0.0) {
+                if let Some(f) = extract_video_frame(path, 0.0) {
+                    return vec![flatten_to_rgb(&f)];
+                }
+            }
+        }
+        return accepted;
+    }
+
+    // Animated GIF: sample frames evenly.
+    let is_gif = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase() == "gif")
+        .unwrap_or(false);
+    if is_gif && max_frames > 1 {
+        use image::AnimationDecoder;
+        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)) {
+            let frames: Vec<image::DynamicImage> = decoder
+                .into_frames()
+                .filter_map(|f| f.ok())
+                .map(|f| image::DynamicImage::ImageRgba8(f.into_buffer()))
+                .collect();
+            if frames.len() > 1 {
+                let target = target_frame_count(Some(frames.len() as f64 * 0.1), max_frames)
+                    .min(frames.len());
+                let mut picked: Vec<image::DynamicImage> = Vec::new();
+                let mut thumbs: Vec<Vec<f32>> = Vec::new();
+                for i in 0..target {
+                    let idx = ((i as f64 + 0.5) * frames.len() as f64 / target as f64) as usize;
+                    let idx = idx.min(frames.len() - 1);
+                    let frame = flatten_to_rgb(&frames[idx]);
+                    let (mean, std) = luma_stats(&frame);
+                    if mean < 8.0 || mean > 247.0 || std < 6.0 {
+                        continue;
+                    }
+                    let th = thumb_vec(&frame);
+                    if thumbs.iter().any(|o| mean_abs_diff(o, &th) <= 2.0) {
+                        continue;
+                    }
+                    thumbs.push(th);
+                    picked.push(frame);
+                }
+                if !picked.is_empty() {
+                    return picked;
+                }
+                return vec![flatten_to_rgb(&frames[0])];
+            }
+            if let Some(f) = frames.into_iter().next() {
+                return vec![flatten_to_rgb(&f)];
+            }
+        }
+    }
+
+    match image::load_from_memory(&bytes) {
+        Ok(img) => vec![flatten_to_rgb(&img)],
+        Err(_) => vec![],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessing (upstream prepare_image)
+// ---------------------------------------------------------------------------
+
+fn filter_for(interpolation: &str) -> image::imageops::FilterType {
+    match interpolation.to_lowercase().as_str() {
+        "bilinear" => image::imageops::FilterType::Triangle,
+        "lanczos" => image::imageops::FilterType::Lanczos3,
+        _ => image::imageops::FilterType::CatmullRom,
+    }
+}
+
+/// Returns (flat values, dims without batch). Supports f32 tensors only;
+/// f16 inputs are converted by the caller check (models with f16 inputs are
+/// fed f32-converted values via upcasting in run_batch when needed — WD/PixAI
+/// shipped models are f32; custom f16 handled by tensor conversion below).
+pub fn prepare_image(
+    img: &image::DynamicImage,
+    cfg: &ModelInferenceConfig,
+    detected_nchw: bool,
+) -> (Vec<f32>, Vec<usize>) {
+    let size = (cfg.input_size.max(1)) as u32;
+    let layout_nchw = match cfg.input_layout.as_str() {
+        "auto" => detected_nchw,
+        "nchw" => true,
+        _ => false,
+    };
+    let filter = filter_for(&cfg.interpolation);
+    let rgb = flatten_to_rgb(img);
+
+    let resized: image::DynamicImage = match cfg.resize_mode.as_str() {
+        "pad_black" => {
+            let (w, h) = (rgb.width(), rgb.height());
+            if w == size && h == size {
+                rgb.clone()
+            } else {
+                let scale = (size as f64 / h.max(1) as f64).min(size as f64 / w.max(1) as f64);
+                let nw = ((w as f64 * scale) as u32).max(1);
+                let nh = ((h as f64 * scale) as u32).max(1);
+                let small = rgb.resize_exact(nw, nh, filter);
+                let mut canvas = image::RgbImage::from_pixel(size, size, image::Rgb([0, 0, 0]));
+                let mut canvas_img = image::DynamicImage::ImageRgb8(canvas.clone());
+                image::GenericImage::copy_from(
+                    &mut canvas_img,
+                    &small,
+                    (size - nw) / 2,
+                    (size - nh) / 2,
+                )
+                .ok();
+                canvas = canvas_img.to_rgb8();
+                image::DynamicImage::ImageRgb8(canvas)
+            }
+        }
+        "stretch" => {
+            if rgb.width() == size && rgb.height() == size {
+                rgb.clone()
+            } else {
+                rgb.resize_exact(size, size, filter)
+            }
+        }
+        _ => {
+            // pad_white: pad to square on white, then resize.
+            let (w, h) = (rgb.width(), rgb.height());
+            let max_dim = w.max(h);
+            let squared = if w == h {
+                rgb.clone()
+            } else {
+                let mut canvas = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                    max_dim,
+                    max_dim,
+                    image::Rgb([255, 255, 255]),
+                ));
+                image::GenericImage::copy_from(
+                    &mut canvas,
+                    &rgb,
+                    (max_dim - w) / 2,
+                    (max_dim - h) / 2,
+                )
+                .ok();
+                canvas
+            };
+            if squared.width() == size {
+                squared
+            } else {
+                squared.resize_exact(size, size, filter)
+            }
+        }
+    };
+
+    let buf = resized.to_rgb8();
+    let sz = size as usize;
+    let mut hwc: Vec<f32> = Vec::with_capacity(sz * sz * 3);
+    for px in buf.pixels() {
+        hwc.push(px[0] as f32);
+        hwc.push(px[1] as f32);
+        hwc.push(px[2] as f32);
+    }
+    // Normalization.
+    match cfg.normalization.as_str() {
+        "zero_to_one" => {
+            for v in hwc.iter_mut() {
+                *v /= 255.0;
+            }
+        }
+        "minus_one_to_one" => {
+            for v in hwc.iter_mut() {
+                *v = (*v / 255.0 - 0.5) / 0.5;
+            }
+        }
+        "imagenet" => {
+            for chunk in hwc.as_chunks_mut::<3>().0 {
+                for c in 0..3 {
+                    chunk[c] =
+                        (chunk[c] / 255.0 - IMAGENET_MEAN[c] as f32) / IMAGENET_STD[c] as f32;
+                }
+            }
+        }
+        "custom" => {
+            for chunk in hwc.as_chunks_mut::<3>().0 {
+                for c in 0..3 {
+                    let stdv = (cfg.norm_std[c] as f32).max(1e-6);
+                    chunk[c] = (chunk[c] / 255.0 - cfg.norm_mean[c] as f32) / stdv;
+                }
+            }
+        }
+        _ => {}
+    }
+    // Color space.
+    if cfg.color_space == "bgr" {
+        for chunk in hwc.as_chunks_mut::<3>().0 {
+            chunk.swap(0, 2);
+        }
+    }
+    if layout_nchw {
+        let mut chw: Vec<f32> = vec![0.0; sz * sz * 3];
+        for i in 0..sz * sz {
+            for c in 0..3 {
+                chw[c * sz * sz + i] = hwc[i * 3 + c];
+            }
+        }
+        (chw, vec![3, sz, sz])
+    } else {
+        (hwc, vec![sz, sz, 3])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local prediction API (blocking; call via spawn_blocking)
+// ---------------------------------------------------------------------------
+
+pub struct PredictParams {
+    pub general_threshold: f64,
+    pub character_threshold: f64,
+    pub hide_rating_tags: bool,
+    pub character_tags_first: bool,
+    pub config_override: Option<ModelInferenceConfig>,
+}
+
+pub struct TestOutcome {
+    pub tags: Vec<PredictedTag>,
+    pub top_raw_tags: Vec<PredictedTag>,
+    pub inference_time_ms: f64,
+    pub provider: String,
+    pub resolved_activation: String,
+    pub warnings: Vec<String>,
+    pub raw_count: usize,
+}
+
+impl TaggerService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_file_blocking(
+        &self,
+        ctx: &TaggerCtx,
+        wd: &Value,
+        model: &str,
+        file_path: &Path,
+        params: &PredictParams,
+        multi: &MultiFrameSettings,
+        duration: Option<f64>,
+        is_video_flag: bool,
+    ) -> Result<Vec<PredictedTag>, String> {
+        self.ensure_loaded_blocking(ctx, wd, model)?;
+        let (meta, _tags, _) = self.loaded_meta_snapshot(model)?;
+        let cfg = self.resolve_loaded_config(ctx, wd, model, params.config_override.as_ref());
+        let frames = sample_frames(
+            file_path,
+            multi.effective_max_frames(),
+            duration,
+            is_video_flag,
+        );
+        if frames.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut prepared: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
+        let mut dims: Vec<usize> = vec![];
+        for f in &frames {
+            let (vals, d) = prepare_image(f, &cfg, meta.is_nchw);
+            dims = d;
+            prepared.push(vals);
+        }
+        let (scores_raw, _resolved) =
+            self.infer_and_postprocess(model, &cfg, &prepared, &dims, meta.fixed_batch_one)?;
+        let g = self.loaded.lock().unwrap();
+        let l = g.as_ref().ok_or("model unloaded during inference")?;
+        Ok(aggregate_frame_scores(
+            &l.tags,
+            &scores_raw,
+            params.general_threshold,
+            params.character_threshold,
+            multi.consistency(),
+            params.hide_rating_tags,
+            params.character_tags_first,
+        ))
+    }
+
+    fn infer_and_postprocess(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        prepared: &[Vec<f32>],
+        dims: &[usize],
+        fixed_batch_one: bool,
+    ) -> Result<(Vec<Vec<f32>>, String), String> {
+        let raw_rows = self.infer_frames(model, cfg, prepared, dims, fixed_batch_one)?;
+        let mut all_probs: Vec<Vec<f32>> = Vec::with_capacity(raw_rows.len());
+        let mut resolved = "none".to_string();
+        for row in &raw_rows {
+            let (probs, r) =
+                apply_output_postprocessing(row, &cfg.output_activation, cfg.temperature);
+            resolved = r;
+            all_probs.push(probs);
+        }
+        Ok((all_probs, resolved))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_image_test_blocking(
+        &self,
+        ctx: &TaggerCtx,
+        wd: &Value,
+        model: &str,
+        image: &image::DynamicImage,
+        cfg_override: &ModelInferenceConfig,
+        general_threshold: f64,
+        character_threshold: f64,
+        hide_rating_tags: bool,
+        character_tags_first: bool,
+    ) -> Result<TestOutcome, String> {
+        self.ensure_loaded_blocking(ctx, wd, model)?;
+        let (meta, tag_data, provider) = self.loaded_meta_snapshot(model)?;
+        let mut warnings: Vec<String> = Vec::new();
+        if meta.fixed_batch_one && cfg_override.batch_size > 1 {
+            warnings.push(
+                "Model has a static batch dimension of 1; batch_size is capped at 1 during inference."
+                    .into(),
+            );
+        }
+        if !meta.outputs.is_empty() && cfg_override.output_index as usize >= meta.outputs.len() {
+            warnings.push(format!(
+                "Model defines {} output tensor(s); output_index {} was clamped to {}.",
+                meta.outputs.len(),
+                cfg_override.output_index,
+                meta.outputs.len() - 1
+            ));
+        }
+        let started = Instant::now();
+        let (vals, dims) = prepare_image(image, cfg_override, meta.is_nchw);
+        // Raw run for diagnostics (min/max + resolved activation).
+        let raw_rows = self.infer_frames(model, cfg_override, &[vals], &dims, true)?;
+        let raw = raw_rows.into_iter().next().unwrap_or_default();
+        let raw_min = raw.iter().fold(f32::INFINITY, |a, v| a.min(*v));
+        let raw_max = raw.iter().fold(f32::NEG_INFINITY, |a, v| a.max(*v));
+        if cfg_override.output_activation == "none"
+            && (!raw.is_empty() && (raw_min < -0.01 || raw_max > 1.01))
+        {
+            warnings.push(format!(
+                "Raw model outputs ranged from {raw_min:.3} to {raw_max:.3} (outside [0, 1]) while output_activation is 'none'. Consider using 'sigmoid' or 'auto'."
+            ));
+        }
+        let (probs, resolved) = apply_output_postprocessing(
+            &raw,
+            &cfg_override.output_activation,
+            cfg_override.temperature,
+        );
+        let tags = extract_tags_from_scores(
+            &tag_data,
+            &probs,
+            general_threshold,
+            character_threshold,
+            hide_rating_tags,
+            character_tags_first,
+        );
+        let top_raw_tags = extract_top_raw_tags(&tag_data, &probs, 10);
+        let raw_count = tags.len();
+        Ok(TestOutcome {
+            tags,
+            top_raw_tags,
+            inference_time_ms: (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+            provider,
+            resolved_activation: resolved,
+            warnings,
+            raw_count,
+        })
+    }
+
+    pub fn loaded_model_info(&self, model: &str) -> Option<Value> {
+        let g = self.loaded.lock().unwrap();
+        let l = g.as_ref()?;
+        if l.model_name != model {
+            return None;
+        }
+        Some(json!({
+            "input_name": l.meta.input_name,
+            "input_shape": shape_to_value(&l.meta.input_shape),
+            "input_dtype": if l.meta.input_is_f16 { "float16" } else { "float32" },
+            "fixed_batch_one": l.meta.fixed_batch_one,
+            "outputs": l.meta.outputs,
+            "num_labels": l.tags.num_labels(),
+            "label_format": l.tags.label_format,
+        }))
+    }
+
+    pub fn optimal_batch_size_for(&self, model: &str) -> i64 {
+        if self.is_loaded_model(model) {
+            if let Some(true) = self.fixed_batch_one() {
+                return 1;
+            }
+        }
+        optimal_batch_size(model)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blacklist + DB postprocessing (upstream filter_tags / enrich)
+// ---------------------------------------------------------------------------
+
+pub fn compile_blacklist(patterns: &[String]) -> Vec<String> {
+    // Stored pre-lowered; matching treats '*' as wildcard, '?' as single char.
+    patterns.iter().map(|p| p.to_lowercase()).collect()
+}
+
+fn blacklist_match(name: &str, patterns_lower: &[String]) -> bool {
+    let n = name.to_lowercase();
+    patterns_lower.iter().any(|p| wildcard_match(p, &n))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    // DP wildcard match: '*' -> any sequence, '?' -> any single char.
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => c == t[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+pub fn filter_tags_blacklist(
+    tags: Vec<PredictedTag>,
+    blacklisted_tags: &[String],
+    blacklisted_categories: &[String],
+) -> Vec<PredictedTag> {
+    if blacklisted_tags.is_empty() && blacklisted_categories.is_empty() {
+        return tags;
+    }
+    let patterns = compile_blacklist(blacklisted_tags);
+    let cat_set: HashSet<String> = blacklisted_categories
+        .iter()
+        .map(|c| c.trim().to_lowercase())
+        .collect();
+    tags.into_iter()
+        .filter(|t| {
+            if cat_set.contains(&t.category.trim().to_lowercase()) {
+                return false;
+            }
+            !blacklist_match(&t.name, &patterns)
+        })
+        .collect()
+}
+
+/// Postprocess predicted tags against the DB: blacklist filter, alias
+/// resolution (confidence follows the alias max), implication expansion,
+/// category/rating enforcement from DB rows, blacklist re-filter.
+pub async fn postprocess_predicted_tags(
+    pool: &PgPool,
+    tags: Vec<PredictedTag>,
+    blacklisted_tags: &[String],
+    blacklisted_categories: &[String],
+) -> Vec<PredictedTag> {
+    let filtered = filter_tags_blacklist(tags, blacklisted_tags, blacklisted_categories);
+    if filtered.is_empty() {
+        return filtered;
+    }
+    let mut conf_map: HashMap<String, f64> = HashMap::new();
+    for t in &filtered {
+        let key = t.name.trim().to_lowercase();
+        let e = conf_map.entry(key).or_insert(t.confidence);
+        *e = e.max(t.confidence);
+    }
+    // Load all tags + aliases (libraries are modest; matches preview logic).
+    let tag_rows: Vec<(i32, String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, name, category::text, rating::text FROM blombooru_tags")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let by_lower: HashMap<String, (i32, String, String, Option<String>)> = tag_rows
+        .iter()
+        .map(|(id, name, cat, rating)| {
+            (
+                name.to_lowercase(),
+                (*id, name.clone(), cat.clone(), rating.clone()),
+            )
+        })
+        .collect();
+    let by_id: HashMap<i32, (String, String, Option<String>)> = tag_rows
+        .iter()
+        .map(|(id, name, cat, rating)| (*id, (name.clone(), cat.clone(), rating.clone())))
+        .collect();
+    let alias_map: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
+        "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(a, id)| (a.to_lowercase(), id))
+    .collect();
+
+    let norm_rating = |r: Option<&str>| -> String {
+        match r.map(|s| s.trim().to_lowercase()).as_deref() {
+            Some("safe") | Some("questionable") | Some("explicit") => {
+                r.map(|s| s.trim().to_lowercase()).unwrap()
+            }
+            _ => "none".into(),
+        }
+    };
+
+    let mut result: Vec<PredictedTag> = Vec::new();
+    let mut seen_ids: HashSet<i32> = HashSet::new();
+    let mut resolved_conf: HashMap<String, f64> = HashMap::new();
+    for (raw_name, conf) in &conf_map {
+        if let Some(tid) = by_lower
+            .get(raw_name)
+            .map(|(id, _, _, _)| *id)
+            .or_else(|| alias_map.get(raw_name).copied())
+        {
+            if let Some((cname, cat, rating)) = by_id.get(&tid) {
+                resolved_conf.insert(cname.to_lowercase(), *conf);
+                if seen_ids.insert(tid) {
+                    result.push(PredictedTag {
+                        name: cname.clone(),
+                        category: cat.clone(),
+                        confidence: *conf,
+                        rating: norm_rating(rating.as_deref()),
+                    });
+                } else if let Some(existing) = result.iter_mut().find(|t| t.name == *cname) {
+                    existing.confidence = existing.confidence.max(*conf);
+                }
+            }
+        }
+    }
+    // Unknown tags pass through with their predicted category.
+    for t in &filtered {
+        let key = t.name.trim().to_lowercase();
+        let resolved_name = alias_map
+            .get(&key)
+            .and_then(|tid| by_id.get(tid))
+            .map(|(n, _, _)| n.clone());
+        let canon = resolved_name.unwrap_or_else(|| t.name.clone());
+        if result.iter().any(|r| r.name == canon) {
+            continue;
+        }
+        result.push(PredictedTag {
+            name: canon,
+            category: t.category.clone(),
+            confidence: t.confidence,
+            rating: if t.rating.is_empty() {
+                "none".into()
+            } else {
+                t.rating.clone()
+            },
+        });
+    }
+    // Implication expansion to a fixpoint over DB-known tags.
+    let implications = crate::uploads::fetch_implications(pool).await;
+    if !implications.is_empty() {
+        for _ in 0..10 {
+            let current_ids: HashSet<i32> = seen_ids.clone();
+            let mut added = false;
+            for (targets, implied_ids) in &implications {
+                if targets.iter().all(|t| current_ids.contains(t)) {
+                    for iid in implied_ids {
+                        if seen_ids.insert(*iid) {
+                            added = true;
+                            if let Some((cname, cat, rating)) = by_id.get(iid) {
+                                result.push(PredictedTag {
+                                    name: cname.clone(),
+                                    category: cat.clone(),
+                                    confidence: 1.0,
+                                    rating: norm_rating(rating.as_deref()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+    filter_tags_blacklist(result, blacklisted_tags, blacklisted_categories)
+}
+
+/// Resolve missing categories for external tag lists from DB tags/aliases.
+pub async fn resolve_missing_categories(pool: Option<&PgPool>, items: &mut [RawExternalTag]) {
+    let Some(pool) = pool else {
+        for it in items.iter_mut() {
+            if it.category.is_none() {
+                it.category = Some("general".into());
+            }
+        }
+        return;
+    };
+    let missing: Vec<String> = items
+        .iter()
+        .filter(|i| i.category.is_none())
+        .map(|i| i.name.to_lowercase())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let uniq: Vec<String> = {
+        let mut seen = HashSet::new();
+        missing
+            .into_iter()
+            .filter(|n| seen.insert(n.clone()))
+            .collect()
+    };
+    let tag_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, category::text FROM blombooru_tags WHERE lower(name) = ANY($1)",
+    )
+    .bind(&uniq)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut cat_by_lower: HashMap<String, String> = tag_rows
+        .into_iter()
+        .map(|(n, c)| (n.to_lowercase(), c))
+        .collect();
+    let alias_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT a.alias_name, t.name, t.category::text FROM blombooru_tag_aliases a \
+         JOIN blombooru_tags t ON t.id = a.target_tag_id WHERE lower(a.alias_name) = ANY($1)",
+    )
+    .bind(&uniq)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (alias, _target, cat) in alias_rows {
+        cat_by_lower.entry(alias.to_lowercase()).or_insert(cat);
+    }
+    for it in items.iter_mut() {
+        if it.category.is_none() {
+            it.category = Some(
+                cat_by_lower
+                    .get(&it.name.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| "general".into()),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External tagger (upstream external_client.py + external_parser.py)
+// ---------------------------------------------------------------------------
+
+pub const PROVIDER_BLOMBOORU_TAGGER: &str = "blombooru_tagger";
+pub const PROVIDER_DANBOORU_AUTOTAGGER: &str = "danbooru_autotagger";
+pub const PROVIDER_GENERIC: &str = "generic";
+
+#[derive(Debug, Clone)]
+pub enum ExternalError {
+    Config(String), // message_key
+    Unreachable(String),
+    Timeout(String),
+    Auth(String),
+    Response(String),
+    Remote {
+        status: u16,
+        detail: String,
+        key: String,
+    },
+}
+
+impl ExternalError {
+    pub fn message_key(&self) -> &str {
+        match self {
+            ExternalError::Config(d) if d.starts_with("admin.") => d.as_str(),
+            ExternalError::Config(_) => "admin.ai_tagger.error_external_invalid_url",
+            ExternalError::Unreachable(_) => "admin.ai_tagger.error_external_unreachable",
+            ExternalError::Timeout(_) => "admin.ai_tagger.error_external_timeout",
+            ExternalError::Auth(_) => "admin.ai_tagger.error_external_auth",
+            ExternalError::Response(_) => "admin.ai_tagger.error_external_invalid_response",
+            ExternalError::Remote { key, .. } => key.as_str(),
+        }
+    }
+    pub fn http_status(&self) -> u16 {
+        match self {
+            ExternalError::Config(_) => 400,
+            ExternalError::Unreachable(_) | ExternalError::Auth(_) | ExternalError::Response(_) => {
+                502
+            }
+            ExternalError::Timeout(_) => 504,
+            ExternalError::Remote { status, .. } => *status,
+        }
+    }
+    pub fn is_fallbackable(&self) -> bool {
+        matches!(
+            self,
+            ExternalError::Unreachable(_) | ExternalError::Timeout(_)
+        )
+    }
+    pub fn detail(&self) -> String {
+        match self {
+            ExternalError::Config(d)
+            | ExternalError::Unreachable(d)
+            | ExternalError::Timeout(d)
+            | ExternalError::Auth(d)
+            | ExternalError::Response(d) => d.clone(),
+            ExternalError::Remote { detail, .. } => detail.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for ExternalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail())
+    }
+}
+impl std::error::Error for ExternalError {}
+
+pub fn clamp_external_timeout(v: Option<&Value>, default: i64) -> i64 {
+    let n = v
+        .and_then(Value::as_f64)
+        .map(|f| f.round() as i64)
+        .unwrap_or(default);
+    n.clamp(5, 600)
+}
+
+pub fn validate_external_url(raw: &str) -> Result<String, ExternalError> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(ExternalError::Config("External URL is required".into()));
+    }
+    // Minimal parse: scheme://host[:port][/path]
+    let (scheme, rest) = match url.split_once("://") {
+        Some(p) => p,
+        None => {
+            return Err(ExternalError::Config(
+                "External URL must use http or https".into(),
+            ))
+        }
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(ExternalError::Config(
+            "External URL must use http or https".into(),
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if hostport.starts_with('[') {
+        hostport
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+    } else {
+        hostport.split(':').next().unwrap_or_default()
+    };
+    let host_l = host.trim().to_lowercase();
+    if host_l.is_empty() {
+        return Err(ExternalError::Config(
+            "External URL must include a hostname".into(),
+        ));
+    }
+    if ["metadata.google.internal", "metadata.goog", "instance-data"].contains(&host_l.as_str()) {
+        return Err(ExternalError::Config("Blocked metadata host".into()));
+    }
+    if let Ok(ip) = host_l.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast()
+            }
+        };
+        if blocked {
+            return Err(ExternalError::Config("Blocked IP address".into()));
+        }
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+fn build_auth_headers(
+    api_key: &str,
+    auth_header: &str,
+    auth_prefix: &str,
+) -> Result<Vec<(String, String)>, ExternalError> {
+    let token = api_key.trim();
+    if token.is_empty() {
+        return Ok(vec![]);
+    }
+    let header_name = if auth_header.trim().is_empty() {
+        "Authorization"
+    } else {
+        auth_header.trim()
+    };
+    let prefix = auth_prefix.trim();
+    if header_name.contains(['\r', '\n'])
+        || token.contains(['\r', '\n'])
+        || prefix.contains(['\r', '\n'])
+    {
+        return Err(ExternalError::Config(
+            "Invalid authentication header value".into(),
+        ));
+    }
+    let value = if prefix.is_empty() {
+        token.to_string()
+    } else {
+        format!("{prefix} {token}")
+    };
+    Ok(vec![(header_name.to_string(), value)])
+}
+
+pub fn mask_external_settings(ext: &Value) -> Value {
+    let mut data = ext.as_object().cloned().unwrap_or_default();
+    let has_key = data
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    data.insert("api_key".into(), json!(if has_key { "***" } else { "" }));
+    data.insert("has_api_key".into(), json!(has_key));
+    Value::Object(data)
+}
+
+pub fn merge_external_settings(existing: &Value, incoming: &Value) -> Result<Value, ExternalError> {
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    let get = |k: &str| incoming.get(k).filter(|v| !v.is_null());
+    if let Some(v) = get("enabled") {
+        merged.insert("enabled".into(), json!(v.as_bool().unwrap_or(false)));
+    }
+    if let Some(v) = get("provider") {
+        let p = v.as_str().unwrap_or_default().trim().to_string();
+        if ![
+            PROVIDER_BLOMBOORU_TAGGER,
+            PROVIDER_DANBOORU_AUTOTAGGER,
+            PROVIDER_GENERIC,
+        ]
+        .contains(&p.as_str())
+        {
+            return Err(ExternalError::Config(
+                "admin.ai_tagger.error_external_invalid_provider".into(),
+            ));
+        }
+        merged.insert("provider".into(), json!(p));
+    }
+    if let Some(v) = get("url") {
+        let u = v.as_str().unwrap_or_default().trim().to_string();
+        let u = if u.is_empty() {
+            u
+        } else {
+            validate_external_url(&u)?
+        };
+        merged.insert("url".into(), json!(u));
+    }
+    if let Some(v) = get("api_key") {
+        let k = v.as_str().unwrap_or_default();
+        if k != "***" {
+            merged.insert("api_key".into(), json!(k.trim()));
+        }
+    }
+    if let Some(v) = get("auth_header") {
+        let h = v.as_str().unwrap_or_default().trim();
+        merged.insert(
+            "auth_header".into(),
+            json!(if h.is_empty() { "Authorization" } else { h }),
+        );
+    }
+    if let Some(v) = get("auth_prefix") {
+        merged.insert(
+            "auth_prefix".into(),
+            json!(v.as_str().unwrap_or_default().trim()),
+        );
+    }
+    if let Some(v) = get("request_format") {
+        let f = v.as_str().unwrap_or_default().trim();
+        if ["multipart", "json_base64"].contains(&f) {
+            merged.insert("request_format".into(), json!(f));
+        }
+    }
+    if let Some(v) = get("image_field") {
+        let f = v.as_str().unwrap_or_default().trim();
+        merged.insert(
+            "image_field".into(),
+            json!(if f.is_empty() { "file" } else { f }),
+        );
+    }
+    if let Some(v) = get("base64_data_uri") {
+        merged.insert(
+            "base64_data_uri".into(),
+            json!(v.as_bool().unwrap_or(false)),
+        );
+    }
+    if let Some(v) = get("model_name") {
+        merged.insert(
+            "model_name".into(),
+            json!(v.as_str().unwrap_or_default().trim()),
+        );
+    }
+    if let Some(v) = get("timeout_seconds") {
+        let dflt = merged
+            .get("timeout_seconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(60);
+        merged.insert(
+            "timeout_seconds".into(),
+            json!(clamp_external_timeout(Some(v), dflt)),
+        );
+    }
+    if let Some(v) = get("fallback_to_local") {
+        merged.insert(
+            "fallback_to_local".into(),
+            json!(v.as_bool().unwrap_or(false)),
+        );
+    }
+    if get("model_settings").is_some() {
+        if let Some(ms) = get("model_settings") {
+            if ms.is_object() {
+                merged.insert("model_settings".into(), ms.clone());
+            }
+        }
+    }
+    if !merged
+        .get("model_settings")
+        .map(|v| v.is_object())
+        .unwrap_or(false)
+    {
+        merged.insert("model_settings".into(), json!({}));
+    }
+    Ok(Value::Object(merged))
+}
+
+fn ext_client() -> Result<reqwest::Client, ExternalError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| ExternalError::Response(e.to_string()))
+}
+
+fn ext_str<'a>(ext: &'a Value, key: &str, default: &'a str) -> &'a str {
+    ext.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn ext_timeout(ext: &Value) -> std::time::Duration {
+    let secs = clamp_external_timeout(ext.get("timeout_seconds"), 60);
+    std::time::Duration::from_secs(secs.max(1) as u64)
+}
+
+struct ExtReply {
+    #[allow(dead_code)]
+    status: u16,
+    body: Vec<u8>,
+}
+
+async fn ext_send(req: reqwest::RequestBuilder) -> Result<ExtReply, ExternalError> {
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            ExternalError::Timeout(e.to_string())
+        } else {
+            ExternalError::Unreachable(e.to_string())
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| ExternalError::Response(e.to_string()))?
+        .to_vec();
+    if (300..400).contains(&status) {
+        return Err(ExternalError::Response(
+            "External server attempted a redirect".into(),
+        ));
+    }
+    if status == 401 || status == 403 {
+        return Err(ExternalError::Auth(format!("HTTP {status}")));
+    }
+    if status >= 400 {
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("error"))
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| text.trim().chars().take(200).collect());
+        if [400u16, 404, 409].contains(&status) {
+            return Err(ExternalError::Remote {
+                status,
+                detail: if detail.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    detail
+                },
+                key: "admin.ai_tagger.error_external_invalid_response".into(),
+            });
+        }
+        return Err(ExternalError::Response(if detail.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            detail
+        }));
+    }
+    Ok(ExtReply { status, body })
+}
+
+fn parse_reply_json(reply: &ExtReply) -> Result<Value, ExternalError> {
+    if reply.body.is_empty() {
+        return Err(ExternalError::Response(
+            "Empty response from external tagger".into(),
+        ));
+    }
+    serde_json::from_slice(&reply.body)
+        .map_err(|e| ExternalError::Response(format!("Invalid JSON: {e}")))
+}
+
+fn blombooru_base(ext: &Value) -> Result<String, ExternalError> {
+    let base = validate_external_url(ext_str(ext, "url", ""))?;
+    Ok(base.strip_suffix("/v1").unwrap_or(&base).to_string())
+}
+
+fn url_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn blombooru_req(
+    ext: &Value,
+    method: &str,
+    path: &str,
+    timeout: std::time::Duration,
+) -> Result<ExtReply, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut rb = match method {
+        "GET" => client.get(format!("{base}{path}")),
+        "POST" => client.post(format!("{base}{path}")),
+        "DELETE" => client.delete(format!("{base}{path}")),
+        _ => client.get(format!("{base}{path}")),
+    }
+    .timeout(timeout);
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    ext_send(rb).await
+}
+
+pub async fn blombooru_health(ext: &Value) -> Result<Value, ExternalError> {
+    let to = ext_timeout(ext).min(std::time::Duration::from_secs(15));
+    let reply = blombooru_req(ext, "GET", "/v1/health", to).await?;
+    let v = parse_reply_json(&reply)?;
+    if !v.is_object() {
+        return Err(ExternalError::Response(
+            "Expected JSON object from /v1/health".into(),
+        ));
+    }
+    Ok(v)
+}
+
+pub async fn blombooru_list_models(ext: &Value) -> Result<Vec<Value>, ExternalError> {
+    let to = ext_timeout(ext).min(std::time::Duration::from_secs(20));
+    let reply = blombooru_req(ext, "GET", "/v1/models", to).await?;
+    let v = parse_reply_json(&reply)?;
+    if let Some(m) = v.get("models").and_then(Value::as_array) {
+        return Ok(m.iter().filter(|x| x.is_object()).cloned().collect());
+    }
+    if let Some(a) = v.as_array() {
+        return Ok(a.iter().filter(|x| x.is_object()).cloned().collect());
+    }
+    Err(ExternalError::Response(
+        "Expected model list from /v1/models".into(),
+    ))
+}
+
+pub async fn blombooru_model_status(ext: &Value, model: &str) -> Result<Value, ExternalError> {
+    let reply = blombooru_req(
+        ext,
+        "GET",
+        &format!("/v1/model-status/{}", url_escape(model)),
+        ext_timeout(ext),
+    )
+    .await?;
+    let v = parse_reply_json(&reply)?;
+    if !v.is_object() {
+        return Err(ExternalError::Response(
+            "Expected JSON object from /v1/model-status".into(),
+        ));
+    }
+    Ok(v)
+}
+
+pub async fn blombooru_load_model(ext: &Value, model: &str) -> Result<Value, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut rb = client
+        .post(format!("{base}/v1/load"))
+        .query(&[("model_name", model)])
+        .timeout(ext_timeout(ext));
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    let reply = ext_send(rb).await?;
+    let v = parse_reply_json(&reply)?;
+    if !v.is_object() {
+        return Err(ExternalError::Response(
+            "Expected JSON object from /v1/load".into(),
+        ));
+    }
+    Ok(v)
+}
+
+pub async fn blombooru_delete_model(ext: &Value, model: &str) -> Result<Value, ExternalError> {
+    let reply = blombooru_req(
+        ext,
+        "DELETE",
+        &format!("/v1/model/{}", url_escape(model)),
+        ext_timeout(ext),
+    )
+    .await?;
+    if reply.body.is_empty() {
+        return Ok(json!({"success": true}));
+    }
+    parse_reply_json(&reply).or_else(|_| Ok(json!({"success": true})))
+}
+
+pub async fn blombooru_cancel(ext: &Value, path: &str) -> Result<Value, ExternalError> {
+    let reply = blombooru_req(ext, "POST", path, ext_timeout(ext)).await?;
+    if reply.body.is_empty() {
+        return Ok(json!({"success": true}));
+    }
+    parse_reply_json(&reply).or_else(|_| Ok(json!({"success": true})))
+}
+
+pub async fn blombooru_predict_frames(
+    ext: &Value,
+    png_frames: &[Vec<u8>],
+    model_name: &str,
+    general_threshold: f64,
+    character_threshold: f64,
+    character_tags_first: bool,
+    inference_config: Option<&Value>,
+) -> Result<Vec<Vec<PredictedTag>>, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut payload = json!({
+        "model_name": model_name,
+        "general_threshold": general_threshold,
+        "character_threshold": character_threshold,
+        "hide_rating_tags": false,
+        "character_tags_first": character_tags_first,
+    });
+    if let Some(cfg) = inference_config {
+        payload["inference_config"] = cfg.clone();
+    }
+    let mut form = reqwest::multipart::Form::new().text("payload", payload.to_string());
+    for (i, frame) in png_frames.iter().enumerate() {
+        let part = reqwest::multipart::Part::bytes(frame.clone())
+            .file_name(format!("frame_{i}.png"))
+            .mime_str("image/png")
+            .map_err(|e| ExternalError::Response(e.to_string()))?;
+        form = form.part("frames", part);
+    }
+    let mut rb = client
+        .post(format!("{base}/v1/predict-frames"))
+        .multipart(form)
+        .timeout(ext_timeout(ext));
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    let reply = ext_send(rb).await?;
+    let data = parse_reply_json(&reply)?;
+    let frames = data
+        .get("frames")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ExternalError::Response("Expected {'frames': [...]} from /v1/predict-frames".into())
+        })?;
+    let mut out: Vec<Vec<PredictedTag>> = Vec::new();
+    for entry in frames {
+        if let Some(tags) = entry.get("tags").and_then(Value::as_array) {
+            out.push(tags.iter().filter_map(value_to_predicted_tag).collect());
+        } else if let Some(tags) = entry.as_array() {
+            out.push(tags.iter().filter_map(value_to_predicted_tag).collect());
+        } else {
+            return Err(ExternalError::Response(
+                "Invalid frame entry in /v1/predict-frames response".into(),
+            ));
+        }
+    }
+    if out.len() != png_frames.len() {
+        return Err(ExternalError::Response(format!(
+            "Expected {} frame results from /v1/predict-frames, got {}",
+            png_frames.len(),
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+pub async fn blombooru_upload_custom_model(
+    ext: &Value,
+    files: &[(String, Vec<u8>, String)],
+    name: &str,
+) -> Result<Value, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut form = reqwest::multipart::Form::new().text("name", name.to_string());
+    for (fname, bytes, ctype) in files {
+        let part = reqwest::multipart::Part::bytes(bytes.clone())
+            .file_name(fname.clone())
+            .mime_str(if ctype.is_empty() {
+                "application/octet-stream"
+            } else {
+                ctype
+            })
+            .map_err(|e| ExternalError::Response(e.to_string()))?;
+        form = form.part("files", part);
+    }
+    let to = ext_timeout(ext).max(std::time::Duration::from_secs(300));
+    let mut rb = client
+        .post(format!("{base}/v1/custom-models"))
+        .multipart(form)
+        .timeout(to);
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    let reply = ext_send(rb).await?;
+    let v = parse_reply_json(&reply)?;
+    if !v.is_object() {
+        return Err(ExternalError::Response(
+            "Expected JSON object from /v1/custom-models".into(),
+        ));
+    }
+    Ok(v)
+}
+
+/// Streams a remote Blombooru-tagger download and returns the SSE body text
+/// (buffered; used by the proxied download endpoint).
+pub async fn blombooru_download_buffered(
+    ext: &Value,
+    model: &str,
+) -> Result<String, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut rb = client
+        .post(format!("{base}/v1/download/{}", url_escape(model)))
+        .timeout(ext_timeout(ext));
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    let mut resp = rb.send().await.map_err(|e| {
+        if e.is_timeout() {
+            ExternalError::Timeout(e.to_string())
+        } else {
+            ExternalError::Unreachable(e.to_string())
+        }
+    })?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        if [400u16, 404, 409].contains(&status) {
+            return Err(ExternalError::Remote {
+                status,
+                detail: text.trim().chars().take(200).collect(),
+                key: "admin.ai_tagger.error_external_invalid_response".into(),
+            });
+        }
+        return Err(ExternalError::Response(format!("HTTP {status}")));
+    }
+    let mut out = String::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ExternalError::Response(e.to_string()))?
+    {
+        out.push_str(&String::from_utf8_lossy(&chunk));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn blombooru_test_model(
+    ext: &Value,
+    png_bytes: &[u8],
+    model_name: &str,
+    general_threshold: f64,
+    character_threshold: f64,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+    inference_config: Option<&Value>,
+) -> Result<Value, ExternalError> {
+    let base = blombooru_base(ext)?;
+    let client = ext_client()?;
+    let mut payload = json!({
+        "model_name": model_name,
+        "general_threshold": general_threshold,
+        "character_threshold": character_threshold,
+        "hide_rating_tags": hide_rating_tags,
+        "character_tags_first": character_tags_first,
+    });
+    if let Some(cfg) = inference_config {
+        payload["inference_config"] = cfg.clone();
+    }
+    let part = reqwest::multipart::Part::bytes(png_bytes.to_vec())
+        .file_name("no-thumbnail.png")
+        .mime_str("image/png")
+        .map_err(|e| ExternalError::Response(e.to_string()))?;
+    let form = reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("payload", payload.to_string());
+    let mut rb = client
+        .post(format!("{base}/v1/test"))
+        .multipart(form)
+        .timeout(ext_timeout(ext));
+    for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+        rb = rb.header(k, v);
+    }
+    let reply = ext_send(rb).await?;
+    let v = parse_reply_json(&reply)?;
+    if !v.is_object() {
+        return Err(ExternalError::Response(
+            "Expected JSON object from /v1/test".into(),
+        ));
+    }
+    Ok(v)
+}
+
+#[derive(Debug, Clone)]
+pub struct RawExternalTag {
+    pub name: String,
+    pub category: Option<String>,
+    pub confidence: Option<f64>,
+    pub rating: Option<String>,
+}
+
+fn value_to_predicted_tag(v: &Value) -> Option<PredictedTag> {
+    let obj = v.as_object()?;
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("tag"))
+        .or_else(|| obj.get("label"))
+        .or_else(|| obj.get("text"))
+        .and_then(Value::as_str)?;
+    let name = normalize_ext_tag_name(name);
+    if name.is_empty() {
+        return None;
+    }
+    let cat = obj
+        .get("category")
+        .or_else(|| obj.get("cat"))
+        .or_else(|| obj.get("type"))
+        .and_then(|c| normalize_ext_category(Some(c)))
+        .or_else(|| {
+            if name.to_lowercase().starts_with("rating:") {
+                Some("rating".into())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "general".into());
+    let conf = ["confidence", "score", "prob", "probability", "weight"]
+        .iter()
+        .filter_map(|k| obj.get(*k).and_then(Value::as_f64))
+        .next()
+        .unwrap_or(1.0);
+    Some(PredictedTag {
+        name,
+        category: cat,
+        confidence: conf,
+        rating: obj
+            .get("rating")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_string(),
+    })
+}
+
+pub fn normalize_ext_tag_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+pub fn normalize_ext_category(raw: Option<&Value>) -> Option<String> {
+    let v = raw?;
+    if v.is_boolean() || v.is_null() {
+        return None;
+    }
+    let key = match v {
+        Value::String(s) => s.trim().to_lowercase(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    match key.as_str() {
+        "0" | "general" => Some("general".into()),
+        "1" | "artist" | "artists" => Some("artist".into()),
+        "3" | "copyright" | "copyrights" | "series" => Some("copyright".into()),
+        "4" | "character" | "characters" => Some("character".into()),
+        "5" | "meta" => Some("meta".into()),
+        "9" | "rating" | "ratings" => Some("rating".into()),
+        _ => None,
+    }
+}
+
+fn parse_ext_f64(v: &Value) -> Option<f64> {
+    if v.is_boolean() {
+        return None;
+    }
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn is_numeric_map(obj: &Map<String, Value>) -> bool {
+    !obj.is_empty() && obj.values().all(|v| parse_ext_f64(v).is_some())
+}
+
+fn unwrap_envelope(payload: &Value) -> Value {
+    let mut current = payload.clone();
+    for _ in 0..4 {
+        match &current {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.starts_with('{') || t.starts_with('[') {
+                    if let Ok(v) = serde_json::from_str::<Value>(t) {
+                        current = v;
+                        continue;
+                    }
+                }
+                break;
+            }
+            Value::Array(a) if a.len() == 1 && a[0].is_object() => {
+                let item = &a[0];
+                let mut unwrapped = false;
+                for key in ["tags", "predictions", "results"] {
+                    if let Some(inner) = item.get(key) {
+                        if matches!(inner, Value::Object(_) | Value::Array(_) | Value::String(_)) {
+                            current = inner.clone();
+                            unwrapped = true;
+                            break;
+                        }
+                    }
+                }
+                if unwrapped {
+                    continue;
+                }
+                break;
+            }
+            Value::Object(obj) => {
+                if is_numeric_map(obj) {
+                    break;
+                }
+                let norm_keys: Vec<Option<String>> = obj
+                    .keys()
+                    .map(|k| normalize_ext_category(Some(&Value::String(k.clone()))))
+                    .collect();
+                if !norm_keys.is_empty() && norm_keys.iter().all(|n| n.is_some()) {
+                    break;
+                }
+                let mut unwrapped = false;
+                for key in ["tags", "results", "predictions", "data", "output"] {
+                    if let Some(inner) = obj.get(key) {
+                        if matches!(inner, Value::Object(_) | Value::Array(_) | Value::String(_)) {
+                            current = inner.clone();
+                            unwrapped = true;
+                            break;
+                        }
+                    }
+                }
+                if unwrapped {
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Mirrors upstream parse_external_response.
+pub fn parse_external_response(
+    payload: &Value,
+) -> Result<(Vec<RawExternalTag>, bool, String), String> {
+    let unwrapped = unwrap_envelope(payload);
+    match &unwrapped {
+        Value::String(s) => {
+            let names = split_delimited(s);
+            let items = names
+                .into_iter()
+                .map(|n| RawExternalTag {
+                    category: if n.to_lowercase().starts_with("rating:") {
+                        Some("rating".into())
+                    } else {
+                        None
+                    },
+                    name: n,
+                    confidence: None,
+                    rating: None,
+                })
+                .collect();
+            Ok((items, false, "delimited_string".into()))
+        }
+        Value::Array(a) => {
+            if a.is_empty() {
+                return Ok((vec![], false, "tag_list".into()));
+            }
+            if a.iter().all(|x| x.is_string()) {
+                let items = a
+                    .iter()
+                    .filter_map(|x| {
+                        let n = normalize_ext_tag_name(x.as_str().unwrap());
+                        if n.is_empty() {
+                            None
+                        } else {
+                            Some(RawExternalTag {
+                                category: if n.to_lowercase().starts_with("rating:") {
+                                    Some("rating".into())
+                                } else {
+                                    None
+                                },
+                                name: n,
+                                confidence: None,
+                                rating: None,
+                            })
+                        }
+                    })
+                    .collect();
+                return Ok((items, false, "tag_list".into()));
+            }
+            if a.iter().any(|x| x.is_object()) {
+                let (items, has) = parse_object_list(a);
+                return Ok((items, has, "object_list".into()));
+            }
+            Err("Unsupported list items in external tagger response".into())
+        }
+        Value::Object(obj) => {
+            if obj.is_empty() {
+                return Ok((vec![], true, "score_map".into()));
+            }
+            if is_numeric_map(obj) {
+                let mut items = Vec::new();
+                for (k, v) in obj {
+                    let name = normalize_ext_tag_name(k);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    items.push(RawExternalTag {
+                        category: if name.to_lowercase().starts_with("rating:") {
+                            Some("rating".into())
+                        } else {
+                            None
+                        },
+                        name,
+                        confidence: parse_ext_f64(v),
+                        rating: None,
+                    });
+                }
+                return Ok((items, true, "score_map".into()));
+            }
+            let mut cat_entries: Vec<(String, Value)> = Vec::new();
+            for (k, v) in obj {
+                if let Some(nc) = normalize_ext_category(Some(&Value::String(k.clone()))) {
+                    if v.is_array() || v.is_object() {
+                        cat_entries.push((nc, v.clone()));
+                    }
+                }
+            }
+            if !cat_entries.is_empty() {
+                let mut items: Vec<RawExternalTag> = Vec::new();
+                let mut has_scores = false;
+                let mut saw_score_dict = false;
+                for (nc, val) in cat_entries {
+                    match &val {
+                        Value::Object(d) => {
+                            saw_score_dict = true;
+                            for (rk, rv) in d {
+                                let name = normalize_ext_tag_name(rk);
+                                let Some(score) = parse_ext_f64(rv) else {
+                                    continue;
+                                };
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                has_scores = true;
+                                items.push(RawExternalTag {
+                                    name,
+                                    category: Some(nc.clone()),
+                                    confidence: Some(score),
+                                    rating: None,
+                                });
+                            }
+                        }
+                        Value::Array(arr) => {
+                            for elem in arr {
+                                if let Some(s) = elem.as_str() {
+                                    let name = normalize_ext_tag_name(s);
+                                    if !name.is_empty() {
+                                        items.push(RawExternalTag {
+                                            name,
+                                            category: Some(nc.clone()),
+                                            confidence: None,
+                                            rating: None,
+                                        });
+                                    }
+                                } else if elem.is_object() {
+                                    let (mut parsed, hs) =
+                                        parse_object_list(std::slice::from_ref(elem));
+                                    if hs {
+                                        has_scores = true;
+                                    }
+                                    for po in parsed.drain(..) {
+                                        items.push(RawExternalTag {
+                                            category: po.category.or_else(|| Some(nc.clone())),
+                                            ..po
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let fmt = if saw_score_dict || has_scores {
+                    "categorized_scores"
+                } else {
+                    "categorized_lists"
+                };
+                return Ok((items, has_scores, fmt.into()));
+            }
+            Err("Unsupported external tagger response format".into())
+        }
+        _ => Err("Unsupported external tagger response format".into()),
+    }
+}
+
+fn split_delimited(text: &str) -> Vec<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return vec![];
+    }
+    if t.contains([',', ';', '\n', '\r']) {
+        t.split([',', ';', '\n', '\r'])
+            .map(normalize_ext_tag_name)
+            .filter(|p| !p.is_empty())
+            .collect()
+    } else {
+        t.split_whitespace()
+            .map(normalize_ext_tag_name)
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
+}
+
+fn parse_object_list(items: &[Value]) -> (Vec<RawExternalTag>, bool) {
+    let mut out = Vec::new();
+    let mut has_scores = false;
+    for obj in items {
+        let Some(o) = obj.as_object() else { continue };
+        let raw_name = ["name", "tag", "label", "text"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str));
+        let Some(raw_name) = raw_name else { continue };
+        let name = normalize_ext_tag_name(raw_name);
+        if name.is_empty() {
+            continue;
+        }
+        let mut cat = ["category", "cat", "type"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(|v| normalize_ext_category(Some(v))));
+        if cat.is_none() && name.to_lowercase().starts_with("rating:") {
+            cat = Some("rating".into());
+        }
+        let mut score: Option<f64> = None;
+        for sk in ["confidence", "score", "prob", "probability", "weight"] {
+            if let Some(v) = o.get(sk).and_then(parse_ext_f64) {
+                score = Some(v);
+                has_scores = true;
+                break;
+            }
+        }
+        out.push(RawExternalTag {
+            name,
+            category: cat,
+            confidence: score,
+            rating: o
+                .get("rating")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string()),
+        });
+    }
+    (out, has_scores)
+}
+
+pub fn filter_frame_tags(
+    items: &[RawExternalTag],
+    has_scores: bool,
+    general_threshold: f64,
+    character_threshold: f64,
+) -> Vec<PredictedTag> {
+    let mut best: HashMap<(String, String), PredictedTag> = HashMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    for item in items {
+        if item.name.is_empty() {
+            continue;
+        }
+        let category = item.category.clone().unwrap_or_else(|| "general".into());
+        let conf: f64 = if has_scores {
+            let Some(c) = item.confidence else { continue };
+            if category == "character" && c < character_threshold {
+                continue;
+            }
+            if category == "rating" && c <= 0.5 {
+                continue;
+            }
+            if category != "character" && category != "rating" && c < general_threshold {
+                continue;
+            }
+            c
+        } else {
+            item.confidence.unwrap_or(1.0)
+        };
+        let key = (item.name.to_lowercase(), category.clone());
+        match best.entry(key.clone()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                order.push(key);
+                e.insert(PredictedTag {
+                    name: item.name.clone(),
+                    category: category.clone(),
+                    confidence: conf,
+                    rating: item.rating.clone().unwrap_or_else(|| "none".into()),
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if conf > e.get().confidence {
+                    e.get_mut().confidence = conf;
+                }
+            }
+        }
+    }
+    order.into_iter().filter_map(|k| best.remove(&k)).collect()
+}
+
+pub fn aggregate_external_frame_tags(
+    frame_tag_lists: &[Vec<PredictedTag>],
+    general_threshold: f64,
+    character_threshold: f64,
+    consistency: f64,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+) -> Vec<PredictedTag> {
+    let num_frames = frame_tag_lists.len();
+    if num_frames == 0 {
+        return vec![];
+    }
+    let min_hits = if num_frames == 1 {
+        1
+    } else {
+        required_frame_hits(num_frames, consistency)
+    };
+    // (category, lower_name) -> (name, scores)
+    let mut buckets: HashMap<(String, String), (String, Vec<f64>)> = HashMap::new();
+    let mut rating_buckets: HashMap<String, (String, Vec<f64>)> = HashMap::new();
+    for frame_tags in frame_tag_lists {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for tag in frame_tags {
+            let name = tag.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let category = tag.category.trim().to_lowercase();
+            let conf = tag.confidence;
+            if category == "rating" {
+                if hide_rating_tags || conf <= 0.5 {
+                    continue;
+                }
+                let rkey = name.to_lowercase();
+                if !seen.insert(("rating".into(), rkey.clone())) {
+                    continue;
+                }
+                rating_buckets
+                    .entry(rkey)
+                    .or_insert_with(|| (name.clone(), vec![]))
+                    .1
+                    .push(conf);
+                continue;
+            }
+            let threshold = if category == "character" {
+                character_threshold
+            } else {
+                general_threshold
+            };
+            if conf < threshold {
+                continue;
+            }
+            let key = (category.clone(), name.to_lowercase());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            buckets
+                .entry(key)
+                .or_insert_with(|| (name.clone(), vec![]))
+                .1
+                .push(conf);
+        }
+    }
+    let mut grouped: HashMap<String, Vec<PredictedTag>> = HashMap::new();
+    for ((category, _), (name, scores)) in buckets {
+        let hits_needed = if category == "character" { 1 } else { min_hits };
+        if scores.len() < hits_needed {
+            continue;
+        }
+        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+        grouped
+            .entry(category.clone())
+            .or_default()
+            .push(PredictedTag::new(&name, &category, mean));
+    }
+    finish_aggregate_external(
+        grouped,
+        rating_buckets,
+        hide_rating_tags,
+        character_tags_first,
+    )
+}
+
+fn finish_aggregate_external(
+    mut grouped: HashMap<String, Vec<PredictedTag>>,
+    rating_buckets: HashMap<String, (String, Vec<f64>)>,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+) -> Vec<PredictedTag> {
+    if !hide_rating_tags && !rating_buckets.is_empty() {
+        let mut best: Option<(i64, f64, String, f64)> = None;
+        for (name, scores) in rating_buckets.values() {
+            let sev = rating_severity(name).unwrap_or(-1);
+            let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+            let cand = (sev, peak, name.clone(), mean);
+            if best
+                .as_ref()
+                .map(|b| (cand.0, cand.1) > (b.0, b.1))
+                .unwrap_or(true)
+            {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, name, conf)) = best {
+            grouped.insert(
+                "rating".into(),
+                vec![PredictedTag::new(&name, "rating", conf)],
+            );
+        }
+    }
+    let order = [
+        "character",
+        "copyright",
+        "artist",
+        "general",
+        "meta",
+        "rating",
+    ];
+    if character_tags_first {
+        let mut out = Vec::new();
+        for cat in order {
+            if let Some(mut t) = grouped.remove(cat) {
+                t.sort_by(|a, b| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                out.extend(t);
+            }
+        }
+        for (_, mut t) in grouped {
+            t.sort_by(|a, b| {
+                b.confidence
+                    .partial_cmp(&a.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.extend(t);
+        }
+        return out;
+    }
+    let mut out: Vec<PredictedTag> = grouped.into_values().flatten().collect();
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+pub fn encode_frame_png(img: &image::DynamicImage, max_side: usize) -> Vec<u8> {
+    let flat = flatten_to_rgb(img);
+    let limit = max_side.max(768);
+    let (w, h) = (flat.width(), flat.height());
+    let resized = if w.max(h) as usize > limit {
+        flat.thumbnail(limit as u32, limit as u32)
+    } else {
+        flat
+    };
+    let mut buf = Cursor::new(Vec::new());
+    let _ = resized.write_to(&mut buf, image::ImageFormat::Png);
+    buf.into_inner()
+}
+
+pub fn resolve_external_batch_size(provider: &str, inference_config: Option<&Value>) -> usize {
+    if provider != PROVIDER_BLOMBOORU_TAGGER {
+        return 1;
+    }
+    let bs = inference_config
+        .and_then(|c| c.get("batch_size"))
+        .and_then(Value::as_i64)
+        .unwrap_or(8);
+    bs.clamp(1, 32) as usize
+}
+
+pub fn resolve_external_frame_max_side(inference_config: Option<&Value>) -> usize {
+    let input_size = inference_config
+        .and_then(|c| c.get("input_size"))
+        .and_then(Value::as_i64)
+        .unwrap_or(448);
+    (input_size.max(0) as usize).max(768)
+}
+
+pub fn resolve_external_inference_config(ext: &Value, model_name: &str) -> Option<Value> {
+    ext.get("model_settings")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(model_name))
+        .cloned()
+}
+
+async fn generic_predict_frame(ext: &Value, png: &[u8]) -> Result<Value, ExternalError> {
+    let provider = ext_str(ext, "provider", PROVIDER_GENERIC);
+    let base = validate_external_url(ext_str(ext, "url", ""))?;
+    let client = ext_client()?;
+    let timeout = ext_timeout(ext);
+    if provider == PROVIDER_DANBOORU_AUTOTAGGER {
+        let parsed_path = base.split("://").nth(1).unwrap_or_default();
+        let endpoint = if !parsed_path.contains('/') || parsed_path.ends_with('/') {
+            format!("{}/evaluate", base.trim_end_matches('/'))
+        } else {
+            base.clone()
+        };
+        let part = reqwest::multipart::Part::bytes(png.to_vec())
+            .file_name("frame.png")
+            .mime_str("image/png")
+            .map_err(|e| ExternalError::Response(e.to_string()))?;
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("format", "json");
+        let mut rb = client.post(endpoint).multipart(form).timeout(timeout);
+        for (k, v) in build_auth_headers(ext_str(ext, "api_key", ""), "Authorization", "Bearer")? {
+            rb = rb.header(k, v);
+        }
+        let reply = ext_send(rb).await?;
+        return parse_reply_json(&reply);
+    }
+    // generic
+    let field = ext_str(ext, "image_field", "file");
+    let field = if field.trim().is_empty() {
+        "file"
+    } else {
+        field.trim()
+    };
+    let format = ext_str(ext, "request_format", "multipart");
+    let mut rb = client.post(base.clone()).timeout(timeout);
+    for (k, v) in build_auth_headers(
+        ext_str(ext, "api_key", ""),
+        ext_str(ext, "auth_header", "Authorization"),
+        ext_str(ext, "auth_prefix", "Bearer"),
+    )? {
+        rb = rb.header(k, v);
+    }
+    if format == "json_base64" {
+        use base64::Engine;
+        let mut encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        if ext
+            .get("base64_data_uri")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            encoded = format!("data:image/png;base64,{encoded}");
+        }
+        rb = rb.json(&json!({field: encoded}));
+    } else {
+        let part = reqwest::multipart::Part::bytes(png.to_vec())
+            .file_name("frame.png")
+            .mime_str("image/png")
+            .map_err(|e| ExternalError::Response(e.to_string()))?;
+        rb = rb.multipart(reqwest::multipart::Form::new().part(field.to_string(), part));
+    }
+    let reply = ext_send(rb).await?;
+    parse_reply_json(&reply)
+}
+
+pub async fn test_external_connection(
+    ext: &Value,
+    test_png: Option<&[u8]>,
+) -> Result<Value, ExternalError> {
+    let provider = ext_str(ext, "provider", PROVIDER_BLOMBOORU_TAGGER).to_string();
+    let started = Instant::now();
+    if provider == PROVIDER_BLOMBOORU_TAGGER {
+        let health = blombooru_health(ext).await?;
+        let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        let remote_models = blombooru_list_models(ext).await.unwrap_or_default();
+        return Ok(json!({
+            "success": true,
+            "provider": provider,
+            "latency_ms": latency_ms,
+            "worker_info": health,
+            "remote_models": remote_models,
+            "detected_format": "blombooru_v1",
+            "message_key": "common.connection_successful",
+        }));
+    }
+    let png_owned: Vec<u8>;
+    let png: &[u8] = match test_png {
+        Some(p) => p,
+        None => {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                64,
+                64,
+                image::Rgb([255u8, 255, 255]),
+            ));
+            png_owned = encode_frame_png(&img, 64);
+            // leak-free fallback: use thread_local would complicate; encode here
+            // by returning through a scoped approach below.
+            return test_external_with_png(ext, &png_owned, started).await;
+        }
+    };
+    test_external_with_png(ext, png, started).await
+}
+
+async fn test_external_with_png(
+    ext: &Value,
+    png: &[u8],
+    started: Instant,
+) -> Result<Value, ExternalError> {
+    let provider = ext_str(ext, "provider", PROVIDER_GENERIC).to_string();
+    let raw = generic_predict_frame(ext, png).await?;
+    let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let (items, _has, fmt) = parse_external_response(&raw).map_err(ExternalError::Response)?;
+    Ok(json!({
+        "success": true,
+        "provider": provider,
+        "latency_ms": latency_ms,
+        "worker_info": Value::Null,
+        "remote_models": [],
+        "detected_format": fmt,
+        "tag_count": items.len(),
+        "message_key": "common.connection_successful",
+    }))
+}
+
+#[allow(dead_code)]
+pub async fn probe_external_server(ext: &Value) -> bool {
+    let provider = ext_str(ext, "provider", PROVIDER_BLOMBOORU_TAGGER);
+    if provider == PROVIDER_BLOMBOORU_TAGGER {
+        let mut probe = ext.as_object().cloned().unwrap_or_default();
+        probe.insert("timeout_seconds".into(), json!(5));
+        let pv = Value::Object(probe);
+        return blombooru_health(&pv).await.is_ok();
+    }
+    let Ok(url) = validate_external_url(ext_str(ext, "url", "")) else {
+        return false;
+    };
+    // host:port extraction
+    let authority = url
+        .split("://")
+        .nth(1)
+        .unwrap_or_default()
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if hostport.starts_with('[') {
+        let hp = hostport.trim_start_matches('[');
+        match hp.split_once(']') {
+            Some((h, rest)) => {
+                let p = rest
+                    .trim_start_matches(':')
+                    .parse::<u16>()
+                    .ok()
+                    .unwrap_or(if url.starts_with("https") { 443 } else { 80 });
+                (h.to_string(), p)
+            }
+            None => (hostport.to_string(), 80),
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (
+            h.to_string(),
+            p.parse::<u16>()
+                .unwrap_or(if url.starts_with("https") { 443 } else { 80 }),
+        )
+    } else {
+        (
+            hostport.to_string(),
+            if url.starts_with("https") { 443 } else { 80 },
+        )
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// Predict tags for one file through the external provider (frames encoded
+/// to PNG, batched per provider rules, aggregated).
+#[allow(clippy::too_many_arguments)]
+pub async fn predict_external_file(
+    ext: &Value,
+    file_path: &Path,
+    duration: Option<f64>,
+    is_video_flag: bool,
+    model_name: &str,
+    general_threshold: f64,
+    character_threshold: f64,
+    character_tags_first: bool,
+    multi: &MultiFrameSettings,
+    pool: Option<&PgPool>,
+) -> Result<Vec<PredictedTag>, ExternalError> {
+    let provider = ext_str(ext, "provider", PROVIDER_BLOMBOORU_TAGGER).to_string();
+    let inf_cfg = if provider == PROVIDER_BLOMBOORU_TAGGER {
+        resolve_external_inference_config(ext, model_name)
+    } else {
+        None
+    };
+    let max_side = resolve_external_frame_max_side(inf_cfg.as_ref());
+    let batch_size = resolve_external_batch_size(&provider, inf_cfg.as_ref());
+    let frames = sample_frames(
+        file_path,
+        multi.effective_max_frames(),
+        duration,
+        is_video_flag,
+    );
+    if frames.is_empty() {
+        return Ok(vec![]);
+    }
+    let pngs: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|f| encode_frame_png(f, max_side))
+        .collect();
+    let mut all_frame_tags: Vec<Vec<PredictedTag>> = Vec::new();
+    if provider == PROVIDER_BLOMBOORU_TAGGER {
+        for chunk in pngs.chunks(batch_size) {
+            let frame_tags = blombooru_predict_frames(
+                ext,
+                chunk,
+                model_name,
+                general_threshold,
+                character_threshold,
+                character_tags_first,
+                inf_cfg.as_ref(),
+            )
+            .await?;
+            all_frame_tags.extend(frame_tags);
+        }
+    } else {
+        for png in &pngs {
+            let raw = generic_predict_frame(ext, png).await?;
+            let (mut items, has_scores, _fmt) =
+                parse_external_response(&raw).map_err(ExternalError::Response)?;
+            resolve_missing_categories(pool, &mut items).await;
+            all_frame_tags.push(filter_frame_tags(
+                &items,
+                has_scores,
+                general_threshold,
+                character_threshold,
+            ));
+        }
+    }
+    Ok(aggregate_external_frame_tags(
+        &all_frame_tags,
+        general_threshold,
+        character_threshold,
+        multi.consistency(),
+        false,
+        character_tags_first,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Custom model installation (upstream CustomModelManager.install_from_staging)
+// ---------------------------------------------------------------------------
+
+pub fn create_staging_dir(ctx: &TaggerCtx) -> Result<PathBuf, String> {
+    let root = ctx.custom_models_dir.join(".staging");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let stage = root.join(random_hex(16));
+    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    Ok(stage)
+}
+
+pub fn cleanup_staging_dir(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+pub fn inspect_onnx_and_labels(
+    model_path: &Path,
+    label_path: &Path,
+    config_paths: &[PathBuf],
+) -> Result<(Value, ModelInferenceConfig, Vec<String>, Option<String>), String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let tag_data = parse_label_data(label_path)?;
+    let num_labels = tag_data.num_labels();
+    let session = build_session(model_path, true)?;
+    let meta = inspect_session(&session)?;
+    drop(session);
+
+    let matching: Vec<i64> = meta
+        .outputs
+        .iter()
+        .filter(|o| {
+            o.get("shape")
+                .and_then(Value::as_array)
+                .and_then(|s| s.last())
+                .and_then(Value::as_i64)
+                .map(|n| n as usize == num_labels)
+                .unwrap_or(false)
+        })
+        .filter_map(|o| o.get("index").and_then(Value::as_i64))
+        .collect();
+    let detected_output_index = if matching.is_empty() {
+        if let Some(first) = meta.outputs.first() {
+            if let Some(last) = first
+                .get("shape")
+                .and_then(Value::as_array)
+                .and_then(|s| s.last())
+                .and_then(Value::as_i64)
+            {
+                if last > 0 && last as usize != num_labels {
+                    warnings.push(format!(
+                        "Output tensor '{}' has {last} classes, while label file '{}' defines {num_labels} tags.",
+                        first.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        label_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        0
+    } else {
+        (*matching.iter().max().unwrap_or(&0)).min(15)
+    };
+
+    let mut raw_default = if tag_data.label_format == "camie_json" {
+        ModelInferenceConfig {
+            input_size: meta.detected_size,
+            input_layout: "nhwc".into(),
+            color_space: "rgb".into(),
+            interpolation: "bilinear".into(),
+            normalization: "imagenet".into(),
+            norm_mean: IMAGENET_MEAN,
+            norm_std: IMAGENET_STD,
+            output_activation: "sigmoid".into(),
+            output_index: detected_output_index,
+            ..ModelInferenceConfig::default()
+        }
+    } else if meta.is_nchw {
+        ModelInferenceConfig {
+            input_size: meta.detected_size,
+            input_layout: "nchw".into(),
+            color_space: "rgb".into(),
+            resize_mode: "pad_black".into(),
+            interpolation: "bilinear".into(),
+            normalization: "minus_one_to_one".into(),
+            output_activation: if tag_data.is_pixai {
+                "sigmoid".into()
+            } else {
+                "auto".into()
+            },
+            output_index: detected_output_index,
+            ..ModelInferenceConfig::default()
+        }
+    } else {
+        ModelInferenceConfig {
+            input_size: meta.detected_size,
+            input_layout: "nhwc".into(),
+            color_space: "bgr".into(),
+            output_activation: "auto".into(),
+            output_index: detected_output_index,
+            ..ModelInferenceConfig::default()
+        }
+    };
+    let _ = &mut raw_default;
+
+    let mut config_overrides: Map<String, Value> = Map::new();
+    let mut suggested_name: Option<String> = None;
+    let mut parsed_extra: Map<String, Value> = Map::new();
+    for cfg_path in config_paths {
+        let (overrides, sugg, num_classes, hf, arch) = parse_model_config_json(cfg_path)?;
+        for (k, v) in overrides {
+            config_overrides.insert(k, v);
+        }
+        if suggested_name.is_none() {
+            suggested_name = sugg;
+        }
+        if let Some(h) = hf {
+            parsed_extra.insert("hf_hub_id".into(), json!(h));
+        }
+        if let Some(a) = arch {
+            parsed_extra.insert("architecture".into(), json!(a));
+        }
+        if let Some(nc) = num_classes {
+            if nc as usize != num_labels {
+                warnings.push(format!(
+                    "Config '{}' declares num_classes={nc}, while label file '{}' defines {num_labels} tags.",
+                    cfg_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                    label_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if let Some(ss) = meta.static_spatial_size {
+        if let Some(cfg_is) = config_overrides.get("input_size").and_then(Value::as_i64) {
+            if cfg_is != ss {
+                warnings.push(format!(
+                    "ONNX input tensor requires static size {ss}, keeping {ss} instead of config input_size {cfg_is}."
+                ));
+                config_overrides.insert("input_size".into(), json!(ss));
+            }
+        }
+    }
+    let detected = clamp_model_config(Some(&Value::Object(config_overrides)), Some(&raw_default));
+    let mut model_info = json!({
+        "input_name": meta.input_name,
+        "input_shape": shape_to_value(&meta.input_shape),
+        "input_dtype": if meta.input_is_f16 { "float16" } else { "float32" },
+        "fixed_batch_one": meta.fixed_batch_one,
+        "outputs": meta.outputs,
+        "num_labels": num_labels,
+        "label_format": tag_data.label_format,
+    });
+    if let Some(obj) = model_info.as_object_mut() {
+        for (k, v) in parsed_extra {
+            obj.insert(k, v);
+        }
+    }
+    Ok((model_info, detected, warnings, suggested_name))
+}
+
+pub fn install_custom_model(
+    ctx: &TaggerCtx,
+    staging_dir: &Path,
+    display_name_raw: &str,
+) -> Result<(Value, Vec<String>), String> {
+    let mut model_files: Vec<PathBuf> = Vec::new();
+    let mut label_files: Vec<PathBuf> = Vec::new();
+    let mut config_files: Vec<PathBuf> = Vec::new();
+    let mut extra_files: Vec<PathBuf> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let rd = std::fs::read_dir(staging_dir).map_err(|e| e.to_string())?;
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for item in entries {
+        if !item.is_file() {
+            return Err("Uploaded bundle contains invalid non-regular files".into());
+        }
+        let name = item
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (_, role) = classify_uploaded_filename(&name)?;
+        total_bytes += item.metadata().map(|m| m.len()).unwrap_or(0);
+        match role.as_str() {
+            "model" => model_files.push(item),
+            "config" => config_files.push(item),
+            "label" => {
+                if is_model_config_json(&item) {
+                    config_files.push(item);
+                } else {
+                    label_files.push(item);
+                }
+            }
+            _ => extra_files.push(item),
+        }
+    }
+    if model_files.is_empty() {
+        return Err("Exactly one .onnx model file is required (none provided).".into());
+    }
+    if model_files.len() > 1 {
+        return Err(format!(
+            "Exactly one .onnx model file is allowed per custom model (got {}).",
+            model_files.len()
+        ));
+    }
+    if label_files.is_empty() {
+        return Err("A tag label file (.csv, .json, or .txt) is required.".into());
+    }
+    if label_files.len() > 1 {
+        return Err(format!(
+            "Exactly one tag label file is allowed per custom model (got {}).",
+            label_files.len()
+        ));
+    }
+    let model_file = model_files[0].clone();
+    let label_file = label_files[0].clone();
+    let (model_info, detected, warnings, suggested) =
+        inspect_onnx_and_labels(&model_file, &label_file, &config_files)?;
+
+    let mut clean_name = display_name_raw.trim().to_string();
+    if clean_name.is_empty() {
+        if let Some(s) = suggested {
+            clean_name = s;
+        } else {
+            let stem = model_file
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            clean_name = if !stem.trim().is_empty() && stem.to_lowercase() != "model" {
+                stem
+            } else {
+                "custom-onnx-model".into()
+            };
+        }
+    }
+    if clean_name.chars().count() > 80 {
+        clean_name = clean_name
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_string();
+    }
+
+    let mut map = load_custom_models_map(ctx);
+    let mut existing: HashSet<String> = map
+        .values()
+        .filter_map(|e| {
+            e.get("slug")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    e.get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| id.strip_prefix(CUSTOM_MODEL_PREFIX).map(|s| s.to_string()))
+                })
+        })
+        .collect();
+    if let Ok(rd) = std::fs::read_dir(&ctx.custom_models_dir) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.starts_with('.') {
+                    existing.insert(n);
+                }
+            }
+        }
+    }
+    let base_slug = slugify(&clean_name);
+    let mut slug = base_slug.clone();
+    if existing.contains(&slug) {
+        let mut idx = 2;
+        loop {
+            slug = format!("{base_slug}-{idx}");
+            if !existing.contains(&slug) {
+                break;
+            }
+            idx += 1;
+            if idx > 9999 {
+                return Err("Could not generate a unique custom model identifier".into());
+            }
+        }
+    }
+    let model_id = format!("{CUSTOM_MODEL_PREFIX}{slug}");
+    let dest_dir = ctx.custom_models_dir.join(&slug);
+    std::fs::create_dir_all(&ctx.custom_models_dir).map_err(|e| e.to_string())?;
+    // Move staged files into the destination directory.
+    if dest_dir.exists() {
+        return Err(format!("Custom model directory '{slug}' already exists"));
+    }
+    std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    for item in std::fs::read_dir(staging_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let p = item.path();
+        let fname = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::rename(&p, dest_dir.join(&fname)).map_err(|e| e.to_string())?;
+    }
+
+    let cfg_dict = detected.to_value();
+    let entry = json!({
+        "id": model_id,
+        "slug": slug,
+        "display_name": clean_name,
+        "model_file": model_file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        "label_file": label_file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        "config_files": config_files.iter().map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>(),
+        "extra_files": extra_files.iter().map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>(),
+        "size_bytes": total_bytes,
+        "model_info": model_info,
+        "default_config": cfg_dict.clone(),
+        "config": cfg_dict,
+        "created_at": utc_now_iso(),
+    });
+    map.insert(model_id.clone(), entry.clone());
+    save_custom_models_map(ctx, &map)?;
+    Ok((entry, warnings))
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace downloads into the HF cache layout under data/models
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn hf_download_file(
+    url: &str,
+    blob_dir: &Path,
+    task: &DownloadTask,
+    cumulative_before: u64,
+    started: std::time::Instant,
+    fname: &str,
+    file_index: usize,
+    expected_total: u64,
+) -> Result<(String, u64), String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("download failed for {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download failed for {url}: HTTP {}", resp.status()));
+    }
+    let etag = resp
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches('"').to_string())
+        .unwrap_or_else(|| random_hex(32));
+    let total = resp.content_length().unwrap_or(0);
+    std::fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
+    let tmp = blob_dir.join(format!("tmp.{}", random_hex(6)));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut downloaded: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if task.is_cancelled() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err("cancelled".into());
+        }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        downloaded += chunk.len() as u64;
+        let now = std::time::Instant::now();
+        if now.duration_since(last_report) >= std::time::Duration::from_millis(250)
+            || (total > 0 && downloaded >= total)
+        {
+            last_report = now;
+            let total_dl = cumulative_before + downloaded;
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let effective_total = expected_total.max(total_dl);
+            let percent = if effective_total > 0 {
+                Some(((total_dl as f64 / effective_total as f64) * 100.0).min(99.9))
+            } else {
+                None
+            };
+            task.notify(json!({
+                "type": "progress",
+                "filename": fname,
+                "file_index": file_index,
+                "file_downloaded_bytes": downloaded,
+                "file_total_bytes": if total > 0 { json!(total) } else { Value::Null },
+                "downloaded_bytes": total_dl,
+                "total_bytes": if effective_total > 0 { json!(effective_total) } else { Value::Null },
+                "percent": percent,
+                "speed_bps": (total_dl as f64 / elapsed) as u64,
+                "elapsed_seconds": (elapsed * 10.0).round() / 10.0,
+            }));
+        }
+    }
+    drop(file);
+    let blob_path = blob_dir.join(&etag);
+    std::fs::rename(&tmp, &blob_path).map_err(|e| e.to_string())?;
+    Ok((etag, downloaded))
+}
+
+/// Downloads (or verifies) a built-in model into the HF cache layout and
+/// loads it. Reports progress through `task`. Blocking file writes are
+/// small; chunks arrive on the async runtime.
+pub async fn download_model_http(
+    svc: Arc<TaggerService>,
+    ctx: TaggerCtx,
+    wd: Value,
+    model: &str,
+    task: Arc<DownloadTask>,
+) -> Result<(), String> {
+    let repo = builtin_repo(model)
+        .ok_or_else(|| format!("Unknown model: {model}"))?
+        .to_string();
+    let (req_files, _mf, _lf) = repo_files(&repo);
+    let models_dir = ctx.models_dir.clone();
+    let repo_dir = hf_repo_dir(&models_dir, &repo);
+    let snapshots = repo_dir.join("snapshots");
+    let blobs = repo_dir.join("blobs");
+    std::fs::create_dir_all(&snapshots).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&blobs).map_err(|e| e.to_string())?;
+
+    // Resolve commit sha.
+    let missing: Vec<String> = req_files
+        .iter()
+        .filter(|f| find_repo_file(&models_dir, &repo, f).is_none())
+        .map(|f| f.to_string())
+        .collect();
+    let sha = if missing.is_empty() {
+        // Still need refs/main for correctness; resolve cheaply.
+        resolve_hf_sha(&repo)
+            .await
+            .unwrap_or_else(|_| "main".to_string())
+    } else {
+        resolve_hf_sha(&repo).await?
+    };
+    let snap_dir = snapshots.join(&sha);
+    std::fs::create_dir_all(&snap_dir).map_err(|e| e.to_string())?;
+    let refs_dir = repo_dir.join("refs");
+    std::fs::create_dir_all(&refs_dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(refs_dir.join("main"), &sha);
+
+    let expected_total = download_size_bytes(model, &repo);
+    let started = std::time::Instant::now();
+    let mut cumulative: u64 = 0;
+    for (idx, fname) in req_files.iter().enumerate() {
+        if task.is_cancelled() {
+            task.notify(json!({"type": "cancelled"}));
+            return Err("cancelled".into());
+        }
+        let dest_link = snap_dir.join(fname);
+        if dest_link.exists() {
+            continue;
+        }
+        let url = format!("https://huggingface.co/{repo}/resolve/{sha}/{fname}");
+        let (etag, downloaded) = hf_download_file(
+            &url,
+            &blobs,
+            &task,
+            cumulative,
+            started,
+            fname,
+            idx + 1,
+            expected_total,
+        )
+        .await?;
+        cumulative += downloaded;
+        let blob_path = blobs.join(&etag);
+        link_or_copy(&blob_path, &dest_link)?;
+    }
+
+    // Load the model (also validates the download).
+    let svc2 = svc.clone();
+    let ctx2 = ctx.clone();
+    let wd2 = wd.clone();
+    let model_owned = model.to_string();
+    let load_res =
+        tokio::task::spawn_blocking(move || svc2.ensure_loaded_blocking(&ctx2, &wd2, &model_owned))
+            .await;
+    match load_res {
+        Ok(Ok(())) => {
+            let batch = svc.optimal_batch_size_for(model);
+            task.notify(json!({
+                "type": "complete",
+                "model": model,
+                "optimal_batch_size": batch,
+                "message": format!("Model {model} downloaded and loaded successfully"),
+            }));
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            task.notify(json!({"type": "error", "error": e}));
+            Err(e)
+        }
+        Err(e) => {
+            task.notify(json!({"type": "error", "error": e.to_string()}));
+            Err(e.to_string())
+        }
+    }
+}
+
+async fn resolve_hf_sha(repo: &str) -> Result<String, String> {
+    let url = format!("https://huggingface.co/api/models/{repo}");
+    let v: Value = reqwest::get(&url)
+        .await
+        .map_err(|e| format!("failed to reach HuggingFace: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HuggingFace API error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("invalid HuggingFace API response: {e}"))?;
+    v.get("sha")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .ok_or_else(|| "HuggingFace API response missing sha".to_string())
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    std::fs::copy(src, dst).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_builtin_model(ctx: &TaggerCtx, model: &str) -> Result<bool, String> {
+    let primary = builtin_repo(model).ok_or_else(|| format!("Unknown model: {model}"))?;
+    let mut deleted = false;
+    let mut repos = vec![primary.to_string()];
+    if let Some((_, legacy)) = LEGACY_MODEL_VARIANTS.iter().find(|(n, _)| *n == model) {
+        repos.extend(legacy.iter().map(|s| s.to_string()));
+    }
+    for repo in repos {
+        let dir = hf_repo_dir(&ctx.models_dir, &repo);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            deleted = true;
+        }
+    }
+    Ok(deleted)
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs (data/ai_tagger_jobs/<id>/{meta.json,media_ids.json,results.jsonl})
+// ---------------------------------------------------------------------------
+
+pub fn valid_job_id(id: &str) -> bool {
+    id.len() >= 12
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn atomic_write_json(path: &Path, data: &Value) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_hex(4)));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(
+        &tmp,
+        serde_json::to_string(data).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+pub fn read_job_meta(jobs_dir: &Path, job_id: &str) -> Option<Value> {
+    if !valid_job_id(job_id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(jobs_dir.join(job_id).join("meta.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn list_jobs(jobs_dir: &Path) -> Value {
+    let mut jobs: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(jobs_dir) {
+        for dir in rd.flatten() {
+            let name = dir.file_name().to_string_lossy().into_owned();
+            if valid_job_id(&name) {
+                if let Some(meta) = read_job_meta(jobs_dir, &name) {
+                    jobs.push(meta);
+                }
+            }
+        }
+    }
+    jobs.sort_by(|a, b| {
+        b.get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(a.get("created_at").and_then(Value::as_str).unwrap_or(""))
+    });
+    let active_count = jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.get("status").and_then(Value::as_str),
+                Some("queued") | Some("running")
+            )
+        })
+        .count();
+    let banner_jobs: Vec<Value> = jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.get("status").and_then(Value::as_str),
+                Some("completed") | Some("failed")
+            ) && j.get("banner_dismissed").and_then(Value::as_bool) != Some(true)
+        })
+        .cloned()
+        .collect();
+    json!({"jobs": jobs, "active_count": active_count, "banner_jobs": banner_jobs})
+}
+
+fn read_results_map(jobs_dir: &Path, job_id: &str) -> HashMap<i32, Value> {
+    let mut map = HashMap::new();
+    let path = jobs_dir.join(job_id).join("results.jsonl");
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return map;
+    };
+    let mut text = String::new();
+    if f.read_to_string(&mut text).is_err() {
+        return map;
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(mid) = v.get("media_id").and_then(Value::as_i64) {
+                map.insert(mid as i32, v);
+            }
+        }
+    }
+    map
+}
+
+pub fn get_job_results(jobs_dir: &Path, job_id: &str) -> Option<Value> {
+    let meta = read_job_meta(jobs_dir, job_id)?;
+    let results_map = read_results_map(jobs_dir, job_id);
+    let mut ordered: Vec<(i32, Value)> = results_map.into_iter().collect();
+    ordered.sort_by_key(|(id, _)| *id);
+    let mut results = Vec::new();
+    let mut failed_ids = Vec::new();
+    for (mid, rec) in ordered {
+        if rec.get("status").and_then(Value::as_str) == Some("error") {
+            failed_ids.push(mid);
+        } else if let Some(tags) = rec.get("tags").and_then(Value::as_array) {
+            if !tags.is_empty() {
+                results.push(json!({"media_id": mid, "tags": tags}));
+            }
+        }
+    }
+    Some(json!({"job": meta, "results": results, "failed_ids": failed_ids}))
+}
+
+fn job_counts(records: &HashMap<i32, Value>) -> (i64, i64, i64, i64, bool) {
+    let processed = records.len() as i64;
+    let failed = records
+        .values()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("error"))
+        .count() as i64;
+    let tagged = records
+        .values()
+        .filter(|r| {
+            r.get("status").and_then(Value::as_str) == Some("ok")
+                && r.get("has_new_tags").and_then(Value::as_bool) == Some(true)
+        })
+        .count() as i64;
+    let skipped = (processed - tagged - failed).max(0);
+    let has_pred = records.values().any(|r| {
+        r.get("status").and_then(Value::as_str) == Some("ok")
+            && r.get("tags")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+    });
+    (processed, tagged, skipped, failed, has_pred)
+}
+
+pub fn create_job_files(
+    jobs_dir: &Path,
+    media_ids: &[i32],
+    snapshot: Value,
+    initial_results: Option<&[Value]>,
+) -> Result<Value, String> {
+    let mut seen: HashSet<i32> = HashSet::new();
+    let mut ordered: Vec<i32> = Vec::new();
+    for id in media_ids {
+        if seen.insert(*id) {
+            ordered.push(*id);
+        }
+    }
+    if ordered.is_empty() {
+        return Err("bulk_modal.manual.empty_message".into());
+    }
+    let job_id = random_hex(16);
+    let job_dir = jobs_dir.join(&job_id);
+    std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
+    atomic_write_json(&job_dir.join("media_ids.json"), &json!(ordered))?;
+
+    let mut completed: HashMap<i32, Value> = HashMap::new();
+    if let Some(init) = initial_results {
+        for item in init {
+            let Some(mid) = item
+                .get("media_id")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+            else {
+                continue;
+            };
+            if !seen.contains(&mid) {
+                continue;
+            }
+            if item.get("status").and_then(Value::as_str) == Some("error") {
+                completed.insert(
+                    mid,
+                    json!({"media_id": mid, "status": "error", "error": item.get("error").and_then(Value::as_str).unwrap_or("Error")}),
+                );
+            } else {
+                let tag_names: Vec<String> = extract_tag_names(item.get("tags"));
+                let has_new = item
+                    .get("has_new_tags")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!tag_names.is_empty());
+                completed.insert(
+                    mid,
+                    json!({"media_id": mid, "status": "ok", "tags": tag_names, "has_new_tags": has_new}),
+                );
+            }
+        }
+    }
+    {
+        let mut text = String::new();
+        let mut ids: Vec<i32> = completed.keys().copied().collect();
+        ids.sort();
+        for id in ids {
+            text.push_str(&serde_json::to_string(&completed[&id]).unwrap_or_default());
+            text.push('\n');
+        }
+        std::fs::write(job_dir.join("results.jsonl"), text).map_err(|e| e.to_string())?;
+    }
+    let (processed, tagged, skipped, failed, has_pred) = job_counts(&completed);
+    let now = utc_now_iso();
+    let already_done = (processed as usize) >= ordered.len();
+    let meta = json!({
+        "id": job_id,
+        "status": if already_done { "completed" } else { "queued" },
+        "created_at": now.clone(),
+        "started_at": if already_done { json!(now.clone()) } else { Value::Null },
+        "finished_at": if already_done { json!(now.clone()) } else { Value::Null },
+        "updated_at": now,
+        "banner_dismissed": false,
+        "settings_snapshot": snapshot,
+        "total": ordered.len(),
+        "processed": processed,
+        "tagged": tagged,
+        "skipped": skipped,
+        "failed": failed,
+        "has_predictions": has_pred,
+        "current_media_id": Value::Null,
+        "current_filename": Value::Null,
+        "frames_done": 0,
+        "frames_total": 0,
+        "error": Value::Null,
+    });
+    atomic_write_json(&job_dir.join("meta.json"), &meta)?;
+    Ok(meta)
+}
+
+pub fn extract_tag_names(tags: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = tags.and_then(Value::as_array) {
+        for t in arr {
+            let name = if let Some(s) = t.as_str() {
+                s.to_string()
+            } else {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            if !name.is_empty() {
+                out.push(name.replace(' ', "_"));
+            }
+        }
+    }
+    out
+}
+
+fn update_job_meta(
+    jobs_dir: &Path,
+    job_id: &str,
+    mut updater: impl FnMut(&mut Map<String, Value>),
+) -> Option<Value> {
+    let mut meta = read_job_meta(jobs_dir, job_id)?;
+    let obj = meta.as_object_mut()?;
+    updater(obj);
+    obj.insert("updated_at".into(), json!(utc_now_iso()));
+    let out = meta.clone();
+    let _ = atomic_write_json(&jobs_dir.join(job_id).join("meta.json"), &meta);
+    Some(out)
+}
+
+fn append_result(jobs_dir: &Path, job_id: &str, record: &Value) -> Result<(), String> {
+    let path = jobs_dir.join(job_id).join("results.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    writeln!(
+        f,
+        "{}",
+        serde_json::to_string(record).map_err(|e| e.to_string())?
+    )
+    .map_err(|e| e.to_string())
+}
+
+// Cancel registry + foreground streams (used by predict-stream promotion).
+fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static R: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StreamSession {
+    media_ids: Vec<i32>,
+    snapshot: Value,
+    results: Mutex<HashMap<i32, Value>>,
+    promoted: AtomicBool,
+    promoted_job_id: Mutex<Option<String>>,
+}
+
+fn stream_registry() -> &'static Mutex<HashMap<String, Arc<StreamSession>>> {
+    static R: OnceLock<Mutex<HashMap<String, Arc<StreamSession>>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_foreground_stream(media_ids: &[i32], snapshot: Value) -> String {
+    let stream_id = random_hex(16);
+    stream_registry().lock().unwrap().insert(
+        stream_id.clone(),
+        Arc::new(StreamSession {
+            media_ids: media_ids.to_vec(),
+            snapshot,
+            results: Mutex::new(HashMap::new()),
+            promoted: AtomicBool::new(false),
+            promoted_job_id: Mutex::new(None),
+        }),
+    );
+    stream_id
+}
+
+pub fn unregister_foreground_stream(stream_id: &str) {
+    stream_registry().lock().unwrap().remove(stream_id);
+}
+
+pub fn stream_record_result(stream_id: &str, media_id: i32, tags: &[PredictedTag], has_new: bool) {
+    if let Some(s) = stream_registry().lock().unwrap().get(stream_id).cloned() {
+        let names: Vec<String> = tags.iter().map(|t| t.name.replace(' ', "_")).collect();
+        s.results.lock().unwrap().insert(
+            media_id,
+            json!({"media_id": media_id, "status": "ok", "tags": names, "has_new_tags": has_new}),
+        );
+    }
+}
+
+pub fn stream_record_error(stream_id: &str, media_id: i32, error: &str) {
+    if let Some(s) = stream_registry().lock().unwrap().get(stream_id).cloned() {
+        s.results.lock().unwrap().insert(
+            media_id,
+            json!({"media_id": media_id, "status": "error", "error": error}),
+        );
+    }
+}
+
+pub fn stream_is_promoted(stream_id: &str) -> bool {
+    stream_registry()
+        .lock()
+        .unwrap()
+        .get(stream_id)
+        .map(|s| s.promoted.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+#[derive(Debug)]
+pub enum PromoteError {
+    NotFound,
+    Other(String),
+}
+
+/// Async promote (preferred): resolves jobs dir from live settings.
+pub async fn promote_stream_async(
+    state: &Arc<crate::AppState>,
+    stream_id: &str,
+) -> Result<Value, PromoteError> {
+    let session = stream_registry()
+        .lock()
+        .unwrap()
+        .get(stream_id)
+        .cloned()
+        .ok_or(PromoteError::NotFound)?;
+    let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
+    if let Some(job_id) = session.promoted_job_id.lock().unwrap().clone() {
+        if let Some(meta) = read_job_meta(&jobs_dir, &job_id) {
+            return Ok(meta);
+        }
+    }
+    session.promoted.store(true, Ordering::SeqCst);
+    let initial: Vec<Value> = session.results.lock().unwrap().values().cloned().collect();
+    let meta = create_job_files(
+        &jobs_dir,
+        &session.media_ids,
+        session.snapshot.clone(),
+        Some(&initial),
+    )
+    .map_err(PromoteError::Other)?;
+    let job_id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    *session.promoted_job_id.lock().unwrap() = Some(job_id.clone());
+    if meta.get("status").and_then(Value::as_str) == Some("queued") {
+        enqueue_job(state, &job_id);
+    }
+    Ok(meta)
+}
+
+pub fn job_cancel_flag(job_id: &str) -> Arc<AtomicBool> {
+    let mut g = cancel_registry().lock().unwrap();
+    g.entry(job_id.to_string())
+        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+pub fn cancel_job(jobs_dir: &Path, job_id: &str) -> Option<Value> {
+    let meta = read_job_meta(jobs_dir, job_id)?;
+    let status = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if status == "queued" {
+        // Remove from pending queue if present; worker re-checks status.
+        let now = utc_now_iso();
+        return update_job_meta(jobs_dir, job_id, |obj| {
+            obj.insert("status".into(), json!("cancelled"));
+            obj.insert("finished_at".into(), json!(now));
+            obj.insert("current_media_id".into(), Value::Null);
+            obj.insert("current_filename".into(), Value::Null);
+        });
+    }
+    if status == "running" {
+        job_cancel_flag(job_id).store(true, Ordering::SeqCst);
+        return Some(meta);
+    }
+    Some(meta)
+}
+
+pub fn dismiss_banner(jobs_dir: &Path, job_id: &str) -> Option<Value> {
+    update_job_meta(jobs_dir, job_id, |obj| {
+        obj.insert("banner_dismissed".into(), json!(true));
+    })
+}
+
+pub fn delete_job(jobs_dir: &Path, job_id: &str) -> Result<(), DeleteJobError> {
+    let meta = read_job_meta(jobs_dir, job_id).ok_or(DeleteJobError::NotFound)?;
+    let status = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if status == "queued" || status == "running" {
+        return Err(DeleteJobError::Active);
+    }
+    cancel_registry().lock().unwrap().remove(job_id);
+    let _ = std::fs::remove_dir_all(jobs_dir.join(job_id));
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum DeleteJobError {
+    NotFound,
+    Active,
+}
+
+pub fn job_model_in_use(jobs_dir: &Path, model: &str) -> bool {
+    let listing = list_jobs(jobs_dir);
+    if let Some(jobs) = listing.get("jobs").and_then(Value::as_array) {
+        for j in jobs {
+            let status = j.get("status").and_then(Value::as_str).unwrap_or_default();
+            if (status == "queued" || status == "running")
+                && j.get("settings_snapshot")
+                    .and_then(|s| s.get("model_name"))
+                    .and_then(Value::as_str)
+                    == Some(model)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Worker: single sequential tokio task fed by an unbounded channel.
+fn job_sender() -> &'static Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> {
+    static S: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
+}
+
+pub fn enqueue_job(state: &Arc<crate::AppState>, job_id: &str) {
+    let mut slot = job_sender().lock().unwrap();
+    if slot.is_none() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let st = state.clone();
+        tokio::spawn(async move {
+            while let Some(id) = rx.recv().await {
+                run_job(st.clone(), &id).await;
+            }
+        });
+        *slot = Some(tx);
+    }
+    if let Some(tx) = slot.as_ref() {
+        let _ = tx.send(job_id.to_string());
+    }
+}
+
+pub async fn resume_job(state: &Arc<crate::AppState>, job_id: &str) -> Result<Value, String> {
+    let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
+    let meta = read_job_meta(&jobs_dir, job_id)
+        .ok_or_else(|| "admin.ai_tagger.error_job_not_found".to_string())?;
+    let status = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !["interrupted", "cancelled", "failed"].contains(&status.as_str()) {
+        return Err("admin.ai_tagger.error_job_cannot_resume".into());
+    }
+    let snap = meta
+        .get("settings_snapshot")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let wd = state.settings.read().await.wd_tagger_settings();
+    let ctx = tagger_ctx(state).await;
+    if snap
+        .get("external_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let url = snap
+            .get("external_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        validate_external_url(url).map_err(|e| e.message_key().to_string())?;
+    } else {
+        let model = snap
+            .get("model_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !is_valid_model(&ctx, model) {
+            return Err("admin.ai_tagger.error_model_unavailable".into());
+        }
+        if !is_model_downloaded(&ctx, model) {
+            return Err("admin.ai_tagger.error_model_not_downloaded".into());
+        }
+    }
+    let _ = wd;
+    let media_ids_path = jobs_dir.join(job_id).join("media_ids.json");
+    if !media_ids_path.exists() {
+        return Err("admin.ai_tagger.error_job_data_missing".into());
+    }
+    let records = read_results_map(&jobs_dir, job_id);
+    let media_ids: Vec<i32> = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(&media_ids_path).map_err(|e| e.to_string())?,
+    )
+    .ok()
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default()
+    .iter()
+    .filter_map(Value::as_i64)
+    .map(|n| n as i32)
+    .collect();
+    let now = utc_now_iso();
+    if records.len() >= media_ids.len() && !media_ids.is_empty() {
+        return Ok(update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("status".into(), json!("completed"));
+            obj.insert("finished_at".into(), json!(now.clone()));
+            obj.insert("error".into(), Value::Null);
+        })
+        .unwrap_or(meta));
+    }
+    job_cancel_flag(job_id).store(false, Ordering::SeqCst);
+    let out = update_job_meta(&jobs_dir, job_id, |obj| {
+        obj.insert("status".into(), json!("queued"));
+        obj.insert("error".into(), Value::Null);
+        obj.insert("finished_at".into(), Value::Null);
+        obj.insert("banner_dismissed".into(), json!(false));
+    })
+    .ok_or_else(|| "admin.ai_tagger.error_job_not_found".to_string())?;
+    enqueue_job(state, job_id);
+    Ok(out)
+}
+
+pub async fn tagger_ctx(state: &Arc<crate::AppState>) -> TaggerCtx {
+    let s = state.settings.read().await;
+    TaggerCtx {
+        models_dir: s.models_dir(),
+        custom_models_dir: s.custom_models_dir(),
+        data_dir: s.data_dir(),
+    }
+}
+
+/// Finds the on-disk file for a media filename (upstream find_media_file).
+pub fn find_media_file(
+    original_dir: &Path,
+    filename: &str,
+    rel_path: &str,
+    base_dir: &Path,
+) -> Option<PathBuf> {
+    let rel = rel_path.replace('\\', "/");
+    if !rel.is_empty() {
+        let p = base_dir.join(&rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let direct = original_dir.join(filename);
+    if direct.exists() {
+        return Some(direct);
+    }
+    // rglob fallback (bounded walk).
+    fn walk(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
+        if depth > 6 {
+            return None;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.file_name()
+                    .map(|n| n.to_string_lossy() == filename)
+                    .unwrap_or(false)
+            {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = walk(&p, filename, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(original_dir, filename, 0)
+}
+
+pub struct PredictOneParams {
+    pub general_threshold: f64,
+    pub character_threshold: f64,
+    pub hide_rating_tags: bool,
+    pub character_tags_first: bool,
+    pub model_name: String,
+    pub blacklisted_tags: Vec<String>,
+    pub blacklisted_categories: Vec<String>,
+}
+
+pub enum PredictError {
+    /// (http status, detail)
+    Http(u16, String),
+}
+
+impl PredictError {
+    pub fn into_response(self) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let (status, detail) = match self {
+            PredictError::Http(s, d) => (s, d),
+        };
+        (
+            axum::http::StatusCode::from_u16(status)
+                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(json!({"detail": detail})),
+        )
+            .into_response()
+    }
+}
+
+/// Shared predict pipeline for one media row: external first when enabled
+/// (with local fallback on unreachable/timeout when configured), else local.
+/// Returns final postprocessed tags + model used.
+#[allow(clippy::too_many_arguments)]
+pub async fn predict_media(
+    state: &Arc<crate::AppState>,
+    media_id: i32,
+    params: &PredictOneParams,
+    wd_override: Option<&Value>,
+) -> Result<(Vec<PredictedTag>, String), PredictError> {
+    let pool = match state.pool.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return Err(PredictError::Http(
+                503,
+                "Database not initialized. Please complete onboarding first.".into(),
+            ))
+        }
+    };
+    let media = crate::api::fetch_media_by_id(&pool, media_id)
+        .await
+        .ok_or_else(|| PredictError::Http(404, "common.media_not_found".into()))?;
+    let (base_dir, original_dir, wd_owned) = {
+        let s = state.settings.read().await;
+        (
+            s.base_dir.clone(),
+            s.original_dir(),
+            wd_override
+                .cloned()
+                .unwrap_or_else(|| s.wd_tagger_settings()),
+        )
+    };
+    let wd = &wd_owned;
+    let file_path = find_media_file(&original_dir, &media.filename, &media.path, &base_dir)
+        .ok_or_else(|| PredictError::Http(404, "common.media_not_found".into()))?;
+
+    let ctx = tagger_ctx(state).await;
+    let ext = wd.get("external").cloned().unwrap_or_else(|| json!({}));
+    let ext_enabled = ext.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let duration = media.duration;
+    let is_video = media.file_type == "video";
+
+    let multi = {
+        let (_, dedup) = state.settings.read().await.near_duplicate_settings();
+        multi_frame_settings(wd, dedup)
+    };
+
+    if ext_enabled {
+        validate_external_url(ext_str(&ext, "url", ""))
+            .map_err(|e| PredictError::Http(400, e.message_key().to_string()))?;
+        let provider = ext_str(&ext, "provider", PROVIDER_BLOMBOORU_TAGGER).to_string();
+        let effective_model = if provider == PROVIDER_BLOMBOORU_TAGGER {
+            let m = params.model_name.trim().to_string();
+            let m = if m.is_empty() {
+                ext_str(&ext, "model_name", "").trim().to_string()
+            } else {
+                m
+            };
+            if m.is_empty() {
+                return Err(PredictError::Http(
+                    400,
+                    "admin.ai_tagger.error_external_model_required".into(),
+                ));
+            }
+            m
+        } else {
+            provider.clone()
+        };
+        match predict_external_file(
+            &ext,
+            &file_path,
+            duration,
+            is_video,
+            &effective_model,
+            params.general_threshold,
+            params.character_threshold,
+            params.character_tags_first,
+            &multi,
+            Some(&pool),
+        )
+        .await
+        {
+            Ok(raw) => {
+                let final_tags = postprocess_predicted_tags(
+                    &pool,
+                    raw,
+                    &params.blacklisted_tags,
+                    &params.blacklisted_categories,
+                )
+                .await;
+                return Ok((final_tags, effective_model));
+            }
+            Err(e) => {
+                let can_fb = ext
+                    .get("fallback_to_local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && e.is_fallbackable();
+                if can_fb {
+                    let local_model = wd
+                        .get("model_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(DEFAULT_MODEL_NAME)
+                        .to_string();
+                    let local_model = if is_valid_model(&ctx, &local_model)
+                        && is_model_downloaded(&ctx, &local_model)
+                    {
+                        local_model
+                    } else {
+                        DEFAULT_MODEL_NAME.to_string()
+                    };
+                    if is_valid_model(&ctx, &local_model) && is_model_downloaded(&ctx, &local_model)
+                    {
+                        // fall through to local below with local_model
+                        return predict_local(
+                            state,
+                            &ctx,
+                            wd,
+                            &file_path,
+                            &local_model,
+                            params,
+                            &multi,
+                            duration,
+                            is_video,
+                        )
+                        .await;
+                    }
+                }
+                return Err(PredictError::Http(
+                    e.http_status(),
+                    e.message_key().to_string(),
+                ));
+            }
+        }
+    }
+
+    if !is_valid_model(&ctx, &params.model_name) {
+        return Err(PredictError::Http(
+            400,
+            "admin.ai_tagger.error_unknown_model".into(),
+        ));
+    }
+    predict_local(
+        state,
+        &ctx,
+        wd,
+        &file_path,
+        &params.model_name,
+        params,
+        &multi,
+        duration,
+        is_video,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn predict_local(
+    state: &Arc<crate::AppState>,
+    ctx: &TaggerCtx,
+    wd: &Value,
+    file_path: &Path,
+    model: &str,
+    params: &PredictOneParams,
+    multi: &MultiFrameSettings,
+    duration: Option<f64>,
+    is_video: bool,
+) -> Result<(Vec<PredictedTag>, String), PredictError> {
+    // Upstream ensure_loaded() downloads missing built-in models on demand.
+    if !is_custom_model_id(model) && !is_model_downloaded(ctx, model) {
+        let svc = state.ai_tagger.clone();
+        let (task, is_new) = svc.register_download(model);
+        if is_new {
+            let mdl = model.to_string();
+            let task2 = task.clone();
+            let svc2 = svc.clone();
+            let ctx2 = ctx.clone();
+            let wd2 = wd.clone();
+            tokio::spawn(async move {
+                let r = download_model_http(svc2.clone(), ctx2, wd2, &mdl, task2.clone()).await;
+                task2.done.store(true, Ordering::SeqCst);
+                svc2.unregister_download(&mdl);
+                if let Err(e) = r {
+                    tracing::error!("AI tagger model download failed: {e}");
+                }
+            });
+        }
+        let mut rx = task.subscribe();
+        let mut last_err: Option<String> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev.get("type").and_then(Value::as_str) {
+                Some("complete") => {
+                    last_err = None;
+                    break;
+                }
+                Some("error") => {
+                    last_err = Some(
+                        ev.get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("model download failed")
+                            .to_string(),
+                    );
+                    break;
+                }
+                Some("cancelled") => {
+                    last_err = Some("model download cancelled".into());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(PredictError::Http(
+                500,
+                format!("Error predicting tags: {e}"),
+            ));
+        }
+        if !is_model_downloaded(ctx, model) {
+            return Err(PredictError::Http(
+                500,
+                format!("Error predicting tags: model '{model}' is not downloaded"),
+            ));
+        }
+    }
+    let svc = state.ai_tagger.clone();
+    let ctx2 = ctx.clone();
+    let wd2 = wd.clone();
+    let fp = file_path.to_path_buf();
+    let model_owned = model.to_string();
+    let pp = PredictParams {
+        general_threshold: params.general_threshold,
+        character_threshold: params.character_threshold,
+        hide_rating_tags: params.hide_rating_tags,
+        character_tags_first: params.character_tags_first,
+        config_override: None,
+    };
+    let multi2 = multi.clone();
+    let raw = tokio::task::spawn_blocking(move || {
+        svc.predict_file_blocking(
+            &ctx2,
+            &wd2,
+            &model_owned,
+            &fp,
+            &pp,
+            &multi2,
+            duration,
+            is_video,
+        )
+    })
+    .await
+    .map_err(|e| PredictError::Http(500, format!("Error predicting tags: {e}")))?
+    .map_err(|e| PredictError::Http(500, format!("Error predicting tags: {e}")))?;
+    let pool = state.pool.read().await.clone().ok_or_else(|| {
+        PredictError::Http(
+            503,
+            "Database not initialized. Please complete onboarding first.".into(),
+        )
+    })?;
+    let final_tags = postprocess_predicted_tags(
+        &pool,
+        raw,
+        &params.blacklisted_tags,
+        &params.blacklisted_categories,
+    )
+    .await;
+    Ok((final_tags, model.to_string()))
+}
+
+/// Sequential background job runner (one job at a time, FIFO by channel order).
+pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
+    let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
+    let Some(meta) = read_job_meta(&jobs_dir, job_id) else {
+        return;
+    };
+    if meta.get("status").and_then(Value::as_str) != Some("queued") {
+        return;
+    }
+    let cancel = job_cancel_flag(job_id);
+    let now = utc_now_iso();
+    update_job_meta(&jobs_dir, job_id, |obj| {
+        obj.insert("status".into(), json!("running"));
+        if obj.get("started_at").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("started_at".into(), json!(now.clone()));
+        }
+    });
+
+    let snap = meta
+        .get("settings_snapshot")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let media_ids: Vec<i32> = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(jobs_dir.join(job_id).join("media_ids.json")).unwrap_or_default(),
+    )
+    .ok()
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default()
+    .iter()
+    .filter_map(Value::as_i64)
+    .map(|n| n as i32)
+    .collect();
+
+    let params = PredictOneParams {
+        general_threshold: snap
+            .get("general_threshold")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.35),
+        character_threshold: snap
+            .get("character_threshold")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.85),
+        hide_rating_tags: snap
+            .get("hide_rating_tags")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        character_tags_first: snap
+            .get("character_tags_first")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        model_name: snap
+            .get("model_name")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_MODEL_NAME)
+            .to_string(),
+        blacklisted_tags: snap
+            .get("blacklisted_tags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        blacklisted_categories: snap
+            .get("blacklisted_categories")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+
+    let pool_opt = state.pool.read().await.clone();
+    let mut stopped = false;
+    for media_id in &media_ids {
+        if cancel.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        let already = read_results_map(&jobs_dir, job_id).contains_key(media_id);
+        if already {
+            continue;
+        }
+        // Existing tag names for has_new_tags.
+        let mut existing_lower: HashSet<String> = HashSet::new();
+        let mut filename = String::new();
+        if let Some(pool) = pool_opt.as_ref() {
+            if let Some(row) = crate::api::fetch_media_by_id(pool, *media_id).await {
+                filename = row.filename.clone();
+            }
+            let tags_map = crate::api::fetch_media_tags(pool, &[*media_id]).await;
+            if let Some(tags) = tags_map.get(media_id) {
+                for t in tags {
+                    existing_lower.insert(t.row.name.to_lowercase());
+                }
+            }
+        }
+        update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("current_media_id".into(), json!(*media_id));
+            obj.insert("current_filename".into(), json!(filename.clone()));
+        });
+        // Snapshot external settings may be stale; predict_media reads live external config.
+        match predict_media(&state, *media_id, &params, None).await {
+            Ok((tags, _used)) => {
+                let names: Vec<String> = tags.iter().map(|t| t.name.replace(' ', "_")).collect();
+                let has_new = names
+                    .iter()
+                    .any(|n| !existing_lower.contains(&n.to_lowercase()));
+                let rec = json!({"media_id": media_id, "status": "ok", "tags": names, "has_new_tags": has_new});
+                if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
+                    tracing::error!("ai tagger job result append failed: {e}");
+                }
+            }
+            Err(PredictError::Http(_, detail)) => {
+                let rec = json!({"media_id": media_id, "status": "error", "error": detail});
+                if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
+                    tracing::error!("ai tagger job result append failed: {e}");
+                }
+            }
+        }
+        let records = read_results_map(&jobs_dir, job_id);
+        let (processed, tagged, skipped, failed, has_pred) = job_counts(&records);
+        update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("processed".into(), json!(processed));
+            obj.insert("tagged".into(), json!(tagged));
+            obj.insert("skipped".into(), json!(skipped));
+            obj.insert("failed".into(), json!(failed));
+            obj.insert("has_predictions".into(), json!(has_pred));
+        });
+    }
+
+    let records = read_results_map(&jobs_dir, job_id);
+    let (processed, tagged, skipped, failed, has_pred) = job_counts(&records);
+    let now = utc_now_iso();
+    if stopped {
+        update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("status".into(), json!("cancelled"));
+            obj.insert("finished_at".into(), json!(now.clone()));
+            obj.insert("processed".into(), json!(processed));
+            obj.insert("tagged".into(), json!(tagged));
+            obj.insert("skipped".into(), json!(skipped));
+            obj.insert("failed".into(), json!(failed));
+            obj.insert("has_predictions".into(), json!(has_pred));
+            obj.insert("current_media_id".into(), Value::Null);
+            obj.insert("current_filename".into(), Value::Null);
+        });
+    } else {
+        update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("status".into(), json!("completed"));
+            obj.insert("finished_at".into(), json!(now.clone()));
+            obj.insert("processed".into(), json!(processed));
+            obj.insert("tagged".into(), json!(tagged));
+            obj.insert("skipped".into(), json!(skipped));
+            obj.insert("failed".into(), json!(failed));
+            obj.insert("has_predictions".into(), json!(has_pred));
+            obj.insert("current_media_id".into(), Value::Null);
+            obj.insert("current_filename".into(), Value::Null);
+            obj.insert("frames_done".into(), json!(0));
+            obj.insert("frames_total".into(), json!(0));
+        });
+    }
+    cancel_registry().lock().unwrap().remove(job_id);
+}
+
+/// Settings snapshot stored in job meta.json (mirrors upstream; no api_key).
+#[allow(clippy::too_many_arguments)]
+pub fn build_settings_snapshot(
+    wd: &Value,
+    model_name: &str,
+    general_threshold: f64,
+    character_threshold: f64,
+    hide_rating_tags: bool,
+    character_tags_first: bool,
+    dedup_max_distance: i64,
+) -> Value {
+    let ext = wd.get("external").cloned().unwrap_or_else(|| json!({}));
+    let mf = multi_frame_settings(wd, dedup_max_distance);
+    let base_mf = json!({
+        "enabled": mf.enabled,
+        "max_frames": mf.max_frames,
+        "consistency_percent": mf.consistency_percent,
+        "dedup_max_distance": mf.dedup_max_distance,
+    });
+    let blacklisted_tags = wd
+        .get("blacklisted_tags")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let blacklisted_categories = wd
+        .get("blacklisted_categories")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if ext.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+        let provider = ext_str(&ext, "provider", PROVIDER_BLOMBOORU_TAGGER).to_string();
+        let ext_model = if provider == PROVIDER_BLOMBOORU_TAGGER {
+            let m = model_name.trim().to_string();
+            if m.is_empty() {
+                ext_str(&ext, "model_name", "").trim().to_string()
+            } else {
+                m
+            }
+        } else {
+            String::new()
+        };
+        let inf_cfg = if provider == PROVIDER_BLOMBOORU_TAGGER {
+            resolve_external_inference_config(&ext, &ext_model)
+        } else {
+            None
+        };
+        return json!({
+            "external_enabled": true,
+            "external_provider": provider,
+            "external_url": ext_str(&ext, "url", ""),
+            "external_auth_header": ext_str(&ext, "auth_header", "Authorization"),
+            "external_auth_prefix": ext.get("auth_prefix").and_then(Value::as_str).unwrap_or("Bearer"),
+            "external_request_format": ext_str(&ext, "request_format", "multipart"),
+            "external_image_field": ext_str(&ext, "image_field", "file"),
+            "external_base64_data_uri": ext.get("base64_data_uri").and_then(Value::as_bool).unwrap_or(false),
+            "external_timeout_seconds": ext.get("timeout_seconds").and_then(Value::as_i64).unwrap_or(60),
+            "fallback_to_local": ext.get("fallback_to_local").and_then(Value::as_bool).unwrap_or(false),
+            "local_fallback_model_name": wd.get("model_name").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL_NAME),
+            "model_name": if ext_model.is_empty() { provider.clone() } else { ext_model.clone() },
+            "model_display_name": if ext_model.is_empty() { provider.clone() } else { ext_model.clone() },
+            "general_threshold": general_threshold,
+            "character_threshold": character_threshold,
+            "hide_rating_tags": hide_rating_tags,
+            "character_tags_first": character_tags_first,
+            "blacklisted_tags": blacklisted_tags,
+            "blacklisted_categories": blacklisted_categories,
+            "inference_config": inf_cfg,
+            "multi_frame": base_mf,
+        });
+    }
+    json!({
+        "external_enabled": false,
+        "model_name": model_name,
+        "model_display_name": model_name,
+        "general_threshold": general_threshold,
+        "character_threshold": character_threshold,
+        "hide_rating_tags": hide_rating_tags,
+        "character_tags_first": character_tags_first,
+        "blacklisted_tags": blacklisted_tags,
+        "blacklisted_categories": blacklisted_categories,
+        "inference_config": Value::Null,
+        "multi_frame": base_mf,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> ModelInferenceConfig {
+        ModelInferenceConfig::default()
+    }
+
+    #[test]
+    fn clamp_threshold_bounds() {
+        assert_eq!(clamp_threshold(Some(&json!(0.5)), 0.35), 0.5);
+        assert_eq!(clamp_threshold(Some(&json!(2.0)), 0.35), 1.0);
+        assert_eq!(clamp_threshold(Some(&json!(-1.0)), 0.35), 0.0);
+        assert_eq!(clamp_threshold(None, 0.35), 0.35);
+        assert_eq!(clamp_threshold(Some(&json!("x")), 0.85), 0.85);
+    }
+
+    #[test]
+    fn clamp_model_config_enums_and_ranges() {
+        let base = cfg();
+        let raw = json!({
+            "batch_size": 999, "temperature": 0.0, "input_size": 10,
+            "input_layout": "bogus", "color_space": "RGB", "resize_mode": "stretch",
+            "interpolation": "lanczos", "normalization": "custom",
+            "norm_mean": [1.0, 2.0], "norm_std": [0.001, 0.0, 99.0],
+            "output_activation": "auto", "output_index": 99
+        });
+        let c = clamp_model_config(Some(&raw), Some(&base));
+        assert_eq!(c.batch_size, 64);
+        assert_eq!(c.temperature, 0.05);
+        assert_eq!(c.input_size, 64);
+        assert_eq!(c.input_layout, "nhwc");
+        assert_eq!(c.color_space, "rgb");
+        assert_eq!(c.resize_mode, "stretch");
+        assert_eq!(c.norm_mean, [0.5, 0.5, 0.5]);
+        assert_eq!(c.norm_std[0], 0.001);
+        assert_eq!(c.norm_std[2], 10.0);
+        assert_eq!(c.output_index, 15);
+    }
+
+    #[test]
+    fn device_pref_parse() {
+        // Env is process-global; only check mapping logic via values we control
+        // in a child-safe way: current env may be unset in tests.
+        if std::env::var("BLOMBOORU_WD_TAGGER_DEVICE").is_err() {
+            assert_eq!(device_pref(), DevicePref::Auto);
+        }
+    }
+
+    #[test]
+    fn normalize_category_ids_and_names() {
+        assert_eq!(normalize_category_name(Some(&json!(0))), "general");
+        assert_eq!(normalize_category_name(Some(&json!(4))), "character");
+        assert_eq!(normalize_category_name(Some(&json!(9))), "rating");
+        assert_eq!(normalize_category_name(Some(&json!("series"))), "copyright");
+        assert_eq!(normalize_category_name(Some(&json!("style"))), "artist");
+        assert_eq!(normalize_category_name(None), "general");
+    }
+
+    #[test]
+    fn label_csv_parsing() {
+        let dir = std::env::temp_dir().join(format!("blom-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("selected_tags.csv");
+        std::fs::write(&p, "name,category\n\"1girl, solo\",0\nblue_hair,4\n").unwrap();
+        let td = parse_label_data(&p).unwrap();
+        assert_eq!(
+            td.names,
+            vec!["1girl, solo".to_string(), "blue_hair".to_string()]
+        );
+        assert_eq!(td.categories[1], "character");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn label_pixai_json_parsing() {
+        let dir = std::env::temp_dir().join(format!("blom-labels2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tags.json");
+        std::fs::write(
+            &p,
+            r#"{"num_classes":3,"categories":[{"name":"general","offset":0,"count":2,"tags":["a","b"]},{"name":"character","offset":2,"count":1,"tags":["hatsune_miku"]}]}"#,
+        )
+        .unwrap();
+        let td = parse_label_data(&p).unwrap();
+        assert!(td.is_pixai);
+        assert_eq!(td.names[2], "hatsune_miku");
+        assert_eq!(td.categories[2], "character");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tags_thresholds_and_rating() {
+        let td = TagData {
+            names: vec![
+                "1girl".into(),
+                "hatsune_miku".into(),
+                "rating:safe".into(),
+                "blue_hair".into(),
+            ],
+            categories: vec![
+                "general".into(),
+                "character".into(),
+                "rating".into(),
+                "general".into(),
+            ],
+            is_pixai: false,
+            label_format: "csv".into(),
+        };
+        let scores = vec![0.9f32, 0.9, 0.8, 0.2];
+        let tags = extract_tags_from_scores(&td, &scores, 0.35, 0.85, true, true);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].name, "hatsune_miku");
+        let tags2 = extract_tags_from_scores(&td, &scores, 0.35, 0.85, false, false);
+        assert_eq!(tags2.len(), 3);
+        assert!(tags2.iter().any(|t| t.category == "rating"));
+    }
+
+    #[test]
+    fn aggregate_multiframe_consistency() {
+        let td = TagData {
+            names: vec!["a".into(), "b".into(), "c".into()],
+            categories: vec!["general".into(), "general".into(), "character".into()],
+            is_pixai: false,
+            label_format: "csv".into(),
+        };
+        // 4 frames; 'a' passes in 1 (needs ceil(0.3*4)=2) -> dropped.
+        // 'b' passes in 3 -> kept with mean over passing. 'c' character passes in 1 -> kept.
+        let scores = vec![
+            vec![0.9f32, 0.8, 0.0],
+            vec![0.1, 0.7, 0.95],
+            vec![0.1, 0.6, 0.0],
+            vec![0.1, 0.1, 0.0],
+        ];
+        let tags = aggregate_frame_scores(&td, &scores, 0.35, 0.85, 0.3, true, false);
+        let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"b"), "{names:?}");
+        assert!(names.contains(&"c"), "{names:?}");
+        assert!(!names.contains(&"a"), "{names:?}");
+    }
+
+    #[test]
+    fn output_postprocessing_auto_and_temperature() {
+        let (probs, resolved) = apply_output_postprocessing(&[2.0, -2.0], "auto", 1.0);
+        assert_eq!(resolved, "sigmoid");
+        assert!(probs[0] > 0.8 && probs[1] < 0.2);
+        let (probs2, resolved2) = apply_output_postprocessing(&[0.5, 0.9], "auto", 1.0);
+        assert_eq!(resolved2, "none");
+        assert_eq!(probs2, vec![0.5, 0.9]);
+    }
+
+    #[test]
+    fn blacklist_wildcards() {
+        let tags = vec![
+            PredictedTag::new("blue_hair", "general", 0.9),
+            PredictedTag::new("hatsune_miku", "character", 0.9),
+        ];
+        let out = filter_tags_blacklist(tags, &["blue_*".into()], &["character".into()]);
+        assert!(out.is_empty());
+        let tags2 = vec![PredictedTag::new("blue_hair", "general", 0.9)];
+        let out2 = filter_tags_blacklist(tags2, &["red_*".into()], &[]);
+        assert_eq!(out2.len(), 1);
+    }
+
+    #[test]
+    fn prepare_image_shapes_and_bgr() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            2,
+            image::Rgb([10u8, 20, 30]),
+        ));
+        let mut c = cfg();
+        c.input_size = 8;
+        let (vals, dims) = prepare_image(&img, &c, false);
+        assert_eq!(dims, vec![8, 8, 3]);
+        assert_eq!(vals.len(), 8 * 8 * 3);
+        // BGR swap on first pixel (white padding corners stay 255).
+        assert_eq!(vals[0], 255.0);
+        // imagenet normalization path runs
+        c.normalization = "imagenet".into();
+        c.color_space = "rgb".into();
+        let (v2, d2) = prepare_image(&img, &c, false);
+        assert_eq!(d2, vec![8, 8, 3]);
+        assert!(v2.iter().all(|x| x.is_finite()));
+        // nchw
+        c.input_layout = "nchw".into();
+        let (_v3, d3) = prepare_image(&img, &c, true);
+        assert_eq!(d3, vec![3, 8, 8]);
+    }
+
+    #[test]
+    fn external_url_validation() {
+        assert!(validate_external_url("http://127.0.0.1:8000").is_ok());
+        assert!(validate_external_url("https://tagger.example.com/v1").is_ok());
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("ftp://x").is_err());
+        assert!(validate_external_url("http://169.254.169.254").is_err());
+        assert!(validate_external_url("http://metadata.google.internal").is_err());
+    }
+
+    #[test]
+    fn external_merge_masks_key() {
+        let existing = json!({"provider": "generic", "api_key": "secret1"});
+        let merged = merge_external_settings(&existing, &json!({"api_key": "***"})).unwrap();
+        assert_eq!(merged["api_key"], json!("secret1"));
+        let masked = mask_external_settings(&merged);
+        assert_eq!(masked["api_key"], json!("***"));
+        assert_eq!(masked["has_api_key"], json!(true));
+        assert!(merge_external_settings(&existing, &json!({"provider": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn parse_external_shapes() {
+        let (items, has, fmt) = parse_external_response(
+            &json!({"tags": [{"name": "a b", "confidence": 0.9, "category": "general"}]}),
+        )
+        .unwrap();
+        assert_eq!(fmt, "object_list");
+        assert!(has);
+        assert_eq!(items[0].name, "a_b");
+        let (items2, has2, fmt2) =
+            parse_external_response(&json!({"general": {"blue_hair": 0.8}})).unwrap();
+        assert_eq!(fmt2, "categorized_scores");
+        assert!(has2);
+        assert_eq!(items2[0].category.as_deref(), Some("general"));
+        let (items3, _h3, _f3) = parse_external_response(&json!(["solo", "1girl"])).unwrap();
+        assert_eq!(items3.len(), 2);
+    }
+
+    #[test]
+    fn target_frame_count_curve() {
+        assert_eq!(target_frame_count(None, 12), 1);
+        assert_eq!(target_frame_count(Some(5.0), 12), 4);
+        assert_eq!(target_frame_count(Some(60.0), 12), 8);
+        assert_eq!(target_frame_count(Some(3600.0), 12), 12);
+    }
+
+    #[test]
+    fn slugify_basic() {
+        assert_eq!(slugify("My Cool Model!"), "my-cool-model");
+        assert_eq!(slugify("---"), "model");
+    }
+}

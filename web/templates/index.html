@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% from "components/macros.html" import rating_filter, sorting_options, bulk_actions, page_jump_modal,
+loading_indicator, page_navigation, popular_tags_section, sidebar_start, sidebar_end %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-4">
+    {{ rating_filter('mobile', mode=sidebar_filter_mode, custom_buttons=sidebar_custom_buttons) }}
+    {{ sorting_options(default_sort=default_sort, default_order=default_order, location='mobile') }}
+
+    <div class="grid grid-cols-1 xl:grid-cols-5 lg:grid-cols-4 gap-4">
+        <!-- Gallery Grid -->
+        <div class="xl:col-span-4 lg:col-span-3">
+            {{ bulk_actions(['select_all', 'deselect_all', 'delete', 'album', 'manage_tags', 'rating', 'custom_date', 'source']) }}
+
+            <div id="gallery-grid" data-popular-tags-mode="{{ popular_tags_mode }}"
+                data-popular-tags-limit="{{ popular_tags_limit }}"
+                class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 2xl:grid-cols-8 gap-2">
+            </div>
+
+            {{ page_navigation() }}
+            {{ loading_indicator() }}
+        </div>
+
+        <!-- Sidebar -->
+        {{ sidebar_start() }}
+        {{ rating_filter('desktop', mode=sidebar_filter_mode, custom_buttons=sidebar_custom_buttons) }}
+        {{ sorting_options(default_sort=default_sort, default_order=default_order) }}
+        {{ popular_tags_section() }}
+        {{ sidebar_end() }}
+    </div>
+</div>
+
+{{ page_jump_modal() }}
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/components/fullscreen-mediaviewer.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tooltip-helper.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/custom-select.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-tree.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-create-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/album-picker.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/tag-input-helper.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/ai-tag-utils.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-tag-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-field-modal-base.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-manage-tags-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-manual-tag-editor-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-ai-tags-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-rating-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-custom-date-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-source-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/bulk/bulk-wd-tagger-modal.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/base-gallery.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-filters-sort.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-pagination-keys.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-selection-bulk.js?v={{ cache_buster }}"></script>
+<script src="/static/js/components/gallery/gallery-rendering.js?v={{ cache_buster }}"></script>
+<script src="/static/js/pages/gallery.js?v={{ cache_buster }}"></script>
+{% endblock %}

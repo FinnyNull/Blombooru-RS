@@ -1,0 +1,294 @@
+{% extends "base.html" %}
+{% from "components/icons.html" import logo_icon, image_icon %}
+
+{% block title %}Theme Preview - Blombooru{% endblock %}
+
+{% block head_extra %}
+<style>
+    .tp-swatch-box {
+        height: 2.25rem;
+        border: 1px solid var(--border);
+    }
+
+    .tp-tag-swatch {
+        height: 2.25rem;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--tag-text);
+        font-size: 0.65rem;
+        font-weight: 600;
+        border: 1px solid var(--border);
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-4 max-w-7xl">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-6 flex flex-col gap-4">
+            <div class="surface border p-4">
+                <div class="flex items-center justify-between gap-4 border-b pb-3 mb-3">
+                    <div class="flex items-center gap-3">
+                        <div class="w-8 h-8 rounded border border-border flex-shrink-0"
+                            style="background-color: var(--primary-color);"></div>
+                        <div>
+                            <div class="flex items-center gap-2">
+                                <h1 class="text-base font-bold">
+                                    {{ current_theme.name if current_theme else 'Default Theme' }}
+                                </h1>
+                                <span
+                                    class="px-1.5 py-0.5 text-[10px] uppercase font-bold border border-border text-secondary">
+                                    {{ 'Dark' if current_theme and current_theme.is_dark else 'Light' }}
+                                </span>
+                                {% if current_theme and current_theme.is_custom %}
+                                <span
+                                    class="px-1.5 py-0.5 text-[10px] uppercase font-bold border border-primary text-primary">
+                                    Custom
+                                </span>
+                                {% endif %}
+                            </div>
+                            {% if current_theme and current_theme.is_custom and backup_theme %}
+                            <p class="text-xs text-secondary mt-0.5">
+                                Backup theme: <span class="text font-medium">{{ backup_theme.name }}</span>
+                            </p>
+                            {% endif %}
+                        </div>
+                    </div>
+                    <div class="flex flex-col items-end gap-1 text-[11px] font-mono text-secondary">
+                        <div>
+                            Primary:
+                            <code class="text">
+                                {{ current_theme.primary_color if current_theme else 'var(--primary-color)' }}
+                            </code>
+                        </div>
+                        <div>
+                            Background:
+                            <code class="text">
+                                {{ current_theme.background_color if current_theme else 'var(--background)' }}
+                            </code>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="space-y-1 text-xs">
+                    <p class="font-bold text-sm">
+                        Primary Heading: The quick brown fox jumps over the lazy dog
+                    </p>
+                    <p class="text">
+                        Standard body text used for descriptions, filenames, and general reading.
+                    </p>
+                    <p class="text-secondary">
+                        Secondary text used for labels, timestamps, and supplementary hints.
+                    </p>
+                    <p class="text-tertiary">
+                        Tertiary metadata text used for subtle counters, dimensions, and quieter info.
+                    </p>
+                    <p>
+                        <a href="#" class="text-primary hover:underline" onclick="return false;">
+                            Interactive link text
+                        </a>
+                        <span class="text-tertiary mx-1">&bull;</span>
+                        <code>inline code snippet</code>
+                    </p>
+                </div>
+            </div>
+
+            <div class="surface border p-4">
+                <h2 class="text-xs font-bold uppercase tracking-wider text-secondary mb-3 border-b pb-1">
+                    Surfaces &amp; Canvas
+                </h2>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {% set surface_swatches = [
+                    ('Background', '--background'),
+                    ('Surface', '--surface'),
+                    ('Surface Hover', '--surface-hover'),
+                    ('Surface Light', '--surface-light'),
+                    ('Surf. Light Hover', '--surface-light-hover'),
+                    ('Border', '--border'),
+                    ('Primary', '--primary-color'),
+                    ('Primary Hover', '--primary-hover')
+                    ] %}
+                    {% for label, var_name in surface_swatches %}
+                    <div class="flex flex-col gap-1">
+                        <div class="tp-swatch-box" style="background-color: var({{ var_name }});"></div>
+                        <div class="flex justify-between items-center text-[10px]">
+                            <span class="font-medium text-secondary truncate">{{ label }}</span>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="surface border p-4">
+                <h2 class="text-xs font-bold uppercase tracking-wider text-secondary mb-3 border-b pb-1">
+                    Semantics &amp; Media Outlines
+                </h2>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {% set semantic_swatches = [
+                    ('Green / Safe / Child', '--green'),
+                    ('Orange / Warning / GIF', '--orange'),
+                    ('Red / Danger / Video', '--red'),
+                    ('Blue / Info / Parent', '--blue')
+                    ] %}
+                    {% for label, var_name in semantic_swatches %}
+                    <div class="flex flex-col gap-1">
+                        <div class="tp-swatch-box" style="background-color: var({{ var_name }});"></div>
+                        <div class="flex justify-between items-center text-[10px]">
+                            <span class="font-medium text-secondary truncate">{{ label }}</span>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="surface border p-4">
+                <h2 class="text-xs font-bold uppercase tracking-wider text-secondary mb-3 border-b pb-1">
+                    Tag Category Badges
+                </h2>
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {% set tag_categories = [
+                    ('Artist', '--tag-artist'),
+                    ('Character', '--tag-character'),
+                    ('Copyright', '--tag-copyright'),
+                    ('General', '--tag-general'),
+                    ('Meta', '--tag-meta')
+                    ] %}
+                    {% for label, var_name in tag_categories %}
+                    <div class="flex flex-col gap-1">
+                        <div class="tp-tag-swatch" style="background-color: var({{ var_name }});">
+                            {{ label }}
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+        </div>
+
+        <div class="lg:col-span-6 flex flex-col gap-4">
+            <div class="surface border p-3">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-secondary mb-2">Header &amp; Search
+                    Component</p>
+                <div class="surface border p-2 flex items-center justify-between gap-3">
+                    <div class="flex items-center gap-2" id="header-logo">
+                        {{ logo_icon(size=20, id="header-logo-svg", fill_primary="var(--primary-color)", fill_text="var(--primary-text)") }}
+                        <span class="font-bold text-sm text-primary">Blombooru</span>
+                    </div>
+                    <div class="flex-1 max-w-xs">
+                        <input type="text" value="tag:solo highres" readonly
+                            class="w-full bg px-2.5 py-1 border text-xs text focus:outline-none focus:border-primary">
+                    </div>
+                    <div class="flex items-center gap-1 text-xs">
+                        <span class="bg border px-2.5 py-1 text-primary font-medium">Tags</span>
+                        <span class="bg border px-2.5 py-1 text">Albums</span>
+                        <span class="bg border px-2.5 py-1 text">Admin</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="surface border p-3">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-secondary mb-2">
+                    Media &amp; Tag List View
+                </p>
+                <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div class="sm:col-span-5 flex flex-col gap-2">
+                        <div
+                            class="surface border relative aspect-square flex flex-col items-center justify-center p-3 text-center overflow-hidden group">
+                            <div class="absolute top-2 left-2 z-10">
+                                <span class="px-1.5 py-0.5 text-[9px] font-bold text uppercase"
+                                    style="background-color: var(--green);">Safe</span>
+                            </div>
+                            <div class="absolute top-2 right-2 z-10 flex gap-1">
+                                <span class="px-1.5 py-0.5 text-[9px] font-bold text uppercase"
+                                    style="background-color: var(--orange);">GIF</span>
+                            </div>
+                            <div
+                                class="w-16 h-16 rounded-full surface-light border flex items-center justify-center text-secondary mb-2">
+                                {{ image_icon(size=24) }}
+                            </div>
+                            <span class="text-xs font-bold">sample_post_#1248</span>
+                            <span class="text-[11px] text-secondary">1920 &times; 1080 &bull; 2.4 MB</span>
+                        </div>
+                    </div>
+
+                    <div class="sm:col-span-7 flex flex-col text-xs">
+                        <div class="tag-category">
+                            <h4>Artist</h4>
+                            <div class="tag-list">
+                                <span class="tag artist" style="color: var(--tag-text);">
+                                    artist_name <span class="opacity-80 text-[10px]">124</span>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="tag-category">
+                            <h4>Character</h4>
+                            <div class="tag-list">
+                                <span class="tag character" style="color: var(--tag-text);">
+                                    hatsune_miku <span class="opacity-80 text-[10px]">8.2k</span>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="tag-category">
+                            <h4>Copyright</h4>
+                            <div class="tag-list">
+                                <span class="tag copyright" style="color: var(--tag-text);">
+                                    vocaloid <span class="opacity-80 text-[10px]">14k</span>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="tag-category">
+                            <h4>General</h4>
+                            <div class="tag-list">
+                                <span class="tag general" style="color: var(--tag-text);">
+                                    solo <span class="opacity-80 text-[10px]">95k</span>
+                                </span>
+                                <span class="tag general" style="color: var(--tag-text);">
+                                    twintails <span class="opacity-80 text-[10px]">32k</span>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="tag-category">
+                            <h4>Meta</h4>
+                            <div class="tag-list">
+                                <span class="tag meta" style="color: var(--tag-text);">
+                                    highres <span class="opacity-80 text-[10px]">120k</span>
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+
+            <div class="surface border p-3">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-secondary mb-2">
+                    Controls &amp; Action Buttons
+                </p>
+                <div class="space-y-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" class="btn cursor-pointer">Default (.btn)</button>
+                        <button type="button" class="btn-dark cursor-pointer">Dark (.btn-dark)</button>
+                        <button type="button" class="btn-primary cursor-pointer">Primary Action</button>
+                        <button type="button" class="btn-danger cursor-pointer">Danger Action</button>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div
+                            class="flex items-center justify-center px-3 py-1.5 border border-primary bg-primary text-primary-text text-xs font-bold cursor-pointer">
+                            <span>Safe</span>
+                        </div>
+                        <div
+                            class="flex items-center justify-center px-3 py-1.5 border bg text hover:border-primary text-xs cursor-pointer">
+                            <span>Questionable</span>
+                        </div>
+                        <div
+                            class="flex items-center justify-center px-3 py-1.5 border bg text hover:border-primary text-xs cursor-pointer">
+                            <span>Explicit</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

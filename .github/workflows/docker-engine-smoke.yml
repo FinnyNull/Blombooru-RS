@@ -1,0 +1,43 @@
+name: Docker Engine smoke
+
+# Verifies the Docker Engine + Docker Compose v2 deployment path that the
+# Podman-only dev box cannot exercise: builds the image with Docker's builder,
+# boots a fresh stack from compose.yml with the example .env, checks the app
+# answers and the onboarding admin login works, then tears everything down.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image with Docker Engine
+        run: docker build -t ghcr.io/finnynull/blombooru-rs:latest .
+      - name: Fresh docker compose smoke
+        run: |
+          set -euo pipefail
+          trap 'docker compose logs --tail 60 web || true' ERR
+          cp example.env .env
+          docker compose config -q
+          docker compose up -d db web
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/healthz >/tmp/health.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          cat /tmp/health.json
+          grep -q '"status":"ok"' /tmp/health.json
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/)
+          echo "GET / -> $code"
+          [ "$code" = "200" ]
+          login=$(curl -s -X POST http://127.0.0.1:8000/api/admin/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"CHANGE_ME_admin_password"}')
+          echo "$login" | grep -q 'access_token'
+          docker compose ps
+      - name: Tear down
+        if: always()
+        run: docker compose down -v || true

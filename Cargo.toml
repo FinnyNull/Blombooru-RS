@@ -1,0 +1,56 @@
+[package]
+name = "blombooru-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust reimplementation of Blombooru, storage-compatible with the Python version"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+# On Linux (deployed images) decode AVIF via image's `avif-native` (avif-decode +
+# pure-Rust rav1d; needs nasm only while compiling on Linux). Windows dev builds
+# keep the lighter feature set since deployment is Linux-only.
+chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.2"
+hex = "0.4"
+hmac = "0.12"
+md-5 = "0.10"
+minijinja = { version = "2", features = ["loader"] }
+tower-http = { version = "0.6", features = ["fs"] }
+pbkdf2 = "0.12"
+redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "json", "chrono"] }
+tokio = { version = "1", features = ["full"] }
+# ZIP read/write for upstream full-backup archives (backup/restore format).
+zip = { version = "2", default-features = false, features = ["deflate"] }
+futures-core = "0.3"
+# Archive extraction for chunked uploads (.tar.gz support alongside ZIP).
+tar = "0.4"
+flate2 = "1"
+# HTTP client for URL/booru imports (rustls TLS + SOCKS proxy support).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "cookies", "multipart", "json"] }
+# f16 tensor conversion for fp16 ONNX models (already pulled in transitively
+# by ort's `half` feature; named directly here to convert input/output data).
+half = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Local ONNX inference (P5). `load-dynamic`: the binary does not link ONNX
+# Runtime; the CUDA images supply libonnxruntime via LD_LIBRARY_PATH and the
+# plain image simply has no local tagger (external HTTP still works).
+# `api-22` matches the runtime wheels' API level; `cuda` registers the CUDA
+# execution provider explicitly so a missing GPU runtime fails loudly.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "half"] }
+
+[profile.release]
+lto = "thin"
+
+[target.'cfg(unix)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "avif-native"] }
+
+[target.'cfg(not(unix))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
