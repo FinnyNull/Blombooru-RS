@@ -8,6 +8,11 @@ name: CUDA runtime base images
 # versions in Dockerfile.cuda-base; normal app releases do not reinstall them.
 
 on:
+  push:
+    branches: [storage-port]
+    paths:
+      - Dockerfile.cuda-base
+      - .github/workflows/cuda-base.yml
   workflow_dispatch:
 
 permissions:
