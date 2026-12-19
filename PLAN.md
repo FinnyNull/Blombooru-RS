@@ -14,12 +14,14 @@ download integrity). Read-path optimizations + additive index migration
 (`20261219000001`) cut selective tag list search from 215 ms to ~2.2–2.8 ms
 (~77–98×) and autocomplete 10–11× with 86/86 API responses unchanged. Public
 amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda` published by
-final run `50539542833` (commit `51e6c62`, 6m11s); live migrated to Quadlet
-and pulled `latest` digest `sha256:6d11e25f…`; Docker Engine smoke re-run
-`50539569559` passed. Both CUDA images GPU-verified on the RTX 4060 box with
-actual GPU memory use and sub-second PixAI fp16 inference. Private mirror
-`FinnyNull/Blombooru-rs-private` has a gitleaks history scan workflow +
-allowlist for the test-only JWT fixture; run `50541516161` reports no leaks.
+final run `50542048693` (commit `7855204`, 6m42s); live was reset from the
+private repo (`FinnyNull/Blombooru-rs-private`) into a bind-mount Podman
+Quadlet deployment using the existing `/mnt/media/selfhost/blombooru` data
+in place (16 media, 128,784 tags, login + smoke 11/11) with `latest` digest
+`sha256:64c88b1b…`; Docker Engine smoke re-run `50539569559` passed. CUDA
+images GPU-verified on the RTX 4060 box with actual GPU memory use and
+sub-second PixAI fp16 inference. Private mirror has a gitleaks history scan
+workflow + allowlist for the test-only JWT fixture (no leaks).
 
 ## Scope
 

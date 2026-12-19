@@ -145,9 +145,14 @@ Start the database and web services:
 ```bash
 loginctl enable-linger "$USER"     # keep containers running after logout
 systemctl --user daemon-reload
-systemctl --user enable --now blombooru-web.service
+systemctl --user start blombooru-web.service
 journalctl --user -u blombooru-web -f
 ```
+
+Quadlet's `[Install]` section registers the generated services for user login
+automatically. On newer systemd versions `systemctl --user enable` can reject
+generated units, so use `start`; the unit is still started at boot/login
+through the generator's `default.target.wants` links.
 
 The web unit requires `blombooru-db.service`, so PostgreSQL starts
 automatically with the web app.
@@ -362,9 +367,9 @@ same engine and volumes.
 If your existing install uses **host folders (bind mounts)** instead of named
 volumes, keep mounting those same folders at `/app/media`, `/app/data`, and
 `/var/lib/postgresql/data`. For Podman, use plain bind mounts with
-`SecurityOpt=label=disable`; do **not** use `:Z` on a bind-mounted `pgdata`
-that other containers also use. For Docker, a `compose.override.yml` can
-replace the volumes:
+`SecurityLabelDisable=true` in each container unit; do **not** use `:Z` on a
+bind-mounted `pgdata` that other containers also use. For Docker, a
+`compose.override.yml` can replace the volumes:
 
 ```yaml
 services:
@@ -377,9 +382,11 @@ services:
       - /your/host/root/pgdata:/var/lib/postgresql/data
 ```
 
-For Podman, replace the `Volume=` lines in the installed `web`/`db` units
-with those same plain bind mounts and add `SecurityOpt=label=disable` to each
-of those containers.
+For Podman, replace the `Volume=` lines in the installed `web`/`db` (and
+optional `redis`) units with those same plain bind mounts and add
+`SecurityLabelDisable=true` to each of those containers. Include the network
+unit `blombooru.network` and run `systemctl --user daemon-reload` after editing
+the installed units.
 
 ## Troubleshooting
 

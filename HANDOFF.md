@@ -51,22 +51,32 @@ restarts. Continue until the feature set is complete (see Remaining).
   linger enabled. **No Docker on the box** — Docker Engine path verified on a
   GitHub Actions Ubuntu runner (`.github/workflows/docker-engine-smoke.yml`:
   Docker build + fresh `docker compose up`, health endpoint + admin login).
-- Live stack (Podman **Quadlet** user services installed from `quadlet/`):
-  `blombooru-db.service`, `blombooru-web.service`, `blombooru-redis.service`
-  (redis has no `[Install]`; started manually), containers `blombooru-db`,
-  `blombooru-web`, `blombooru-redis`, network `blombooru`, named volumes
-  `blombooru-{pgdata,media,data,redisdata}`, env file `~/blombooru/.env`
-  (600), units in `~/.config/containers/systemd/` with web `PublishPort`
-  changed to `18080:8000` (URL preserved). Data was copied from the old
-  `/mnt/media/selfhost/blombooru/{pgdata,media,data,redisdata}` bind mounts
-  (left intact as backup); `settings.json` `database.host`/`redis.host` were
-  updated to `blombooru-db`/`blombooru-redis` for Quadlet DNS (pre-Quadlet
-  settings backup at `~/blombooru-settings-pre-quadlet.json`). Web pulls the
-  published `ghcr.io/finnynull/blombooru-rs:latest` (image `931baadd…`,
-  digest `sha256:6d11e25f2ba1f1e967deba3bf96272acea4f34c0238250fc5622fd0091d0410a`);
-  unit also sets `Environment=UVICORN_PORT=8000`.
-  Update/deploy live with `systemctl --user restart blombooru-web.service`
-  after pulling; old temp `buildweb.sh`/manual stack scripts no longer apply.
+- Live stack (Podman **Quadlet** user services, reset 2026-12-19 from the
+  private repo `FinnyNull/Blombooru-rs-private` cloned at `~/blombooru`):
+  containers `blombooru-db`, `blombooru-web`, `blombooru-redis`, network
+  `blombooru`, env file `~/blombooru/.env` (600, preserved from existing
+  install), units in `~/.config/containers/systemd/` with web
+  `PublishPort=18080:8000` and `Environment=UVICORN_PORT=8000` (URL preserved).
+  All four data directories are mounted directly from the existing
+  `/mnt/media/selfhost/blombooru/` tree:
+  - db `pgdata:/var/lib/postgresql/data`, web `data:/app/data` +
+    `media:/app/media`, redis `redisdata:/data`
+  - each unit sets `SecurityLabelDisable=true` (Quadlet rejects
+    `SecurityOpt=label=disable`)
+  Old named volumes/units/containers were removed; the source data folders
+  were never deleted. `settings.json` already had `database.host=blombooru-db`
+  and `redis.host=blombooru-redis`. Web pulls published
+  `ghcr.io/finnynull/blombooru-rs:latest` (image `c99189dd…`, digest
+  `sha256:64c88b1bb49fbf90e9bdc2754afb725fcdc0c2ea7c204a6b5b782ba62c3c6a47`).
+  Post-switch checks: `/healthz` ok, bind DB has admin + 16 media + 128,784
+  tags, live smoke 11/11, migration `20261219000001` applied to bind pgdata.
+  Safety copy taken before switch at `~/blombooru-bind-backup-20261219-223646`
+  (~1.2 GB). Update/deploy live with `podman pull
+  ghcr.io/finnynull/blombooru-rs:latest` then
+  `systemctl --user restart blombooru-web.service`; use `systemctl --user
+  start|stop` for generated units (systemd 262 `enable` rejects generated
+  units, while Quadlet's `[Install]` already supplies
+  `default.target.wants` links).
 - Live URLs: `http://192.168.1.13:18080` (UI), `/healthz`,
   `/api/media/?limit=1` → total 16 media, 128,784 tags.
 - Live admin: username `admin`; password rotated during the final session and
@@ -74,9 +84,11 @@ restarts. Continue until the feature set is complete (see Remaining).
   `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt` (box
   login verified with the new password). Test-only account
   `rusttest`/`rusttest123` exists only in the test-copy DB.
-- Key paths on box: source of truth mirror `~/blombooru-rs`; real data
-  `/mnt/media/selfhost/blombooru/`; pre-switch backup
-  `~/blombooru-backup-20261219-020103`; throwaway test copy
+- Key paths on box: private repo clone (live setup) `~/blombooru`; old
+  tooling mirror `~/blombooru-rs`; real data `/mnt/media/selfhost/blombooru/`
+  (used in place via bind mounts); pre-switch backup
+  `~/blombooru-backup-20261219-020103`; bind-data safety copy
+  `~/blombooru-bind-backup-20261219-223646`; throwaway test copy
   `~/blombooru-test-root` was removed after final verification (recreate via
   the box test scripts for future slices).
 
@@ -129,15 +141,16 @@ checks) → `cleanuptest.sh`.
   --all-targets -- -D warnings` clean, `cargo fmt --check` clean** (includes
   329 new property/regression tests across 17 modules). Endpoint/range E2E
   passed on a throwaway test copy and was cleaned. Final optimized amd64-only
-  release run `50539542833` (branch `storage-port`, commit `51e6c62`)
-  succeeded in **6m11s**: `latest` digest
-  `sha256:6d11e25f2ba1f1e967deba3bf96272acea4f34c0238250fc5622fd0091d0410a`,
-  `latest-cuda` `sha256:8a028776…`, `legacy-cuda` `sha256:b868b37c…`. Live
-  pulled the new `latest` and passed smoke 11/11; both CUDA images were
-  GPU-verified on the box (actual GPU memory `38 -> 3144 MiB`, PixAI fp16
-  test ~0.69 s, predict 200). Docker Engine smoke (`docker-engine-smoke.yml`
-  run `50539569559`, source-build default target + fresh compose) passed in
-  5m01s. Read-path optimization details below.
+  release run `50542048693` (branch `storage-port`, commit `7855204`)
+  succeeded in **6m42s**: `latest` digest
+  `sha256:64c88b1bb49fbf90e9bdc2754afb725fcdc0c2ea7c204a6b5b782ba62c3c6a47`,
+  `latest-cuda` `sha256:d7f4b4ef…`, `legacy-cuda` `sha256:aee30532…`. Live was
+  rebuilt from the private repo with existing bind data at
+  `/mnt/media/selfhost/blombooru` and passed health, admin login, library
+  counts (16 media / 128,784 tags), media API, and smoke 11/11. Docker Engine
+  smoke (`docker-engine-smoke.yml` run `50539569559`, source-build default
+  target + fresh compose) passed in 5m01s. Read-path optimization details
+  below.
 
 ### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
 
@@ -489,6 +502,19 @@ checks) → `cleanuptest.sh`.
   `src/auth.rs` (`test-secret-key`, exp 2000000000). Initial scan
   `50541400315` flagged only that fixture; after the allowlist, run
   `50541516161` scanned 20 commits (~5.46 MB) and reported **no leaks found**.
+- **Private-repo bind-mount live reset (2026-12-19):** cloned
+  `FinnyNull/Blombooru-rs-private` at `~/blombooru`, removed the old
+  named-volume Quadlet deployment (units/containers/network/volumes), and
+  installed bind-mount Quadlet units pointing directly at
+  `/mnt/media/selfhost/blombooru/{pgdata,data,media,redisdata}` with
+  `SecurityLabelDisable=true`, port `18080:8000`, preserved `.env`. Took a
+  safety copy at `~/blombooru-bind-backup-20261219-223646` first; source
+  data untouched. Verified DB admin + 16 media + 128,784 tags, migration
+  `20261219000001` applied, media API, and smoke 11/11. Fixed README:
+  Quadlet bind mounts use `SecurityLabelDisable=true` (not
+  `SecurityOpt=label=disable`) and start generated units with
+  `systemctl --user start blombooru-web.service` (Quadlet `[Install]`
+  supplies boot links).
 - **Live admin password rotated** (stored outside repo at
   `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt`;
   login verified against the Quadlet live stack).
@@ -541,6 +567,11 @@ checks) → `cleanuptest.sh`.
   versions there, rebuild/push those bases first (push to `storage-port`
   triggers `cuda-base.yml` by path, or dispatch it once on the default
   branch); `release.yml` only adds the prebuilt binary and web assets.
+- Podman Quadlet bind mounts: use `SecurityLabelDisable=true` (Quadlet
+  rejects `SecurityOpt=label=disable` with "unsupported key"); do not use
+  `:Z` on shared bind `pgdata`. On systemd 262 `systemctl --user enable`
+  refuses generated units — start them with `systemctl --user start` and let
+  Quadlet's `[Install] WantedBy=default.target` create generator wants links.
 - CUDA images: `onnxruntime-gpu` alone is NOT enough; install
   `onnxruntime-gpu[cuda]` (or the runtime/cufft/curand libs) or the EP
   shared library fails to load. Verify actual GPU use (e.g. `nvidia-smi`
