@@ -70,6 +70,8 @@ podman exec "$DB" psql -U postgres -c "CREATE DATABASE bench_rs" >/dev/null
 log "prepare rust image"
 if [ "${BUILD_RS:-0}" = 1 ]; then
     podman build -q -t "$RS_IMG" -f "$ROOT/Dockerfile" "$ROOT" >/dev/null
+elif podman image exists "$RS_IMG"; then
+    echo "using existing local image $RS_IMG"
 else
     podman pull -q "$RS_IMG" >/dev/null
 fi

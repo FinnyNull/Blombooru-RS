@@ -12,8 +12,12 @@ Images measured:
 
 - Original Python: `ghcr.io/mrblomblo/blombooru:latest` (digest
   `sha256:fc3477cd…`, image `55467fa0…`)
-- Rust: `ghcr.io/finnynull/blombooru-rs:latest` (digest
-  `sha256:64c88b1b…`, image `c99189dd…`, built from commit `7855204`)
+- Rust: `localhost/blombooru-rs-private:latest`, built from
+  `https://github.com/FinnyNull/Blombooru-rs-private` commit
+  `636436f9ae17a0c3c0c73eca8b4a082f37be726c` (`main`) with its `Dockerfile`
+  (image `5474ad10…`, size 583,338,462 B; labels confirm
+  `org.opencontainers.image.source=https://github.com/FinnyNull/Blombooru-rs-private`
+  and the same revision)
 
 Both applications had the Redis response cache enabled for the main tables;
 `CACHE=off` (below) disables it for both.
@@ -22,40 +26,40 @@ Both applications had the Redis response cache enabled for the main tables;
 
 | Endpoint | Python p50 | Python p95 | Python p99 | Rust p50 | Rust p95 | Rust p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `html_gallery` (`/`) | 18.24 | 20.73 | 22.10 | **2.77** | **3.48** | **4.11** |
-| `api_media_list` | 59.86 | 68.03 | 84.92 | **1.54** | **2.23** | **2.86** |
-| `api_search_filter` | 63.58 | 71.82 | 88.57 | **1.65** | **2.39** | **3.01** |
-| `api_media_detail` | 87.75 | 123.56 | 131.06 | **1.10** | **1.52** | **1.84** |
-| `api_autocomplete` | 9.59 | 11.72 | 13.31 | **0.70** | **2.91** | **4.47** |
+| `html_gallery` (`/`) | 18.44 | 24.01 | 26.38 | **2.85** | **3.73** | **4.51** |
+| `api_media_list` | 60.87 | 68.89 | 84.04 | **1.55** | **2.38** | **3.16** |
+| `api_search_filter` | 64.84 | 73.44 | 95.21 | **1.62** | **2.50** | **3.36** |
+| `api_media_detail` | 91.31 | 116.16 | 126.37 | **1.13** | **1.67** | **2.22** |
+| `api_autocomplete` | 9.65 | 12.25 | 13.87 | **0.72** | **3.08** | **4.79** |
 
 ## Throughput
 
 | Endpoint | Python req/s | Rust req/s | Speed-up |
 | --- | ---: | ---: | ---: |
-| `html_gallery` | 429.5 | 2,825.3 | 6.6× |
-| `api_media_list` | 132.0 | 4,963.7 | 37.6× |
-| `api_search_filter` | 124.2 | 4,641.0 | 37.4× |
-| `api_media_detail` | 90.6 | 6,912.6 | 76.3× |
-| `api_autocomplete` | 815.9 | 7,685.9 | 9.4× |
+| `html_gallery` | 414.6 | 2,716.0 | 6.6× |
+| `api_media_list` | 129.4 | 4,869.0 | 37.6× |
+| `api_search_filter` | 121.6 | 4,643.8 | 38.2× |
+| `api_media_detail` | 86.0 | 6,559.6 | 76.3× |
+| `api_autocomplete` | 822.4 | 7,333.9 | 8.9× |
 
 ## Resources
 
 | Metric | Python | Rust |
 | --- | ---: | ---: |
-| Idle memory (`podman stats`) | 158.9 MB | **5.4 MB** |
-| Memory under load | 159.9–166.1 MB | **22.0–26.4 MB** |
-| Peak CPU during a run (one core = 100%) | 93.2% | 217.7% |
-| CPU per request (`api_search_filter`) | ~7.42 ms | **~0.41 ms** |
+| Idle memory (`podman stats`) | 151.9 MB | **6.9 MB** |
+| Memory under load | 153.3–157.6 MB | **24.4–31.2 MB** |
+| Peak CPU during a run (one core = 100%) | 91.5% | 212.7% |
+| CPU per request (`api_search_filter`) | ~7.40 ms | **~0.40 ms** |
 
 The Rust process burns more absolute CPU because it is multi-threaded and
-serves roughly 37× the requests; per request it uses about 18× less CPU
+serves roughly 38× the requests; per request it uses about 18× less CPU
 (computed as average CPU% × 10 / req/s, one core = 100%).
 
 ## Artifact size
 
 | Artifact | Original (Python) | Rust |
 | --- | ---: | ---: |
-| Container image | 1.05 GB (1,051,357,303 B) | **583 MB** (583,337,655 B) |
+| Container image | 1.05 GB (1,051,357,303 B) | **583 MB** (583,338,462 B) |
 | Runtime dependencies | 778 MB (`site-packages`) | **34.8 MB** (single binary) |
 | App files in `/app` | 11 MB | 3.2 MB (`/app/web`; binary above) |
 
@@ -66,22 +70,22 @@ both, including Rust). This isolates the uncached request path.
 
 | Endpoint | Python req/s | Python p50 | Python p95 | Python p99 | Rust req/s | Rust p50 | Rust p95 | Rust p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `html_gallery` | 397.6 | 18.93 | 25.37 | 28.10 | **2,780.7** | **2.78** | **3.52** | **4.15** |
-| `api_media_list` | 11.7 | 674.26 | 806.17 | 837.16 | **1,628.2** | **4.77** | **6.19** | **7.25** |
-| `api_search_filter` | 10.8 | 738.93 | 891.52 | 930.43 | **1,465.6** | **5.28** | **6.89** | **8.07** |
-| `api_media_detail` | 81.3 | 96.85 | 125.38 | 154.75 | **7,072.5** | **1.08** | **1.48** | **1.77** |
-| `api_autocomplete` | 114.8 | 68.24 | 94.03 | 105.81 | **7,924.8** | **0.97** | **1.30** | **1.58** |
+| `html_gallery` | 407.9 | 18.39 | 26.14 | 31.03 | **2,727.8** | **2.83** | **3.67** | **4.45** |
+| `api_media_list` | 11.5 | 684.70 | 850.88 | 914.78 | **1,587.4** | **4.86** | **6.57** | **7.85** |
+| `api_search_filter` | 10.9 | 720.11 | 880.95 | 1,006.96 | **1,408.2** | **5.46** | **7.49** | **8.92** |
+| `api_media_detail` | 91.0 | 89.12 | 123.17 | 130.27 | **6,811.0** | **1.10** | **1.62** | **2.14** |
+| `api_autocomplete` | 113.6 | 67.95 | 93.29 | 106.67 | **7,638.0** | **0.99** | **1.41** | **1.88** |
 
-Without cache, Rust is 7.0×–139× faster by throughput. Media list and search
-drop sharply when Redis is disabled in Rust too (4,963.7 → 1,628.2 and
-4,641.0 → 1,465.6 req/s), while detail and autocomplete are essentially
+Without cache, Rust is 7×–129× faster by throughput. Media list and search
+drop sharply when Redis is disabled in Rust too (4,869.0 → 1,587.4 and
+4,643.8 → 1,408.2 req/s), while detail and autocomplete are essentially
 unchanged.
 
 ## Notes and caveats
 
 - **Different concurrency models.** The original runs one `uvicorn` worker
-  (its default) on one core (peak 93.2% CPU); the Rust port runs one
-  multi-threaded Axum process (peak 217.7% CPU across ~2 cores). Running
+  (its default) on one core (peak 91.5% CPU); the Rust port runs one
+  multi-threaded Axum process (peak 212.7% CPU across ~2 cores). Running
   uvicorn with more workers would raise Python throughput, but it is not the
   default deployment and each worker needs its own memory.
 - **Caching is part of both designs.** Both apps cache JSON responses in Redis;

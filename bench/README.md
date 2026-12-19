@@ -20,13 +20,16 @@ Blombooru Python application on the same hardware, database and dataset.
   [`seed.py`](seed.py) (`--style py` and `--style rs` generate the same
   upstream-shaped SQL). No media files are present on disk; the benchmark
   measures request handling, not image I/O.
-- **Deployment:** both run as containers from their published images:
-  `ghcr.io/mrblomblo/blombooru:latest` (Python, default single `uvicorn`
-  worker) and `ghcr.io/finnynull/blombooru-rs:latest` (Rust, one multi-threaded
-  Axum process). Both are configured with the Redis response cache enabled
-  (`REDIS_ENABLED=true`) and share the same Redis container; Redis is flushed
-  between the two runs. The Rust image is pulled by default; set `BUILD_RS=1`
-  to build it from this checkout's `Dockerfile` instead.
+- **Deployment:** both run as containers. Python uses the published image
+  `ghcr.io/mrblomblo/blombooru:latest` (default single `uvicorn` worker). The
+  reported Rust numbers used an image built directly from the private repo
+  `https://github.com/FinnyNull/Blombooru-rs-private` at commit `636436f`
+  (`Dockerfile`, default target), tagged `localhost/blombooru-rs-private:latest`
+  (one multi-threaded Axum process). Both are configured with the Redis
+  response cache enabled (`REDIS_ENABLED=true`) and share the same Redis
+  container; Redis is flushed between the two runs. If no local image exists,
+  `run.sh` pulls `ghcr.io/finnynull/blombooru-rs:latest`; set `BUILD_RS=1` (and
+  optionally `RS_IMG=...`) to build from the checked-out source instead.
 - **Authentication:** both requests carry the `admin_token` session cookie
   created during onboarding.
 - **Load:** 8 keep-alive worker threads, 4 s warm-up discarded, 20 s measured
@@ -57,6 +60,9 @@ See [RESULTS.md](RESULTS.md). Raw reports are in [`results/`](results/).
 bash bench/run.sh                 # Redis cache enabled (default deployment)
 CACHE=off bash bench/run.sh       # both apps without Redis cache
 BUILD_RS=1 bash bench/run.sh      # build Rust from this checkout instead of GHCR
+
+# the reported results used the private-repo source build:
+BUILD_RS=1 RS_IMG=localhost/blombooru-rs-private:latest bash bench/run.sh
 ```
 
 The script starts PostgreSQL and Redis, onboards both apps, seeds data, and
