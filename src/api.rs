@@ -990,24 +990,6 @@ pub async fn tags_list_paginated(
     } else {
         None
     };
-    let count_sql = match &matched_cte {
-        Some(inner) => format!(
-            "WITH matched AS MATERIALIZED ({}) SELECT COUNT(*) FROM matched",
-            inner
-        ),
-        None => format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part),
-    };
-    let total: i64 = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("tags count failed: {}", e);
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
-        }
-    };
-
     let sort = params
         .get("sort")
         .cloned()
@@ -1029,35 +1011,125 @@ pub async fn tags_list_paginated(
         "DESC"
     };
     let offset = (page - 1) * limit;
-    binds.push(Bind::Int(limit));
-    let limit_ph = binds.len();
-    binds.push(Bind::Int(offset));
-    let offset_ph = binds.len();
-    let sql = match &matched_cte {
-        Some(inner) => format!(
-            "WITH matched AS MATERIALIZED ({}) SELECT {} FROM matched ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
-            inner, TAG_COLS, sort_col, dir, dir, limit_ph, offset_ph
-        ),
-        None => format!(
+    let mut page_binds = binds.clone();
+    page_binds.push(Bind::Int(limit));
+    let limit_ph = page_binds.len();
+    page_binds.push(Bind::Int(offset));
+    let offset_ph = page_binds.len();
+
+    #[derive(sqlx::FromRow)]
+    struct FastTagPageRow {
+        id: i32,
+        name: String,
+        category: String,
+        rating: Option<String>,
+        post_count: Option<i32>,
+        created_at: Option<DateTime<Utc>>,
+        total_count: i64,
+        aliases: Option<Value>,
+    }
+
+    let mut rows: Vec<TagRow> = Vec::new();
+    let mut pre_aliases: HashMap<i32, Vec<String>> = HashMap::new();
+    let total: i64;
+    if let Some(inner) = &matched_cte {
+        // Fast indexed path: one round-trip returns the page, window count
+        // and (optionally) aliases, reusing the materialized match set.
+        let aliases_expr = if include_aliases {
+            "COALESCE((SELECT json_agg(a.alias_name ORDER BY a.alias_name) FROM blombooru_tag_aliases a WHERE a.target_tag_id = m.id), '[]'::json) AS aliases"
+        } else {
+            "NULL::json AS aliases"
+        };
+        let sql = format!(
+            "WITH matched AS MATERIALIZED ({}) , page AS (\
+             SELECT m.id, m.name, m.category::text AS category, m.rating::text AS rating, \
+                    m.post_count, m.created_at, COUNT(*) OVER() AS total_count, {} \
+             FROM matched m ORDER BY {} {}, m.id {} LIMIT ${} OFFSET ${}\
+             ) SELECT id, name, category, rating, post_count, created_at, total_count, aliases FROM page",
+            inner, aliases_expr, sort_col, dir, dir, limit_ph, offset_ph
+        );
+        let fast_rows: Vec<FastTagPageRow> = match bind_all!(sqlx::query_as(&sql), &page_binds)
+            .fetch_all(&pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("tags list failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+            }
+        };
+        if let Some(first) = fast_rows.first() {
+            total = first.total_count;
+        } else {
+            let count_sql = format!(
+                "WITH matched AS MATERIALIZED ({}) SELECT COUNT(*) FROM matched",
+                inner
+            );
+            total = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+                .fetch_one(&pool)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("tags count failed: {}", e);
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+                }
+            };
+        }
+        for r in fast_rows {
+            if include_aliases {
+                let list: Vec<String> = match &r.aliases {
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !list.is_empty() {
+                    pre_aliases.insert(r.id, list);
+                }
+            }
+            rows.push(TagRow {
+                id: r.id,
+                name: r.name,
+                category: r.category,
+                rating: r.rating,
+                post_count: r.post_count,
+                created_at: r.created_at,
+            });
+        }
+    } else {
+        let count_sql = format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part);
+        total = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("tags count failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+            }
+        };
+        let sql = format!(
             "SELECT {} FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
             TAG_COLS, where_part, sort_col, dir, dir, limit_ph, offset_ph
-        ),
-    };
-    let rows: Vec<TagRow> = match bind_all!(sqlx::query_as(&sql), &binds)
-        .fetch_all(&pool)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("tags list failed: {}", e);
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
-        }
-    };
+        );
+        rows = match bind_all!(sqlx::query_as(&sql), &page_binds)
+            .fetch_all(&pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("tags list failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+            }
+        };
+    }
 
     let items: Vec<Value> = if include_aliases {
         let ids: Vec<i32> = rows.iter().map(|t| t.id).collect();
-        let mut alias_map: HashMap<i32, Vec<String>> = HashMap::new();
-        if !ids.is_empty() {
+        let mut alias_map: HashMap<i32, Vec<String>> = pre_aliases;
+        if matched_cte.is_none() && !ids.is_empty() {
             if let Ok(pairs) = sqlx::query_as::<_, (i32, String)>(
                 "SELECT target_tag_id, alias_name FROM blombooru_tag_aliases WHERE target_tag_id = ANY($1) ORDER BY alias_name",
             )
