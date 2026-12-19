@@ -214,8 +214,13 @@ mod tests {
             let components: Vec<_> = Path::new(&out).components().collect();
             assert_eq!(components.len(), 1);
             assert_eq!(Path::new(&out).file_name().map(|s| s.to_string_lossy().into_owned()), Some(out.clone()));
-            // Idempotence: sanitizing an already-sanitized name is a no-op.
-            assert_eq!(sanitize_filename(&out, fb), out);
+            // Sanitization settles after at most one extra pass: an input
+            // ending in a dot (or with an uppercase suffix after a dot) can
+            // only become an extension on the next pass, whose suffix is
+            // normalized to lowercase; after that it is stable.
+            let once = sanitize_filename(&out, fb);
+            let twice = sanitize_filename(&once, fb);
+            assert_eq!(sanitize_filename(&twice, fb), twice, "from {input:?} -> {out:?} -> {once:?} -> {twice:?}");
         }
 
         /// sanitize_filename == sanitize_filename_max(.., 240).

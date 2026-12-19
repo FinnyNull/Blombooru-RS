@@ -6003,6 +6003,15 @@ mod regression_property_tests {
             label in "[A-Za-z0-9 _-]{1,24}",
             tail in "[A-Za-z0-9 .,;!?]{0,24}",
         ) {
+            // A label like `b` produces `[b](url)`, which DText transforms
+            // as a formatting tag; exclude reserved DText tag names here.
+            let lower = label.trim().to_lowercase();
+            prop_assume!(
+                ![
+                    "b", "i", "u", "s", "tn", "spoiler", "expand", "quote", "section"
+                ]
+                .contains(&lower.as_str())
+            );
             let input = format!("\"{}\":https://example.com/user{}", label, if tail.is_empty() { String::new() } else { format!(" {tail}") });
             let expected = format!(
                 "[{}](https://example.com/user){}",

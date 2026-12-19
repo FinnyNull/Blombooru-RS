@@ -4293,7 +4293,9 @@ mod prop_tests {
             let href = &html[href_start..href_end];
             assert!(!href.contains('<') && !href.contains('>'));
             let scheme_l = scheme.to_lowercase();
-            if !scheme.is_empty() && !["http", "https", "mailto"].contains(&scheme_l.as_str()) {
+            let bad_scheme =
+                !scheme.is_empty() && !["http", "https", "mailto"].contains(&scheme_l.as_str());
+            if bad_scheme || url.trim().is_empty() {
                 assert_eq!(href, "#");
             } else if !url.chars().any(|c| c.is_control()) {
                 assert_eq!(href, escape_html(url.trim()));

@@ -11148,7 +11148,11 @@ mod tests {
                 || slug_text.contains('\\')
                 || slug_text.contains("..")
                 || slug_text.starts_with('.')
-                || (cfg!(windows) && !slug_text.is_empty() && slug_text.trim().is_empty());
+                || (cfg!(windows)
+                    && !slug_text.is_empty()
+                    && slug_text
+                        .chars()
+                        .all(|c| c == '.' || c.is_whitespace()));
             match safe_model_dir(&ctx, &slug_text) {
                 Err(_) => assert!(expected_err, "slug={slug_text:?} unexpectedly rejected"),
                 Ok(p) => {

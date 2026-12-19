@@ -62,8 +62,8 @@ restarts. Continue until the feature set is complete (see Remaining).
   (left intact as backup); `settings.json` `database.host`/`redis.host` were
   updated to `blombooru-db`/`blombooru-redis` for Quadlet DNS (pre-Quadlet
   settings backup at `~/blombooru-settings-pre-quadlet.json`). Web pulls the
-  published `ghcr.io/finnynull/blombooru-rs:latest` (image `862132b0…`,
-  digest `sha256:322205fcdc278cfb1e2f652a66ae3f6d1b87a656ca62e326f08647216f1a11df`);
+  published `ghcr.io/finnynull/blombooru-rs:latest` (image `931baadd…`,
+  digest `sha256:6d11e25f2ba1f1e967deba3bf96272acea4f34c0238250fc5622fd0091d0410a`);
   unit also sets `Environment=UVICORN_PORT=8000`.
   Update/deploy live with `systemctl --user restart blombooru-web.service`
   after pulling; old temp `buildweb.sh`/manual stack scripts no longer apply.
@@ -125,20 +125,19 @@ checks) → `cleanuptest.sh`.
   updated. `README.md` is user-facing install docs.
 - Language/runtime: **Rust** (existing stack; no new deps without stating why).
   Test/lint: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
-- Last verified state: **`cargo test` 191 passed, `cargo clippy
-  --all-targets` clean, `cargo fmt --check` clean** (includes `ai_metadata`,
-  `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter, all new
-  endpoint modules, range parsing/serving, residual fixes). Endpoint/range
-  E2E passed on a throwaway test copy and was cleaned. Final optimized
-  amd64-only release run `50533925144` (branch `storage-port`, commit
-  `fc59f39`) succeeded in **5m57s** (previous run `50529281021` took 14m11s):
-  `latest` digest `sha256:322205fc…`, `latest-cuda` digest
-  `sha256:3ee3522f…`, `legacy-cuda` digest `sha256:da035e88…`. Live was
-  pulled to the new `latest` and smoke-tested (11/11); both CUDA images were
+- Last verified state: **`cargo test` 520 passed (0 ignored), `cargo clippy
+  --all-targets -- -D warnings` clean, `cargo fmt --check` clean** (includes
+  329 new property/regression tests across 17 modules). Endpoint/range E2E
+  passed on a throwaway test copy and was cleaned. Final optimized amd64-only
+  release run `50539542833` (branch `storage-port`, commit `51e6c62`)
+  succeeded in **6m11s**: `latest` digest
+  `sha256:6d11e25f2ba1f1e967deba3bf96272acea4f34c0238250fc5622fd0091d0410a`,
+  `latest-cuda` `sha256:8a028776…`, `legacy-cuda` `sha256:b868b37c…`. Live
+  pulled the new `latest` and passed smoke 11/11; both CUDA images were
   GPU-verified on the box (actual GPU memory `38 -> 3144 MiB`, PixAI fp16
-  test `0.53 s` latest / `0.84 s` legacy, predict 200). Docker Engine smoke
-  (`docker-engine-smoke.yml` run `50535082978`, source-build default target)
-  passed in 4m04s.
+  test ~0.69 s, predict 200). Docker Engine smoke (`docker-engine-smoke.yml`
+  run `50539569559`, source-build default target + fresh compose) passed in
+  5m01s. Read-path optimization details below.
 
 ### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
 
@@ -373,6 +372,67 @@ checks) → `cleanuptest.sh`.
   GPU memory during the test and run PixAI fp16 inference in <1 s.
   Remaining: repeated huge PixAI inference can still be memory-heavy on the
   14 GB box; cancelling a stream mid-file still stops between items.
+
+## Scientific performance + property-test hardening (2026-12-19)
+
+- **Read-path migration:** `migrations/20261219000001_read_path_indexes.sql`
+  (additive/idempotent, no data changes) ensures `pg_trgm` + indexes:
+  tags `lower(name)`/`name gin_trgm_ops`/`name text_pattern_ops`, aliases
+  `lower(alias_name)`/`alias_name gin_trgm_ops`/`alias_name text_pattern_ops`/
+  `target_tag_id`, media_tags `(tag_id, media_id)`, implication
+  targets/implied `tag_id`. Verified on a fresh PostgreSQL 17 database and
+  applied live (`_sqlx_migrations` version `20261219000001` success).
+  Existing Python DBs that already have some of these indexes are untouched
+  (`IF NOT EXISTS`); no setup step or volume change.
+- **Query optimization (`src/api.rs`):**
+  - `/api/tags/list`: lowercased `LIKE` uses the tag/alias indexes. 2+ char
+    searches drive a materialized indexed name/alias match set and return
+    page rows + window `total_count` + JSON aliases in **one SQL round-trip**;
+    1-char searches keep LIKE + alias subquery (they match most of the tag
+    table anyway). Exact parity: **86/86** captured responses identical before/
+    after (queries, aliases, filters, sorts, pagination, escaping).
+  - `/api/tags/autocomplete`: exact → prefix → substring phases using
+    lower/pattern/trigram indexes, each ordered like upstream's CASE order;
+    alias fallback only when <50 results.
+  - **Measured on the box (same localhost endpoint medians; 5 reps before,
+    20 reps after):** `/api/tags/list?limit=50&q=blue_shirt` **215.1 ms →
+    2.2–2.8 ms (~77–98× faster; 2.80 ms 20-rep median)**;
+    `/api/tags/autocomplete?q=a` **129.1 ms → 12.0 ms (~11×)**; `q=b`
+    **85.4 ms → 8.5 ms (~10×)**; everything else unchanged/noise. Broad
+    single-character list searches (`q=a`, ~98k matches) remain ~130 ms
+    because counting/sorting all matches is inherent; cached counts or async
+    jobs would be the next step if needed. Tag names/aliases are lowercased
+    by the upstream data contract, which is why `LIKE` (not per-row `ILIKE`)
+    is safe and fast.
+- **Property-based regression suite:** added `proptest` as a dev-dependency
+  (test-only; no runtime image impact). **520 tests total** (191 → 520; 329
+  new, 0 ignored) cover every historical bug family: metadata/sidecar parsers
+  (prompt extraction Unicode/loops, XMP hardening, PNG/JPEG/WebP containers,
+  EXIF UserComment, dates), range-request byte parsing/serving, uploads and
+  archive traversal/UTF-8 truncation, implication cycles/patterns, auth
+  PBKDF2/JWT/API keys, rate-limiter windows/XFF/trusted CIDRs, search
+  tokenizer/SQL helpers, config merge/secret persistence, admin/tag/album
+  endpoints, markdown/DText sanitization, CSV, URL/SSRF safety, media
+  sanitization, and AI tagger clamps/labels/URLs/shapes/blacklist/checkpoints/
+  download verification/model detection.
+- **Bugs surfaced by the new properties and fixed (with enabled regression
+  properties):**
+  - bare named DText links (`"label":https://…`) over-counted the URL scheme
+    and panicked slicing short trailing text (`sidecar_parsers.rs`)
+  - `decode_exif_user_comment_str` byte-sliced UTF-8 at index 7 for short/
+    non-ASCII `ASCII`/`UNICODE` prefixes (`ai_metadata.rs`, now char-skip
+    matching Python semantics)
+  - login limiter with `max_attempts=1` never banned on the first failure
+    (`login_rate_limiter.rs`; default 5 was unaffected)
+  - markdown autolinks kept a wrapping trailing `)` in the href; balanced URL
+    parentheses are preserved (`endpoints_tags.rs`)
+- **Final release/deploy:** run `50539542833` (commit `51e6c62`) took **6m11s**
+  (validate 4s, build-binary 3m57s, latest 1m05s, latest-cuda 1m49s,
+  legacy-cuda 1m12s). Live `latest` digest `sha256:6d11e25f…`;
+  `latest-cuda` `sha256:8a028776…` and `legacy-cuda` `sha256:b868b37c…` both
+  passed actual GPU verification (~0.69 s PixAI fp16 test + predict 200).
+  Live smoke 11/11, saved baseline comparison 86/86, and Docker Engine
+  fresh-install smoke `50539569559` (5m01s) all passed.
 
 ## Completed deployment / ops (final)
 

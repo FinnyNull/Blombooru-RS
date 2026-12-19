@@ -5,19 +5,19 @@ Goal: a Rust reimplementation of Blombooru (Python/FastAPI) that is a
 volumes — `pgdata`, `media`, `data`, `redisdata` — it works with no conversion,
 no re-login, and no re-upload: the user swaps the `web` image and restarts.
 
-**Status (2026-12-19):** P0–P6 code complete — `cargo test` 191 passed,
-`cargo clippy --all-targets` clean, `cargo fmt --check` clean. All
-frontend-referenced endpoints implemented (admin/settings/themes, tags/
-implications/search, media relations, Danbooru compat, etc.) plus residual
-swarm fixes (range video, commit implications, embedded EXIF breadth, date
-bounds, AVIF stripped cache, P5 memory/checkpoints/download integrity).
-Public amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda`
-published by optimized run `50533925144` (commit `fc59f39`, 5m57s total);
-live migrated to Quadlet and pulled new `latest` digest
-`sha256:322205fc…`; Docker Engine smoke re-run `50535082978` passed. Both
-CUDA images GPU-verified on the RTX 4060 box with actual GPU memory use and
-sub-second PixAI fp16 inference (after adding the missing CUDA user-mode
-libs and fixing silent EP-registration fallback).
+**Status (2026-12-19):** P0–P6 code complete — `cargo test` **520 passed**
+(0 ignored; 329 new property/regression tests), `cargo clippy --all-targets`
+clean, `cargo fmt --check` clean. All frontend-referenced endpoints
+implemented plus residual swarm fixes (range video, commit implications,
+embedded EXIF breadth, date bounds, AVIF stripped cache, P5 memory/checkpoints/
+download integrity). Read-path optimizations + additive index migration
+(`20261219000001`) cut selective tag list search from 215 ms to ~2.2–2.8 ms
+(~77–98×) and autocomplete 10–11× with 86/86 API responses unchanged. Public
+amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda` published by
+final run `50539542833` (commit `51e6c62`, 6m11s); live migrated to Quadlet
+and pulled `latest` digest `sha256:6d11e25f…`; Docker Engine smoke re-run
+`50539569559` passed. Both CUDA images GPU-verified on the RTX 4060 box with
+actual GPU memory use and sub-second PixAI fp16 inference.
 
 ## Scope
 
@@ -413,11 +413,11 @@ System panel:
   `storage-port` pushed on `FinnyNull/Blombooru-rs`; amd64-only tags
   `latest`, `latest-cuda`, `legacy-cuda` published public to
   `ghcr.io/finnynull/blombooru-rs` and anonymously pullable; live Quadlet
-  runs the pulled `latest` digest `sha256:322205fc…` (optimized release run
-  `50533925144`, commit `fc59f39`, 5m57s; `latest-cuda` `sha256:3ee3522f…`,
-  `legacy-cuda` `sha256:da035e88…`). Docker Engine smoke passed on GitHub
-  Actions (`docker-engine-smoke.yml`, re-run `50535082978` after the
-  optimized Dockerfile). Remote `main` is a divergent tree
+  runs the pulled `latest` digest `sha256:6d11e25f…` (final run `50539542833`,
+  commit `51e6c62`, 6m11s; `latest-cuda` `sha256:8a028776…`, `legacy-cuda`
+  `sha256:b868b37c…`). Docker Engine smoke passed on GitHub Actions
+  (`docker-engine-smoke.yml`, re-run `50539569559` after the final Dockerfile
+  and migration changes). Remote `main` is a divergent tree
   and was left untouched — see HANDOFF.md.)* Completed: rollback smoke test
   (Python boots on a Rust-migrated copy), upgrade/downgrade documentation,
   amd64-only release pipeline for all three image tags, login rate limiting,
