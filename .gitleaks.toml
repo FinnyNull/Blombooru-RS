@@ -1,0 +1,11 @@
+title = "Blombooru-RS gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test-only JWT fixture in src/auth.rs (signed with fake 'test-secret-key', exp 2000000000); never a real credential"
+regexTarget = "secret"
+regexes = [
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJhZG1pbiIsImV4cCI6MjAwMDAwMDAwMH0\.lBiFUjqoEa8vykGxV3QnE_fMTiqVo7dq8O8UnMAszjo''',
+]
