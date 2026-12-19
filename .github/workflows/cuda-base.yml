@@ -1,0 +1,51 @@
+name: CUDA runtime base images
+
+# Rebuilds and publishes the public runtime base images consumed by the
+# prebuilt CUDA targets in Dockerfile:
+#   ghcr.io/finnynull/blombooru-rs:cuda-base-latest  (linux/amd64)
+#   ghcr.io/finnynull/blombooru-rs:cuda-base-legacy  (linux/amd64)
+# Run this only when changing the pinned ONNX Runtime / cuDNN / CUDA library
+# versions in Dockerfile.cuda-base; normal app releases do not reinstall them.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cuda-base-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  base:
+    name: build and push ${{ matrix.tag }} (linux/amd64)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: cuda-base-latest
+            tag: cuda-base-latest
+          - target: cuda-base-legacy
+            tag: cuda-base-legacy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.cuda-base
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/finnynull/blombooru-rs:${{ matrix.tag }}
+          provenance: true

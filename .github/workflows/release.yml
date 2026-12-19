@@ -1,7 +1,8 @@
 name: Release
 
 # Builds and pushes all three Blombooru-RS images to GHCR from the shipped
-# Dockerfile (stages: final / cuda-latest / cuda-legacy; no build args):
+# Dockerfile (prebuilt targets: final-prebuilt / cuda-latest-prebuilt /
+# cuda-legacy-prebuilt; no build args):
 #   ghcr.io/finnynull/blombooru-rs:latest       linux/amd64 only
 #   ghcr.io/finnynull/blombooru-rs:latest-cuda  linux/amd64 only (NVIDIA wheels)
 #   ghcr.io/finnynull/blombooru-rs:legacy-cuda  linux/amd64 only (NVIDIA wheels)
@@ -9,6 +10,11 @@ name: Release
 # workflow_dispatch (publishes the floating latest / latest-cuda /
 # legacy-cuda tags only). Publishing uses the workflow GITHUB_TOKEN
 # (packages: write); no long-lived registry credentials are needed.
+#
+# The Rust binary is compiled once in build-binary and shared as an artifact.
+# The image jobs package it and push; CUDA targets start from the runtime base
+# images built by cuda-base.yml, so the multi-GB NVIDIA wheels are neither
+# reinstalled nor exported to a build cache on every release.
 
 on:
   push:
@@ -46,29 +52,57 @@ jobs:
           cp example.env .env
           docker compose config -q
 
+  build-binary:
+    name: build Rust binary (linux/amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build release binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: binary-export
+          platforms: linux/amd64
+          outputs: type=local,dest=dist
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: blombooru-rs
+          path: dist/blombooru-rs
+          if-no-files-found: error
+          retention-days: 1
+
   image:
     name: build and push ${{ matrix.image_tag }} (${{ matrix.platforms }})
-    needs: validate
+    needs: [validate, build-binary]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: final
+          - target: final-prebuilt
             platforms: linux/amd64
             image_tag: latest
             semver_suffix: ""
-          - target: cuda-latest
+          - target: cuda-latest-prebuilt
             platforms: linux/amd64
             image_tag: latest-cuda
             semver_suffix: "-cuda"
-          - target: cuda-legacy
+          - target: cuda-legacy-prebuilt
             platforms: linux/amd64
             image_tag: legacy-cuda
             semver_suffix: "-legacy-cuda"
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: blombooru-rs
+          path: dist
+      - name: Ensure binary is executable
+        run: chmod +x dist/blombooru-rs
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -95,6 +129,4 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: true

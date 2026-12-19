@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+
+# --- Source build (default `docker build .`) -------------------------------
 FROM rust:1-bookworm AS builder
 WORKDIR /build
 # dav1d-sys (image/avif-native): bookworm libdav1d-dev is older than required,
@@ -14,18 +16,17 @@ COPY migrations ./migrations
 ENV SYSTEM_DEPS_DAV1D_BUILD_INTERNAL=always
 RUN cargo build --release && cp target/release/blombooru-rs /blombooru-rs
 
-FROM python:3.12-slim AS cuda-libs-latest
-# `[cuda]` pulls the NVIDIA user-mode libs the CUDA EP links against
-# (cuda-runtime, cufft, curand, cublas, nvrtc); without them the EP shared
-# library fails to load and ORT silently falls back to CPU.
-RUN pip install --no-cache-dir --target /opt/cuda-libs \
-      'onnxruntime-gpu[cuda]==1.23.2' nvidia-cudnn-cu12==9.24.0.43
+# Used by the release workflow to compile once and share the binary with the
+# three image jobs.
+FROM scratch AS binary-export
+COPY --from=builder /blombooru-rs /blombooru-rs
 
-FROM python:3.12-slim AS cuda-libs-legacy
-RUN pip install --no-cache-dir --target /opt/cuda-libs \
-      'onnxruntime-gpu[cuda]==1.22.0' nvidia-cudnn-cu12==9.10.2.21
-
-FROM debian:bookworm-slim AS runtime
+# --- Prebuilt release targets ----------------------------------------------
+# release.yml downloads the compiled binary to dist/blombooru-rs before
+# building these targets. The CUDA targets start from the runtime base images
+# published by .github/workflows/cuda-base.yml so the multi-GB NVIDIA wheels
+# are not reinstalled on every release.
+FROM debian:bookworm-slim AS runtime-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -35,25 +36,34 @@ RUN useradd -m -u 1000 appuser \
       /app/data/custom_models /app/data/ai_tagger_jobs \
       /app/data/custom_backgrounds /app/data/custom_themes \
  && chown -R appuser:appuser /app
-COPY --from=builder /blombooru-rs /app/blombooru-rs
-COPY web /app/web
 WORKDIR /app
-USER appuser
 ENV BLOMBOORU_BASE_DIR=/app
 EXPOSE 8000
 CMD ["/app/blombooru-rs"]
 
+FROM runtime-base AS final-prebuilt
+COPY dist/blombooru-rs /app/blombooru-rs
+COPY web /app/web
+USER appuser
+
 # Recent CUDA runtime (onnxruntime-gpu 1.23.2 / cuDNN 9.24.0.43).
-# Tag: ghcr.io/finnynull/blombooru-rs:latest-cuda
-FROM runtime AS cuda-latest
-COPY --from=cuda-libs-latest /opt/cuda-libs /opt/cuda-libs
-ENV LD_LIBRARY_PATH=/opt/cuda-libs/onnxruntime/capi:/opt/cuda-libs/nvidia/cudnn/lib:/opt/cuda-libs/nvidia/cublas/lib:/opt/cuda-libs/nvidia/cuda_runtime/lib:/opt/cuda-libs/nvidia/cuda_nvrtc/lib:/opt/cuda-libs/nvidia/cufft/lib:/opt/cuda-libs/nvidia/curand/lib
+FROM ghcr.io/finnynull/blombooru-rs:cuda-base-latest AS cuda-latest-prebuilt
+USER root
+COPY dist/blombooru-rs /app/blombooru-rs
+COPY web /app/web
+USER appuser
 
 # Legacy CUDA runtime for older drivers/GPUs (onnxruntime-gpu 1.22.0 / cuDNN 9.10.2.21).
-# Tag: ghcr.io/finnynull/blombooru-rs:legacy-cuda
-FROM runtime AS cuda-legacy
-COPY --from=cuda-libs-legacy /opt/cuda-libs /opt/cuda-libs
-ENV LD_LIBRARY_PATH=/opt/cuda-libs/onnxruntime/capi:/opt/cuda-libs/nvidia/cudnn/lib:/opt/cuda-libs/nvidia/cublas/lib:/opt/cuda-libs/nvidia/cuda_runtime/lib:/opt/cuda-libs/nvidia/cuda_nvrtc/lib:/opt/cuda-libs/nvidia/cufft/lib:/opt/cuda-libs/nvidia/curand/lib
+FROM ghcr.io/finnynull/blombooru-rs:cuda-base-legacy AS cuda-legacy-prebuilt
+USER root
+COPY dist/blombooru-rs /app/blombooru-rs
+COPY web /app/web
+USER appuser
 
-# Default target (plain image) — keep last so `docker build .` builds this one.
-FROM runtime AS final
+# --- Default target (plain image, built from source) -----------------------
+# Keep last so plain `docker build .` builds this without needing dist/ or the
+# published CUDA runtime base images.
+FROM runtime-base AS final
+COPY --from=builder /blombooru-rs /app/blombooru-rs
+COPY web /app/web
+USER appuser
