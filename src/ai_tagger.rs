@@ -1409,7 +1409,8 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
                 .with_device_id(0)
                 .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
                 .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-                .build();
+                .build()
+                .error_on_failure();
             Ok((
                 vec![cuda, cpu(cpu_arena_enabled(true))],
                 "CUDAExecutionProvider".into(),
@@ -1422,7 +1423,8 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
                     .with_device_id(0)
                     .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-                    .build();
+                    .build()
+                    .error_on_failure();
                 Ok((
                     vec![cuda, cpu(cpu_arena_enabled(true))],
                     "CUDAExecutionProvider".into(),
@@ -1464,13 +1466,13 @@ fn build_session_with_providers(
         .map_err(|e| e.to_string())?
         // `ort` defaults new session options to auto EP selection
         // (`MaxEfficiency` -> prefer NPU). ORT 1.22 (the legacy-cuda image)
-        // crashes in that path when no NPU/EP devices are registered, and we
+        // crashes in that path when no EP devices are registered, and we
         // register every provider explicitly below. Disable auto-selection.
         .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
-        .unwrap_or_else(|e| e.recover());
+        .map_err(|e| e.to_string())?;
     let mut builder = builder
         .with_execution_providers(providers)
-        .unwrap_or_else(|e| e.recover())
+        .map_err(|e| e.to_string())?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
         .unwrap_or_else(|e| e.recover())
         // Upstream parity (Python `_get_session_options`): sequential
