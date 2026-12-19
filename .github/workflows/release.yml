@@ -42,7 +42,9 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci-validation-only
           REDIS_PASSWORD: ci-validation-only
-        run: docker compose config -q
+        run: |
+          cp example.env .env
+          docker compose config -q
 
   image:
     name: build and push ${{ matrix.image_tag }} (${{ matrix.platforms }})
