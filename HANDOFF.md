@@ -481,6 +481,14 @@ checks) → `cleanuptest.sh`.
   PostgreSQL automatically, and added the container port env; README
   appendix matches. Live `/healthz`, media API, admin login all verified
   after migration and after pulling the published image.
+- **Private mirror + secret scanning:** pushed to private repo
+  `FinnyNull/Blombooru-rs-private` (`main`). Added
+  `.github/workflows/gitleaks.yml` (push to `main`, PRs, manual dispatch;
+  pinned gitleaks 8.30.1; scans full git history with redacted output) and
+  `.gitleaks.toml` allowlisting only the test-only JWT fixture in
+  `src/auth.rs` (`test-secret-key`, exp 2000000000). Initial scan
+  `50541400315` flagged only that fixture; after the allowlist, run
+  `50541516161` scanned 20 commits (~5.46 MB) and reported **no leaks found**.
 - **Live admin password rotated** (stored outside repo at
   `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt`;
   login verified against the Quadlet live stack).

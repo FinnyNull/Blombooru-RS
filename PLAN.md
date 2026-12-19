@@ -17,7 +17,9 @@ amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda` published by
 final run `50539542833` (commit `51e6c62`, 6m11s); live migrated to Quadlet
 and pulled `latest` digest `sha256:6d11e25f…`; Docker Engine smoke re-run
 `50539569559` passed. Both CUDA images GPU-verified on the RTX 4060 box with
-actual GPU memory use and sub-second PixAI fp16 inference.
+actual GPU memory use and sub-second PixAI fp16 inference. Private mirror
+`FinnyNull/Blombooru-rs-private` has a gitleaks history scan workflow +
+allowlist for the test-only JWT fixture; run `50541516161` reports no leaks.
 
 ## Scope
 
