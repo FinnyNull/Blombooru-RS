@@ -12,11 +12,12 @@ implications/search, media relations, Danbooru compat, etc.) plus residual
 swarm fixes (range video, commit implications, embedded EXIF breadth, date
 bounds, AVIF stripped cache, P5 memory/checkpoints/download integrity).
 Public amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda`
-published by final run `50529281021` (commit `a49df2c`); live migrated to
-Quadlet and pulled new `latest` digest `sha256:840e9b0f…`; Docker Engine
-smoke passed. Both CUDA images GPU-verified on the RTX 4060 box with actual
-GPU memory use and sub-second PixAI fp16 inference (after adding the missing
-CUDA user-mode libs and fixing silent EP-registration fallback).
+published by optimized run `50533925144` (commit `fc59f39`, 5m57s total);
+live migrated to Quadlet and pulled new `latest` digest
+`sha256:322205fc…`; Docker Engine smoke re-run `50535082978` passed. Both
+CUDA images GPU-verified on the RTX 4060 box with actual GPU memory use and
+sub-second PixAI fp16 inference (after adding the missing CUDA user-mode
+libs and fixing silent EP-registration fallback).
 
 ## Scope
 
@@ -389,8 +390,11 @@ System panel:
   `FinnyNull/Blombooru-rs` repo) in `compose.yml`, `hwaccel.yml`, `quadlet/`,
   `README.md`, `Dockerfile`; amd64-only release workflow
   `.github/workflows/release.yml` (`latest`, `latest-cuda`, `legacy-cuda`, all
-  amd64-only; targets `final`/`cuda-latest`/`cuda-legacy`; semver tags on `v*`
-  pushes — running/published via branch dispatch);
+  amd64-only; `build-binary` compiles once, `final-prebuilt` /
+  `cuda-latest-prebuilt` / `cuda-legacy-prebuilt` push images; CUDA runtime
+  bases built separately by `.github/workflows/cuda-base.yml` from
+  `Dockerfile.cuda-base`; no GHA cache export/QEMU; semver tags on `v*`
+  pushes - running/published via branch dispatch);
   rollback smoke test `scripts/rollback-smoke.sh` **run on the test box**:
   upstream Python `ghcr.io/mrblomblo/blombooru:latest` booted on a copy of
   the Rust-migrated test library (`GET /` 200,
@@ -409,10 +413,11 @@ System panel:
   `storage-port` pushed on `FinnyNull/Blombooru-rs`; amd64-only tags
   `latest`, `latest-cuda`, `legacy-cuda` published public to
   `ghcr.io/finnynull/blombooru-rs` and anonymously pullable; live Quadlet
-  runs the pulled `latest` digest `sha256:840e9b0f…` (release run `50529281021`,
-  commit `a49df2c`; `latest-cuda` `sha256:c3433033…`, `legacy-cuda`
-  `sha256:93647e19…`). Docker Engine smoke passed on GitHub
-  Actions (`docker-engine-smoke.yml`). Remote `main` is a divergent tree
+  runs the pulled `latest` digest `sha256:322205fc…` (optimized release run
+  `50533925144`, commit `fc59f39`, 5m57s; `latest-cuda` `sha256:3ee3522f…`,
+  `legacy-cuda` `sha256:da035e88…`). Docker Engine smoke passed on GitHub
+  Actions (`docker-engine-smoke.yml`, re-run `50535082978` after the
+  optimized Dockerfile). Remote `main` is a divergent tree
   and was left untouched — see HANDOFF.md.)* Completed: rollback smoke test
   (Python boots on a Rust-migrated copy), upgrade/downgrade documentation,
   amd64-only release pipeline for all three image tags, login rate limiting,

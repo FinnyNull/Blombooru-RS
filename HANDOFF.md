@@ -62,8 +62,8 @@ restarts. Continue until the feature set is complete (see Remaining).
   (left intact as backup); `settings.json` `database.host`/`redis.host` were
   updated to `blombooru-db`/`blombooru-redis` for Quadlet DNS (pre-Quadlet
   settings backup at `~/blombooru-settings-pre-quadlet.json`). Web pulls the
-  published `ghcr.io/finnynull/blombooru-rs:latest` (image `f36c9d5c…`,
-  digest `sha256:840e9b0f541dcfcff88b9d0adc975858c617474e00927375f91220c9006f8eb8`);
+  published `ghcr.io/finnynull/blombooru-rs:latest` (image `862132b0…`,
+  digest `sha256:322205fcdc278cfb1e2f652a66ae3f6d1b87a656ca62e326f08647216f1a11df`);
   unit also sets `Environment=UVICORN_PORT=8000`.
   Update/deploy live with `systemctl --user restart blombooru-web.service`
   after pulling; old temp `buildweb.sh`/manual stack scripts no longer apply.
@@ -129,13 +129,16 @@ checks) → `cleanuptest.sh`.
   --all-targets` clean, `cargo fmt --check` clean** (includes `ai_metadata`,
   `sidecar_parsers`, AI tagger, AVIF sniffing, login rate limiter, all new
   endpoint modules, range parsing/serving, residual fixes). Endpoint/range
-  E2E passed on a throwaway test copy and was cleaned. Final amd64-only
-  release run `50529281021` (branch `storage-port`, commit `a49df2c`)
-  succeeded: `latest` digest `sha256:840e9b0f...`, `latest-cuda` digest
-  `sha256:c3433033...`, `legacy-cuda` digest `sha256:93647e19...`. Live was
-  pulled to the new `latest` and smoke-tested; both CUDA images were
+  E2E passed on a throwaway test copy and was cleaned. Final optimized
+  amd64-only release run `50533925144` (branch `storage-port`, commit
+  `fc59f39`) succeeded in **5m57s** (previous run `50529281021` took 14m11s):
+  `latest` digest `sha256:322205fc…`, `latest-cuda` digest
+  `sha256:3ee3522f…`, `legacy-cuda` digest `sha256:da035e88…`. Live was
+  pulled to the new `latest` and smoke-tested (11/11); both CUDA images were
   GPU-verified on the box (actual GPU memory `38 -> 3144 MiB`, PixAI fp16
-  test `0.59 s` latest / `0.75 s` legacy, predict 200; vs `~26.9 s` CPU).
+  test `0.53 s` latest / `0.84 s` legacy, predict 200). Docker Engine smoke
+  (`docker-engine-smoke.yml` run `50535082978`, source-build default target)
+  passed in 4m04s.
 
 ### Sidecar/AI metadata slice (P3 remainder) — done, verified on test copy + live
 
@@ -229,11 +232,21 @@ checks) → `cleanuptest.sh`.
   token not printed), and the remote repo is the divergent tree noted
   above. The new workflow's `GITHUB_TOKEN` (`packages: write`) can publish
   once this tree is the canonical repo content and a release runs.
-- **Release pipeline:** `.github/workflows/release.yml` — `validate` job
-  (placeholder grep + `docker compose config`) then matrix build/push of
-  `latest` (`final`, amd64 only), `latest-cuda` (`cuda-latest`, amd64),
-  `legacy-cuda` (`cuda-legacy`, amd64) to GHCR with metadata/semver tags.
-  YAML parsed/validated on the box (python3+yaml); **not yet run on GitHub**.
+- **Release pipeline (optimized):** `.github/workflows/release.yml` -
+  `validate` (placeholder grep + `docker compose config`), `build-binary`
+  (compiles the Rust binary once from Dockerfile target `binary-export`,
+  uploads artifact), then parallel image jobs (`final-prebuilt`,
+  `cuda-latest-prebuilt`, `cuda-legacy-prebuilt`) pushing `latest` /
+  `latest-cuda` / `legacy-cuda` (all amd64 only) with metadata/semver tags.
+  CUDA targets start from public runtime base images built/pushed by
+  `.github/workflows/cuda-base.yml` from `Dockerfile.cuda-base`
+  (`ghcr.io/finnynull/blombooru-rs:cuda-base-latest` / `:cuda-base-legacy`,
+  which install `onnxruntime-gpu[cuda]` + cuDNN once). Re-run the base
+  workflow only when pinned ORT/cuDNN/CUDA versions change (`cuda-base.yml`
+  has `workflow_dispatch` + push path triggers on `storage-port`). No
+  `cache-to: type=gha,mode=max` (that exported multi-GB CUDA layers every
+  release and cost 5-7+ min per CUDA job) and no QEMU setup. Default
+  `docker build .` still builds from source via the `final` stage.
 - **Upgrade/downgrade docs:** `README.md` gained "Images and tags" and
   "Upgrading, downgrading, and rolling back" (Compose + Quadlet, never
   `-v`, web-image-only swap, Python↔Rust both ways, additive migrations,
@@ -371,11 +384,30 @@ checks) → `cleanuptest.sh`.
   and published **linux/amd64-only** tags `latest`, `latest-cuda`,
   `legacy-cuda` to public `ghcr.io/finnynull/blombooru-rs` (anonymous pull
   verified; live pulled `latest` and restarted under Quadlet). Arm64 was
-  explicitly cancelled/removed from the release. Final run `50529281021`
+  explicitly cancelled/removed from the release. Release run `50529281021`
   republished all three amd64 tags from commit `a49df2c` (CUDA user-mode
-  libs + fail-loud GPU registration fix); live now runs `latest` digest
-  `sha256:840e9b0f…` with smoke/live login/media/new-endpoint checks green,
-  and both CUDA tags passed actual-GPU verification on the RTX 4060 box.
+  libs + fail-loud GPU registration fix). Final optimized run `50533925144`
+  (commit `fc59f39`) rebuilt all three tags in **5m57s** using a shared
+  binary artifact and CUDA runtime base images; CUDA base images were
+  published by run `50533538023` (`cuda-base-latest` 3m22s,
+  `cuda-base-legacy` 3m09s). Image digests from `50533925144`: `latest`
+  `sha256:322205fcdc278cfb1e2f652a66ae3f6d1b87a656ca62e326f08647216f1a11df`,
+  `latest-cuda` `sha256:3ee3522f8de7714aed12056837550d1ad56a4d24580caecc6b2008d2fe75fbda`,
+  `legacy-cuda` `sha256:da035e88102288d0bb56a7a5534f25059ee8dd4ab5eaf03259d1af0279f08edf`.
+  Live now runs the new `latest` with smoke/live login/media/new-endpoint
+  checks green (11/11), both CUDA tags passed actual-GPU verification on the
+  RTX 4060 box, and Docker Engine source-build smoke run `50535082978`
+  passed in 4m04s.
+- **Why the old release took 14m11s (fixed):** run `50529281021` spent
+  84s / 438s / 336s in `cache-to: type=gha,mode=max` for latest /
+  latest-cuda / legacy-cuda (CUDA cache export wrote multi-GB layers and
+  ran 5-7 min after the image push had already finished), plus separate
+  full Rust builds (~191-270s) and CUDA pip installs (~60-91s) in all three
+  jobs. New run `50533925144` timing: validate 6s, build-binary 4m22s
+  (234s compile), image jobs latest 1m16s / latest-cuda 1m14s /
+  legacy-cuda 1m14s (pushes 51-56s) in parallel. Current bottleneck is the
+  single Rust release compile (deps + dav1d built from source); building a
+  dependency cache layer/sccache is the next possible improvement if needed.
 - **Live Quadlet migration done:** shipped units copied to
   `~/.config/containers/systemd/` (web `PublishPort=18080:8000`, preserved
   URL); named volumes `blombooru-{pgdata,media,data,redisdata}` populated
@@ -435,6 +467,12 @@ checks) → `cleanuptest.sh`.
   `hwaccel.yml` is therefore a reservation-only fragment; the Docker GPU
   path edits `web.image` to `:latest-cuda`/`:legacy-cuda` and uncomments the
   `extends:` block (do not rely on a parent `image:` overriding the child).
+- CUDA release images now start from published runtime bases
+  (`ghcr.io/finnynull/blombooru-rs:cuda-base-latest` / `:cuda-base-legacy`)
+  built from `Dockerfile.cuda-base`. If you change the pinned ORT/cuDNN/CUDA
+  versions there, rebuild/push those bases first (push to `storage-port`
+  triggers `cuda-base.yml` by path, or dispatch it once on the default
+  branch); `release.yml` only adds the prebuilt binary and web assets.
 - CUDA images: `onnxruntime-gpu` alone is NOT enough; install
   `onnxruntime-gpu[cuda]` (or the runtime/cufft/curand libs) or the EP
   shared library fails to load. Verify actual GPU use (e.g. `nvidia-smi`
