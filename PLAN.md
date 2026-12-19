@@ -384,13 +384,16 @@ System panel:
   parsing, 429 + remaining-attempts 401 details; E2E verified on test copy);
   **AVIF decoding enabled on Linux** (`avif-native`; builder builds dav1d
   statically; `sniff_type` recognizes `ftyp avif/avis` before mp4; E2E:
-  64×48 decode, phash, thumbnail). Publishing still pending:
-  local `gh` token lacks `packages` scope, and the remote
-  `FinnyNull/Blombooru-rs` repo currently holds a divergent
-  Containerfile-based tree — see HANDOFF.md.)* Rollback smoke test (Python
-  boots on a Rust-migrated copy), upgrade/downgrade documentation,
-  rate-limiting edge cases, range-request video, multi-arch release
-  pipeline for all three image tags.
+  64×48 decode, phash, thumbnail). Publishing **done**: branch
+  `storage-port` pushed on `FinnyNull/Blombooru-rs`; amd64-only tags
+  `latest`, `latest-cuda`, `legacy-cuda` published public to
+  `ghcr.io/finnynull/blombooru-rs` and anonymously pullable; live Quadlet
+  runs the pulled `latest` digest. Docker Engine smoke passed on GitHub
+  Actions (`docker-engine-smoke.yml`). Remote `main` is a divergent tree
+  and was left untouched — see HANDOFF.md.)* Completed: rollback smoke test
+  (Python boots on a Rust-migrated copy), upgrade/downgrade documentation,
+  amd64-only release pipeline for all three image tags, login rate limiting,
+  AVIF decoding, live Quadlet migration, Docker Engine smoke.
 
 ## 8. Verification strategy
 

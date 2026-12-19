@@ -43,16 +43,24 @@ restarts. Continue until the feature set is complete (see Remaining).
   chat this session — stored for tooling at
   `C:\Users\Finny\AppData\Local\Temp\opencode\ssh_secret.txt`, do not commit it)
 - Podman 6.2.1 (rootless; subuid range starts 589824), cargo 1.100.1,
-  linger enabled. **No Docker on the box** — Docker path is verified via
-  Podman-built OCI images only.
-- Live stack (manual `podman run`, network `blombooru-rs-live`):
-  containers `db` (postgres:17), `redis` (redis:7-alpine), `blombooru-web`
-  (image `localhost/blombooru-rs:test`; live :18080 serves the new image
-  `b12ab22e…`), published `18080->8000`, bind mounts
-  `/mnt/media/selfhost/blombooru/{pgdata,media,data,redisdata}` with
-  `--security-opt label=disable`. **Never use `:Z` on bind-mounted pgdata**
-  (SELinux relabel collision broke Postgres once: symptom
-  `could not open file "global/pg_filenode.map": Permission denied`).
+  linger enabled. **No Docker on the box** — Docker Engine path verified on a
+  GitHub Actions Ubuntu runner (`.github/workflows/docker-engine-smoke.yml`:
+  Docker build + fresh `docker compose up`, health endpoint + admin login).
+- Live stack (Podman **Quadlet** user services installed from `quadlet/`):
+  `blombooru-db.service`, `blombooru-web.service`, `blombooru-redis.service`
+  (redis has no `[Install]`; started manually), containers `blombooru-db`,
+  `blombooru-web`, `blombooru-redis`, network `blombooru`, named volumes
+  `blombooru-{pgdata,media,data,redisdata}`, env file `~/blombooru/.env`
+  (600), units in `~/.config/containers/systemd/` with web `PublishPort`
+  changed to `18080:8000` (URL preserved). Data was copied from the old
+  `/mnt/media/selfhost/blombooru/{pgdata,media,data,redisdata}` bind mounts
+  (left intact as backup); `settings.json` `database.host`/`redis.host` were
+  updated to `blombooru-db`/`blombooru-redis` for Quadlet DNS (pre-Quadlet
+  settings backup at `~/blombooru-settings-pre-quadlet.json`). Web pulls the
+  published `ghcr.io/finnynull/blombooru-rs:latest` (image `18ed25fb…`,
+  digest `sha256:f4f1c622…`); unit also sets `Environment=UVICORN_PORT=8000`.
+  Update/deploy live with `systemctl --user restart blombooru-web.service`
+  after pulling; old temp `buildweb.sh`/manual stack scripts no longer apply.
 - Live URLs: `http://192.168.1.13:18080` (UI), `/healthz`,
   `/api/media/?limit=1` → total 16 media, 128,784 tags.
 - Live admin: username `admin`; password rotated during the final session and
@@ -270,36 +278,49 @@ checks) → `cleanuptest.sh`.
   dates, name-aware implications, defaults, truthiness, XMP hardening);
   embedded-metadata E2E + sidecar e2e passed.
 
-## Remaining after this slice
+## Completed deployment / ops (final)
 
-- **Publish GHCR images (blocked):** images are **not yet published**.
-  Local `gh` token lacks `packages:write`; remote `FinnyNull/Blombooru-rs`
-  has a divergent, distinct Rust codebase (v0.1.34, different deps/tree)
-  sharing the same package name, so pushing this tree could overwrite it.
-  The release workflow (`.github/workflows/release.yml`, `packages:write`
-  via `GITHUB_TOKEN`) never ran on GitHub, so multi-arch publish is
-  unverified. Decide canonical repo/package before publishing.
-- **Docker Engine verification still not done** (Podman-only box); verified
-  via Podman-built OCI images + host binary only.
-- **Optional Quadlet install on the live box — not done:** shipped units
-  use named volumes, so installing them requires migrating the live bind
-  mounts to named volumes (or writing a custom bind unit); needs user
-  confirmation before touching live data paths.
-- **Optional Quadlet install on the live box - not done:** shipped units
-  use named volumes, so installing them requires migrating the live bind
-  mounts to named volumes (or writing a custom bind unit); did not touch
-  live data paths.
+- **Multi-arch / release publication:** pushed this tree to branch
+  `storage-port` of `FinnyNull/Blombooru-rs` (remote `main` is a divergent
+  codebase and was left untouched). `docker-engine-smoke.yml` passed on a
+  GitHub Ubuntu runner (Docker Engine build + fresh `docker compose up`,
+  `/healthz` 200, admin login 200). Release run `50522733723` **succeeded**
+  and published **linux/amd64-only** tags `latest`, `latest-cuda`,
+  `legacy-cuda` to public `ghcr.io/finnynull/blombooru-rs` (anonymous pull
+  verified; live pulled `latest` digest `sha256:f4f1c622…` and restarted
+  under Quadlet). Arm64 was explicitly cancelled/removed from the release.
+- **Live Quadlet migration done:** shipped units copied to
+  `~/.config/containers/systemd/` (web `PublishPort=18080:8000`, preserved
+  URL); named volumes `blombooru-{pgdata,media,data,redisdata}` populated
+  from the old bind mounts with ownership preserved (`tar` copy; old bind
+  paths retained as backup); `~/blombooru/.env` (600) built from old DB env;
+  live settings DNS patched to `blombooru-db`/`blombooru-redis`; services
+  `blombooru-db/web` active and symlinked in `default.target.wants`; redis
+  started manually per shipped unit design. Fixed shipped web unit bug
+  (`After` belongs in `[Unit]`, not `[Container]`) and added the container
+  port env; README appendix matches. Live `/healthz`, media API, admin
+  login all verified after migration and after pulling the published image.
+- **Live admin password rotated** (stored outside repo at
+  `C:\Users\Finny\AppData\Local\Temp\opencode\live_admin_password.txt`;
+  login verified against the Quadlet live stack).
 - **`~/blombooru-test-root` removed** after final verification; recreate via
   the box test scripts if a throwaway test copy is needed again.
+
+## Remaining after this slice
+
 - **P5 residuals:** repeated large PixAI inferences can OOM on the 14 GB
   box; job frame checkpoints/predict-stream hires progress simplified;
   download hashes not verified; lenient filename model scan kept.
 - **Parity residuals:** commit-time implication expansion ID-only for
   pattern-only implications (preview `pre_implied` carries names); JPEG
   Extended XMP/AVIF/JXL/GIF embedded EXIF not covered; `parse_ts`
-  explicit/unbounded (bounds in `resolve_date`).
+  explicit/unbounded (bounds in `resolve_date`); AVIF stripped-cache path
+  re-encodes via default PNG arm (extension/mime mismatch quirk).
 - **Range-request video** only code-inspected (`serve_with_range`), not
   live-tested.
+- **Remote `main` branch:** canonical repo decision still open (work is on
+  `storage-port`; images publish from that branch workflow).
+- **Arm64 images:** not built or published (explicit user instruction).
 - Known correct 404: `/api/admin/custom-background/file` on live (settings
   reference a PNG not present in `data/custom_backgrounds/`).
 
