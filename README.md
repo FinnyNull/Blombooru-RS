@@ -472,9 +472,14 @@ Image=ghcr.io/finnynull/blombooru-rs:latest
 ContainerName=blombooru-web
 Network=blombooru.network
 EnvironmentFile=%h/blombooru/.env
+# Keep the in-container app port fixed at 8000; customize the host side via
+# PublishPort only (APP_PORT in .env is for Docker Compose).
+Environment=UVICORN_PORT=8000
 PublishPort=8000:8000
 Volume=blombooru-data.volume:/app/data
 Volume=blombooru-media.volume:/app/media
+
+[Unit]
 After=blombooru-db.service
 
 [Service]

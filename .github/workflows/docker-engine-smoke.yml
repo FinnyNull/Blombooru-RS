@@ -6,8 +6,6 @@ name: Docker Engine smoke
 # answers and the onboarding admin login works, then tears everything down.
 on:
   workflow_dispatch:
-  push:
-    branches: [storage-port]
 
 permissions:
   contents: read
