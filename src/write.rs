@@ -12,11 +12,17 @@ use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Explicit PATCH custom_date parse (upstream `crud.py` →
+/// `parse_explicit_custom_date`): broad formats, no candidate bounds.
+fn parse_write_custom_date(s: &str) -> Option<DateTime<Utc>> {
+    crate::sidecar_parsers::parse_explicit_datetime_str(s.trim())
+}
 
 fn err(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
@@ -812,15 +818,10 @@ pub async fn patch_media(
         let parsed: Option<DateTime<Utc>> = match payload.get("custom_date") {
             Some(Value::Null) => Some(existing.uploaded_at),
             Some(Value::String(s)) if s.trim().is_empty() => Some(existing.uploaded_at),
-            Some(Value::String(s)) => {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(s.as_str()) {
-                    Some(dt.with_timezone(&Utc))
-                } else if let Ok(d) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
-                    d.and_hms_opt(0, 0, 0).map(|nd| Utc.from_utc_datetime(&nd))
-                } else {
-                    None
-                }
-            }
+            // Explicit user custom_date (upstream crud.py): broad format
+            // coverage without automatic-detection bounds, via the shared
+            // explicit parser. Zero/partial dates are rejected there.
+            Some(Value::String(s)) => parse_write_custom_date(s),
             _ => None,
         };
         match parsed {
@@ -964,4 +965,20 @@ pub async fn delete_media(
     recount_tags(&pool, &tag_ids).await;
     invalidate_all(&state).await;
     Json(json!({"message": "Media deleted successfully"})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_custom_date_explicit_semantics() {
+        // Explicit picks keep upstream parse_explicit_custom_date
+        // semantics: vintage/future years pass, zero dates do not.
+        assert!(parse_write_custom_date("2024-01-15 12:30:45").is_some());
+        assert!(parse_write_custom_date("1890-05-01").is_some());
+        assert!(parse_write_custom_date("2090-01-01").is_some());
+        assert!(parse_write_custom_date("0000-00-00 00:00:00").is_none());
+        assert!(parse_write_custom_date("not-a-date").is_none());
+    }
 }

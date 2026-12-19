@@ -181,8 +181,10 @@ async fn process_replacement(
 /// Earliest embedded image date (upstream `extract_image_embedded_dates`):
 /// EXIF DateTimeOriginal/DateTimeDigitized/DateTime with companion
 /// timezone offsets (any container: JPEG APP1, PNG eXIf, WebP EXIF,
-/// bare TIFF), plus embedded XMP created/modified dates (PNG text chunk,
-/// JPEG APP1 XMP, WebP `XMP ` chunk). Bounds apply via candidate parsing.
+/// bare TIFF, AVIF/HEIF Exif items, JPEG XL Exif boxes), plus embedded
+/// XMP created/modified dates (PNG text chunk, JPEG APP1 main/Extended
+/// XMP, WebP `XMP ` chunk, AVIF/JXL metadata, GIF XMP application
+/// extension). Bounds apply via candidate parsing.
 fn extract_image_embedded_date(path: &Path) -> Option<DateTime<Utc>> {
     let mut candidates: Vec<DateTime<Utc>> = Vec::new();
     let tags = crate::batch_share::embedded_exif_tags(path);
@@ -196,6 +198,14 @@ fn extract_image_embedded_date(path: &Path) -> Option<DateTime<Utc>> {
         }
     }
     candidates.into_iter().min()
+}
+
+/// Bounded parse for automatic container dates (upstream
+/// `extract_video_container_date` feeds `creation_time` through
+/// `parse_candidate_datetime`): rejects pre-1970, the 1970 and 1904
+/// epoch zeros, and dates more than 24h in the future.
+fn parse_container_date(s: &str) -> Option<DateTime<Utc>> {
+    crate::uploads::parse_candidate_ts(s)
 }
 
 pub(crate) async fn extract_embedded_date(path: &Path) -> Option<DateTime<Utc>> {
@@ -217,7 +227,7 @@ pub(crate) async fn extract_embedded_date(path: &Path) -> Option<DateTime<Utc>> 
                     .and_then(|t| t.get("creation_time"))
                     .and_then(Value::as_str)
                 {
-                    return crate::uploads::parse_ts(ct);
+                    return parse_container_date(ct);
                 }
             }
         }
@@ -1205,6 +1215,17 @@ mod tests {
         assert!(parse_explicit_date("2024").is_none());
     }
 
+    #[test]
+    fn container_date_bounds() {
+        // Automatic container picks are bounded like upstream
+        // parse_candidate_datetime (ffprobe creation_time included).
+        assert!(parse_container_date("2024-05-18T10:14:22.000000Z").is_some());
+        assert!(parse_container_date("1904-01-01T00:00:00Z").is_none());
+        assert!(parse_container_date("1970-01-01T00:00:00Z").is_none());
+        assert!(parse_container_date("1969-12-31T23:59:59Z").is_none());
+        assert!(parse_container_date("2099-01-01T00:00:00Z").is_none());
+    }
+
     fn make_tiff_le(entries: &[(u16, u16, &[u8])]) -> Vec<u8> {
         let n = entries.len();
         let mut data_off = 8 + 2 + n * 12 + 4;
@@ -1314,5 +1335,49 @@ mod tests {
             .await
             .expect("jpeg xmp date");
         assert_eq!(dt2.to_rfc3339(), "2020-01-01T10:00:00+00:00");
+    }
+
+    #[tokio::test]
+    async fn embedded_date_jxl_box_and_gif_xmp() {
+        fn jxl_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        }
+        // JPEG XL `xml ` box with photoshop:DateCreated.
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="2021-06-15T08:30:00Z"/></rdf:RDF></x:xmpmeta>"#;
+        let mut jxl: Vec<u8> = Vec::new();
+        jxl.extend_from_slice(&12u32.to_be_bytes());
+        jxl.extend_from_slice(b"JXL ");
+        jxl.extend_from_slice(b"\x0d\x0a\x87\x0a");
+        jxl.extend(jxl_box(b"xml ", xml.as_bytes()));
+        let jxl_path = tmp_bytes("photo.jxl", &jxl);
+        let dt = extract_embedded_date(&jxl_path)
+            .await
+            .expect("jxl xmp date");
+        assert_eq!(dt.to_rfc3339(), "2021-06-15T08:30:00+00:00");
+
+        // GIF XMP application extension with xmp:CreateDate.
+        let gif_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreateDate="2022-03-04T05:06:07Z"/></rdf:RDF></x:xmpmeta>"#;
+        let mut gif: Vec<u8> = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0xFF, 11]);
+        gif.extend_from_slice(b"XMP Data");
+        gif.extend_from_slice(b"XMP");
+        let half = gif_xml.len() / 2;
+        gif.push(half as u8);
+        gif.extend_from_slice(&gif_xml.as_bytes()[..half]);
+        gif.push((gif_xml.len() - half) as u8);
+        gif.extend_from_slice(&gif_xml.as_bytes()[half..]);
+        gif.push(0);
+        gif.push(0x3B);
+        let gif_path = tmp_bytes("photo.gif", &gif);
+        let dt2 = extract_embedded_date(&gif_path)
+            .await
+            .expect("gif xmp date");
+        assert_eq!(dt2.to_rfc3339(), "2022-03-04T05:06:07+00:00");
     }
 }

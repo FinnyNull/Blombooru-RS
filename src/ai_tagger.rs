@@ -14,12 +14,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -1335,13 +1336,60 @@ fn cuda_device_visible() -> bool {
     }
 }
 
+/// Whether the CPU memory arena should be enabled. The arena greatly speeds
+/// up repeated CPU inference but its blocks are retained for the life of the
+/// session, inflating RSS on memory-constrained hosts. On the CUDA path the
+/// CPU arena only serves fallback/IO ops, so it defaults off there;
+/// `BLOMBOORU_WD_TAGGER_CPU_ARENA=1|0` overrides either way.
+fn cpu_arena_enabled(cuda_primary: bool) -> bool {
+    match std::env::var("BLOMBOORU_WD_TAGGER_CPU_ARENA")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => !cuda_primary,
+    }
+}
+
+/// Pure thread-count clamp (testable without touching the process env):
+/// explicit value wins, otherwise all cores up to a cap of 8 so a many-core
+/// host does not spawn dozens of ORT threads with per-thread buffers.
+fn ort_intra_threads(parallelism: usize, env_val: Option<&str>) -> usize {
+    if let Some(v) = env_val {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n >= 1 {
+                return n.min(64);
+            }
+        }
+    }
+    parallelism.clamp(1, 8)
+}
+
+fn ort_threads() -> usize {
+    let p = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    ort_intra_threads(
+        p,
+        std::env::var("BLOMBOORU_WD_TAGGER_THREADS").ok().as_deref(),
+    )
+}
+
 /// Resolves execution providers honoring BLOMBOORU_WD_TAGGER_DEVICE.
 /// `cuda` with no CUDA provider is a hard error (fail loud, no fallback).
-fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, String), String> {
+/// The boolean is whether CUDA is the primary provider.
+fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, String, bool), String> {
     use ort::ep::ArenaExtendStrategy;
-    let cpu = || ort::ep::CPU::default().with_arena_allocator(true).build();
+    let cpu = |arena: bool| ort::ep::CPU::default().with_arena_allocator(arena).build();
     match device_pref() {
-        DevicePref::Cpu => Ok((vec![cpu()], "CPUExecutionProvider".into())),
+        DevicePref::Cpu => Ok((
+            vec![cpu(cpu_arena_enabled(false))],
+            "CPUExecutionProvider".into(),
+            false,
+        )),
         DevicePref::Cuda => {
             if !cuda_provider_available() {
                 return Err(
@@ -1362,7 +1410,11 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
                 .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
                 .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                 .build();
-            Ok((vec![cuda, cpu()], "CUDAExecutionProvider".into()))
+            Ok((
+                vec![cuda, cpu(cpu_arena_enabled(true))],
+                "CUDAExecutionProvider".into(),
+                true,
+            ))
         }
         DevicePref::Auto => {
             if cuda_provider_available() && cuda_device_visible() {
@@ -1371,9 +1423,17 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
                     .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                     .build();
-                Ok((vec![cuda, cpu()], "CUDAExecutionProvider".into()))
+                Ok((
+                    vec![cuda, cpu(cpu_arena_enabled(true))],
+                    "CUDAExecutionProvider".into(),
+                    true,
+                ))
             } else {
-                Ok((vec![cpu()], "CPUExecutionProvider".into()))
+                Ok((
+                    vec![cpu(cpu_arena_enabled(false))],
+                    "CPUExecutionProvider".into(),
+                    false,
+                ))
             }
         }
     }
@@ -1381,10 +1441,13 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
 
 fn build_session(model_path: &Path, cpu_only: bool) -> Result<ort::session::Session, String> {
     let env = ort_env()?;
-    let (providers, _name) = if cpu_only {
+    let (providers, _name, _cuda) = if cpu_only {
         (
-            vec![ort::ep::CPU::default().with_arena_allocator(true).build()],
+            vec![ort::ep::CPU::default()
+                .with_arena_allocator(cpu_arena_enabled(false))
+                .build()],
             "CPUExecutionProvider".to_string(),
+            false,
         )
     } else {
         resolve_providers()?
@@ -1402,14 +1465,22 @@ fn build_session_with_providers(
         .with_execution_providers(providers)
         .unwrap_or_else(|e| e.recover())
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
+        .unwrap_or_else(|e| e.recover())
+        // Upstream parity (Python `_get_session_options`): sequential
+        // execution + memory pattern. The memory pattern lets ORT pre-plan
+        // buffer reuse instead of allocating fresh arenas per run, and
+        // sequential execution keeps a single inference stream (our
+        // inference lock already serializes runs, so parallel graph
+        // execution would only multiply live buffers).
+        .with_memory_pattern(true)
+        .unwrap_or_else(|e| e.recover())
+        .with_parallel_execution(false)
         .unwrap_or_else(|e| e.recover());
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let threads = ort_threads();
     builder = builder
         .with_intra_threads(threads)
         .unwrap_or_else(|e| e.recover())
-        .with_inter_threads((threads / 2).max(1))
+        .with_inter_threads(1)
         .unwrap_or_else(|e| e.recover());
     builder
         .commit_from_file(model_path)
@@ -1504,26 +1575,54 @@ fn hf_repo_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
     models_dir.join(format!("models--{}", repo_id.replace('/', "--")))
 }
 
+fn non_empty_file(p: &Path) -> bool {
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
 pub fn find_repo_file(models_dir: &Path, repo_id: &str, filename: &str) -> Option<PathBuf> {
     let repo_dir = hf_repo_dir(models_dir, repo_id);
     let snapshots = repo_dir.join("snapshots");
+    // HF cache layout: snapshots/<commit>/<file>. Prefer the snapshot named
+    // by refs/main when present so a stale older snapshot does not win by
+    // directory-iteration order.
+    let preferred = std::fs::read_to_string(repo_dir.join("refs").join("main"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(sha) = preferred.as_deref() {
+        let cand = snapshots.join(sha).join(filename);
+        if non_empty_file(&cand) {
+            return Some(cand);
+        }
+    }
     if let Ok(rd) = std::fs::read_dir(&snapshots) {
-        let found = rd
+        let mut dirs: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path().join(filename))
-            .find(|p| p.exists());
-        if let Some(p) = found {
+            .filter(|p| non_empty_file(p))
+            .collect();
+        // Deterministic choice when several snapshots carry the file.
+        dirs.sort();
+        if let Some(p) = dirs.into_iter().next() {
             return Some(p);
         }
     }
-    // Direct layouts tolerated for manually staged models.
+    // Repo-scoped direct layouts tolerated for manually staged models:
+    //   data/models/models--<owner>--<repo>/<file>   (hf_repo_dir)
+    //   data/models/<owner>--<repo>/<file>
+    // The bare `data/models/<file>` layout is deliberately NOT accepted:
+    // a shared `model.onnx` at the models root cannot be attributed to any
+    // one model and previously made every built-in model report itself
+    // downloaded. Upstream (try_to_load_from_cache) likewise only accepts
+    // the HF cache layout.
     [
         repo_dir.join(filename),
         models_dir.join(repo_id.replace('/', "--")).join(filename),
-        models_dir.join(filename),
     ]
     .into_iter()
-    .find(|cand| cand.exists())
+    .find(|cand| non_empty_file(cand))
 }
 
 pub fn repo_downloaded(models_dir: &Path, repo_id: &str) -> bool {
@@ -1732,11 +1831,36 @@ pub struct LoadedModel {
     pub session: ort::session::Session,
     pub meta: SessionMeta,
     pub tags: TagData,
+    /// Adaptive batch size (upstream `_dynamic_batch_size`): starts at 1,
+    /// grows on success, backs off after an OOM.
+    pub dynamic_batch_size: i64,
+    pub oom_encountered: bool,
+}
+
+pub struct ServiceInner {
+    loaded: Mutex<Option<LoadedModel>>,
+    downloads: Mutex<HashMap<String, Arc<DownloadTask>>>,
+    /// Serializes whole local-inference pipelines (sample + prepare + run).
+    /// Holding it only around `session.run` still lets concurrent requests
+    /// pile up decoded images and prepared f32 tensors before queueing on
+    /// the run itself, which is how repeated large-model inference blew up
+    /// RSS on small hosts.
+    inference_lock: Mutex<()>,
+    /// Serializes model (re)loads so two concurrent loads cannot each build
+    /// a session and double the peak footprint.
+    load_lock: Mutex<()>,
+    last_used: Mutex<Instant>,
 }
 
 pub struct TaggerService {
-    loaded: Mutex<Option<LoadedModel>>,
-    downloads: Mutex<HashMap<String, Arc<DownloadTask>>>,
+    inner: Arc<ServiceInner>,
+}
+
+impl std::ops::Deref for TaggerService {
+    type Target = ServiceInner;
+    fn deref(&self) -> &ServiceInner {
+        &self.inner
+    }
 }
 
 pub struct DownloadTask {
@@ -1780,11 +1904,100 @@ impl DownloadTask {
     }
 }
 
+/// Idle-unload timeout in seconds (upstream `BLOMBOORU_WD_TAGGER_IDLE_TIMEOUT`,
+/// default 60, 0 disables). Pure parser for testing.
+fn idle_timeout_secs(env_val: Option<&str>) -> u64 {
+    match env_val {
+        Some(v) => v
+            .trim()
+            .parse::<i64>()
+            .map(|n| n.clamp(0, 86400) as u64)
+            .unwrap_or(60),
+        None => 60,
+    }
+}
+
+fn idle_timeout() -> u64 {
+    idle_timeout_secs(
+        std::env::var("BLOMBOORU_WD_TAGGER_IDLE_TIMEOUT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Upstream `next_batch_size`: after an OOM grow cautiously (+1), otherwise
+/// double up to the configured maximum; fixed-batch-1 models always use 1.
+pub fn next_adaptive_batch_size(
+    current: i64,
+    max_batch: i64,
+    oom_encountered: bool,
+    fixed_batch_one: bool,
+) -> i64 {
+    if fixed_batch_one || max_batch <= 1 {
+        return 1;
+    }
+    let current = current.max(1);
+    if oom_encountered {
+        (current + 1).min(max_batch)
+    } else {
+        (current * 2).min(max_batch)
+    }
+}
+
+pub fn oom_retry_batch_size(chunk_len: usize) -> usize {
+    (chunk_len / 2).max(1)
+}
+
 impl TaggerService {
     pub fn new() -> Self {
-        TaggerService {
+        let inner = Arc::new(ServiceInner {
             loaded: Mutex::new(None),
             downloads: Mutex::new(HashMap::new()),
+            inference_lock: Mutex::new(()),
+            load_lock: Mutex::new(()),
+            last_used: Mutex::new(Instant::now()),
+        });
+        // Idle unload watcher (upstream `_reset_idle_timer`/`_unload_model`):
+        // drop the session + arenas after the idle timeout so a large model
+        // does not squat on RAM/VRAM between tagging requests. Held via Weak
+        // so the thread exits with the service.
+        let weak: Weak<ServiceInner> = Arc::downgrade(&inner);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Some(inner) = weak.upgrade() else {
+                break;
+            };
+            let timeout = idle_timeout();
+            if timeout == 0 {
+                continue;
+            }
+            let idle_for = inner
+                .last_used
+                .lock()
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            if idle_for < std::time::Duration::from_secs(timeout) {
+                continue;
+            }
+            // Defer while an inference is running (upstream semantics).
+            let Ok(_inference_guard) = inner.inference_lock.try_lock() else {
+                continue;
+            };
+            let taken = inner.loaded.lock().ok().and_then(|mut g| g.take());
+            if taken.is_some() {
+                tracing::info!(
+                    "AI tagger idle for {}s; unloading model to free RAM/VRAM",
+                    timeout
+                );
+            }
+            drop(taken);
+        });
+        TaggerService { inner }
+    }
+
+    fn touch_idle(&self) {
+        if let Ok(mut t) = self.last_used.lock() {
+            *t = Instant::now();
         }
     }
 
@@ -1809,14 +2022,17 @@ impl TaggerService {
     }
 
     pub fn unload_model(&self, model: Option<&str>) -> bool {
-        let mut g = self.loaded.lock().unwrap();
-        if let Some(l) = g.as_ref() {
-            if model.map(|m| m == l.model_name).unwrap_or(true) {
-                *g = None;
-                return true;
+        let taken = {
+            let mut g = self.loaded.lock().unwrap();
+            match g.as_ref() {
+                Some(l) if model.map(|m| m == l.model_name).unwrap_or(true) => g.take(),
+                _ => None,
             }
-        }
-        false
+        };
+        // Session/arena teardown happens outside the lock.
+        let was_loaded = taken.is_some();
+        drop(taken);
+        was_loaded
     }
 
     pub fn is_downloading(&self, model: &str) -> bool {
@@ -1884,29 +2100,66 @@ impl TaggerService {
         wd: &Value,
         model: &str,
     ) -> Result<(), String> {
+        // Serialize loads: two concurrent loads would each build a full
+        // session (doubling peak memory) and race to install it.
+        let _load_guard = self.load_lock.lock().unwrap();
         {
             let g = self.loaded.lock().unwrap();
             if let Some(l) = g.as_ref() {
                 if l.model_name == model {
+                    drop(g);
+                    self.touch_idle();
                     return Ok(());
                 }
             }
         }
         let (model_path, label_path) = Self::resolve_model_paths(ctx, model)?;
         let tags = parse_label_data(&label_path)?;
-        let session = build_session(&model_path, false)?;
-        let meta = inspect_session(&session)?;
-        let provider = resolve_providers()
-            .map(|(_, n)| n)
-            .unwrap_or_else(|_| "CPUExecutionProvider".into());
-        let mut g = self.loaded.lock().unwrap();
-        *g = Some(LoadedModel {
-            model_name: model.to_string(),
-            provider,
-            session,
-            meta,
-            tags,
-        });
+        // When no inference is running, release the previous session (and
+        // its arenas) BEFORE building the new one so a model switch never
+        // holds two large sessions at once. When inference is running,
+        // build first and swap under the loaded lock (which the running
+        // inference holds), preserving the old behavior.
+        let no_inference = self.inference_lock.try_lock();
+        if let Ok(_guard) = &no_inference {
+            let old = self.loaded.lock().unwrap().take();
+            drop(old);
+            let session = build_session(&model_path, false)?;
+            let meta = inspect_session(&session)?;
+            let provider = resolve_providers()
+                .map(|(_, n, _)| n)
+                .unwrap_or_else(|_| "CPUExecutionProvider".into());
+            let mut g = self.loaded.lock().unwrap();
+            *g = Some(LoadedModel {
+                model_name: model.to_string(),
+                provider,
+                session,
+                meta,
+                tags,
+                dynamic_batch_size: 1,
+                oom_encountered: false,
+            });
+        } else {
+            drop(no_inference);
+            let session = build_session(&model_path, false)?;
+            let meta = inspect_session(&session)?;
+            let provider = resolve_providers()
+                .map(|(_, n, _)| n)
+                .unwrap_or_else(|_| "CPUExecutionProvider".into());
+            let mut g = self.loaded.lock().unwrap();
+            let old = g.replace(LoadedModel {
+                model_name: model.to_string(),
+                provider,
+                session,
+                meta,
+                tags,
+                dynamic_batch_size: 1,
+                oom_encountered: false,
+            });
+            drop(g);
+            drop(old);
+        }
+        self.touch_idle();
         let _ = wd;
         Ok(())
     }
@@ -1967,6 +2220,7 @@ impl TaggerService {
         batch: &[Vec<f32>],
         dims_without_batch: &[usize],
     ) -> Result<Vec<Vec<f32>>, String> {
+        self.touch_idle();
         if batch.is_empty() {
             return Ok(vec![]);
         }
@@ -1997,6 +2251,7 @@ impl TaggerService {
         let mut inputs: HashMap<String, ort::value::DynTensor> = HashMap::new();
         if l.meta.input_is_f16 {
             let flat16: Vec<half::f16> = flat.iter().map(|v| half::f16::from_f32(*v)).collect();
+            drop(flat);
             let tensor =
                 ort::value::Tensor::<half::f16>::from_array((shape, flat16.into_boxed_slice()))
                     .map_err(|e| e.to_string())?;
@@ -2006,20 +2261,24 @@ impl TaggerService {
                 .map_err(|e| e.to_string())?;
             inputs.insert(l.meta.input_name.clone(), tensor.upcast());
         }
-        let outputs = l.session.run(inputs).map_err(|e| e.to_string())?;
-        let out_idx =
-            (cfg.output_index.max(0) as usize).min(l.meta.outputs.len().saturating_sub(1));
-        let value = &outputs[out_idx];
-        // f32 fast path, f16 fallback (half feature).
-        let (oshape, data): (Vec<i64>, Vec<f32>) = match value.try_extract_tensor::<f32>() {
-            Ok((s, d)) => (s.iter().copied().collect(), d.to_vec()),
-            Err(e1) => match value.try_extract_tensor::<half::f16>() {
-                Ok((s, d)) => (
-                    s.iter().copied().collect(),
-                    d.iter().map(|v| v.to_f32()).collect(),
-                ),
-                Err(_) => return Err(format!("unexpected model output type: {e1}")),
-            },
+        // Extract into owned rows, then drop the ORT output tensors before
+        // chunking copies so raw tensor memory is not held alongside them.
+        let (oshape, data): (Vec<i64>, Vec<f32>) = {
+            let outputs = l.session.run(inputs).map_err(|e| e.to_string())?;
+            let out_idx =
+                (cfg.output_index.max(0) as usize).min(l.meta.outputs.len().saturating_sub(1));
+            let value = &outputs[out_idx];
+            // f32 fast path, f16 fallback (half feature).
+            match value.try_extract_tensor::<f32>() {
+                Ok((s, d)) => (s.iter().copied().collect(), d.to_vec()),
+                Err(e1) => match value.try_extract_tensor::<half::f16>() {
+                    Ok((s, d)) => (
+                        s.iter().copied().collect(),
+                        d.iter().map(|v| v.to_f32()).collect(),
+                    ),
+                    Err(_) => return Err(format!("unexpected model output type: {e1}")),
+                },
+            }
         };
         let rows = if oshape.len() == 1 {
             1usize
@@ -2035,6 +2294,123 @@ impl TaggerService {
         Ok(data.chunks_exact(cols).map(|c| c.to_vec()).collect())
     }
 
+    fn dynamic_batch_for(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        fixed_batch_one: bool,
+    ) -> usize {
+        if fixed_batch_one || cfg.batch_size <= 1 {
+            return 1;
+        }
+        let dyn_size = self
+            .loaded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|l| l.model_name == model)
+            .map(|l| l.dynamic_batch_size)
+            .unwrap_or(1);
+        dyn_size.clamp(1, cfg.batch_size.max(1)) as usize
+    }
+
+    fn note_batch_success(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        fixed_batch_one: bool,
+        used: usize,
+    ) {
+        if fixed_batch_one || cfg.batch_size <= 1 {
+            return;
+        }
+        if let Ok(mut g) = self.loaded.lock() {
+            if let Some(l) = g.as_mut().filter(|l| l.model_name == model) {
+                l.dynamic_batch_size = next_adaptive_batch_size(
+                    used as i64,
+                    cfg.batch_size,
+                    l.oom_encountered,
+                    fixed_batch_one,
+                );
+            }
+        }
+    }
+
+    fn note_batch_oom(&self, model: &str, halved_to: usize) {
+        if let Ok(mut g) = self.loaded.lock() {
+            if let Some(l) = g.as_mut().filter(|l| l.model_name == model) {
+                l.oom_encountered = true;
+                l.dynamic_batch_size = (halved_to.max(1)) as i64;
+            }
+        }
+    }
+
+    /// Runs adaptive batches over `frames`, handing each raw sub-batch to
+    /// `on_batch` immediately so callers can postprocess/checkpoint/drop it
+    /// instead of retaining every raw row until the end.
+    fn infer_batches(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        frames: &[Vec<f32>],
+        dims: &[usize],
+        fixed_batch_one: bool,
+        on_batch: &mut dyn FnMut(Vec<Vec<f32>>),
+    ) -> Result<(), String> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut step = self.dynamic_batch_for(model, cfg, fixed_batch_one);
+        let mut i = 0usize;
+        while i < frames.len() {
+            let end = (i + step).min(frames.len());
+            match self.run_batch(model, cfg, &frames[i..end], dims) {
+                Ok(rows) => {
+                    self.note_batch_success(model, cfg, fixed_batch_one, end - i);
+                    step = self.dynamic_batch_for(model, cfg, fixed_batch_one);
+                    on_batch(rows);
+                }
+                Err(e) => {
+                    let lower = e.to_lowercase();
+                    let is_oom = (lower.contains("memory")
+                        || lower.contains("alloc")
+                        || lower.contains("oom"))
+                        && end - i > 1;
+                    if !is_oom {
+                        return Err(e);
+                    }
+                    let halved = oom_retry_batch_size(end - i);
+                    tracing::warn!(
+                        "AI tagger OOM at batch {}, halving to {} and retrying",
+                        end - i,
+                        halved
+                    );
+                    self.note_batch_oom(model, halved);
+                    let mid = i + (end - i) / 2;
+                    self.infer_batches(
+                        model,
+                        cfg,
+                        &frames[i..mid],
+                        dims,
+                        fixed_batch_one,
+                        on_batch,
+                    )?;
+                    self.infer_batches(
+                        model,
+                        cfg,
+                        &frames[mid..end],
+                        dims,
+                        fixed_batch_one,
+                        on_batch,
+                    )?;
+                    step = self.dynamic_batch_for(model, cfg, fixed_batch_one).max(1);
+                }
+            }
+            i = end;
+        }
+        Ok(())
+    }
+
     fn infer_frames(
         &self,
         model: &str,
@@ -2043,39 +2419,10 @@ impl TaggerService {
         dims: &[usize],
         fixed_batch_one: bool,
     ) -> Result<Vec<Vec<f32>>, String> {
-        if frames.is_empty() {
-            return Ok(vec![]);
-        }
-        let step = if fixed_batch_one {
-            1
-        } else {
-            (cfg.batch_size.max(1)) as usize
-        };
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
-        let mut i = 0;
-        while i < frames.len() {
-            let end = (i + step).min(frames.len());
-            match self.run_batch(model, cfg, &frames[i..end], dims) {
-                Ok(rows) => out.extend(rows),
-                Err(e) => {
-                    let lower = e.to_lowercase();
-                    let is_oom =
-                        (lower.contains("memory") || lower.contains("alloc")) && end - i > 1;
-                    if !is_oom {
-                        return Err(e);
-                    }
-                    tracing::warn!("AI tagger OOM at batch {}, halving and retrying", end - i);
-                    let mid = i + (end - i) / 2;
-                    let first =
-                        self.infer_frames(model, cfg, &frames[i..mid], dims, fixed_batch_one)?;
-                    let second =
-                        self.infer_frames(model, cfg, &frames[mid..end], dims, fixed_batch_one)?;
-                    out.extend(first);
-                    out.extend(second);
-                }
-            }
-            i = end;
-        }
+        self.infer_batches(model, cfg, frames, dims, fixed_batch_one, &mut |rows| {
+            out.extend(rows);
+        })?;
         Ok(out)
     }
 }
@@ -2589,17 +2936,50 @@ fn extract_video_frame(path: &Path, t: f64) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png).ok()
 }
 
-/// Samples frames for tagging: one for stills, evenly spaced distinct
-/// content frames for videos / animated GIFs (upstream frame_sampler subset).
+#[allow(dead_code)]
 pub fn sample_frames(
     path: &Path,
     max_frames: usize,
     duration_hint: Option<f64>,
     is_video_flag: bool,
 ) -> Vec<image::DynamicImage> {
+    sample_frames_with_timestamps(path, max_frames, duration_hint, is_video_flag).0
+}
+
+/// Pure helper: which of `timestamps` remain after `done` checkpointed
+/// scores. Returns None when the checkpoint does not line up with the
+/// freshly sampled timestamps (caller then ignores the checkpoint).
+#[allow(dead_code)]
+pub fn checkpoint_remaining_timestamps(
+    sampled: &[f64],
+    checkpoint_timestamps: &[f64],
+    done: usize,
+) -> Option<Vec<f64>> {
+    if checkpoint_timestamps.len() != sampled.len()
+        || checkpoint_timestamps
+            .iter()
+            .zip(sampled.iter())
+            .any(|(a, b)| a != b)
+        || done > sampled.len()
+    {
+        return None;
+    }
+    Some(sampled[done..].to_vec())
+}
+
+/// Samples frames for tagging: one for stills, evenly spaced distinct
+/// content frames for videos / animated GIFs (upstream frame_sampler subset).
+/// Also returns the timestamp (seconds; for GIFs the frame index) of each
+/// accepted frame, in frame order — the basis for frame checkpoints.
+pub fn sample_frames_with_timestamps(
+    path: &Path,
+    max_frames: usize,
+    duration_hint: Option<f64>,
+    is_video_flag: bool,
+) -> (Vec<image::DynamicImage>, Vec<f64>) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(_) => return vec![],
+        Err(_) => return (vec![], vec![]),
     };
     let video = is_video_flag || is_video_path(path);
     if video {
@@ -2622,8 +3002,9 @@ pub fn sample_frames(
             _ => timestamps.push(0.0),
         }
         let mut accepted: Vec<image::DynamicImage> = Vec::new();
+        let mut accepted_ts: Vec<f64> = Vec::new();
         let mut thumbs: Vec<Vec<f32>> = Vec::new();
-        let mut fallback: Option<image::DynamicImage> = None;
+        let mut fallback: Option<(image::DynamicImage, f64)> = None;
         for t in &timestamps {
             let Some(frame) = extract_video_frame(path, *t) else {
                 continue;
@@ -2632,7 +3013,7 @@ pub fn sample_frames(
             let (mean, std) = luma_stats(&frame);
             if mean < 8.0 || mean > 247.0 || std < 6.0 {
                 if fallback.is_none() {
-                    fallback = Some(frame);
+                    fallback = Some((frame, *t));
                 }
                 continue;
             }
@@ -2642,21 +3023,23 @@ pub fn sample_frames(
             }
             thumbs.push(th);
             accepted.push(frame);
+            accepted_ts.push(*t);
             if accepted.len() >= target {
                 break;
             }
         }
         if accepted.is_empty() {
-            if let Some(f) = fallback {
-                return vec![f];
+            if let Some((f, t)) = fallback {
+                return (vec![f], vec![t]);
             }
             if timestamps.first().copied() != Some(0.0) {
                 if let Some(f) = extract_video_frame(path, 0.0) {
-                    return vec![flatten_to_rgb(&f)];
+                    return (vec![flatten_to_rgb(&f)], vec![0.0]);
                 }
             }
+            return (accepted, accepted_ts);
         }
-        return accepted;
+        return (accepted, accepted_ts);
     }
 
     // Animated GIF: sample frames evenly.
@@ -2665,22 +3048,18 @@ pub fn sample_frames(
         .map(|e| e.to_string_lossy().to_lowercase() == "gif")
         .unwrap_or(false);
     if is_gif && max_frames > 1 {
-        use image::AnimationDecoder;
-        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)) {
-            let frames: Vec<image::DynamicImage> = decoder
-                .into_frames()
-                .filter_map(|f| f.ok())
-                .map(|f| image::DynamicImage::ImageRgba8(f.into_buffer()))
-                .collect();
-            if frames.len() > 1 {
-                let target = target_frame_count(Some(frames.len() as f64 * 0.1), max_frames)
-                    .min(frames.len());
+        if let Some(n) = gif_frame_count(&bytes) {
+            if n > 1 {
+                let target = target_frame_count(Some(n as f64 * 0.1), max_frames).min(n);
+                let indices: Vec<usize> = (0..target)
+                    .map(|i| (((i as f64 + 0.5) * n as f64 / target as f64) as usize).min(n - 1))
+                    .collect();
+                let frames = gif_frames_at_indices(&bytes, &indices);
                 let mut picked: Vec<image::DynamicImage> = Vec::new();
+                let mut picked_ts: Vec<f64> = Vec::new();
                 let mut thumbs: Vec<Vec<f32>> = Vec::new();
-                for i in 0..target {
-                    let idx = ((i as f64 + 0.5) * frames.len() as f64 / target as f64) as usize;
-                    let idx = idx.min(frames.len() - 1);
-                    let frame = flatten_to_rgb(&frames[idx]);
+                for (frame, idx) in frames {
+                    let frame = flatten_to_rgb(&frame);
                     let (mean, std) = luma_stats(&frame);
                     if mean < 8.0 || mean > 247.0 || std < 6.0 {
                         continue;
@@ -2691,21 +3070,104 @@ pub fn sample_frames(
                     }
                     thumbs.push(th);
                     picked.push(frame);
+                    picked_ts.push(idx as f64);
                 }
                 if !picked.is_empty() {
-                    return picked;
+                    return (picked, picked_ts);
                 }
-                return vec![flatten_to_rgb(&frames[0])];
-            }
-            if let Some(f) = frames.into_iter().next() {
-                return vec![flatten_to_rgb(&f)];
+                if let Some((f, idx)) = gif_frames_at_indices(&bytes, &[0]).into_iter().next() {
+                    return (vec![flatten_to_rgb(&f)], vec![idx as f64]);
+                }
+            } else if n == 1 {
+                if let Some((f, idx)) = gif_frames_at_indices(&bytes, &[0]).into_iter().next() {
+                    return (vec![flatten_to_rgb(&f)], vec![idx as f64]);
+                }
             }
         }
     }
 
     match image::load_from_memory(&bytes) {
-        Ok(img) => vec![flatten_to_rgb(&img)],
-        Err(_) => vec![],
+        Ok(img) => (vec![flatten_to_rgb(&img)], vec![0.0]),
+        Err(_) => (vec![], vec![]),
+    }
+}
+
+fn gif_frame_count(bytes: &[u8]) -> Option<usize> {
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    Some(decoder.into_frames().filter(|f| f.is_ok()).count())
+}
+
+/// Decodes only the requested GIF frame indices (transient one frame at a
+/// time), instead of materializing every frame of a large GIF.
+fn gif_frames_at_indices(bytes: &[u8], indices: &[usize]) -> Vec<(image::DynamicImage, usize)> {
+    use image::AnimationDecoder;
+    let want: std::collections::HashSet<usize> = indices.iter().copied().collect();
+    let mut out = Vec::new();
+    if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+        for (i, frame) in decoder.into_frames().enumerate() {
+            if !want.contains(&i) {
+                continue;
+            }
+            if let Ok(f) = frame {
+                out.push((image::DynamicImage::ImageRgba8(f.into_buffer()), i));
+            }
+            if out.len() >= want.len() {
+                break;
+            }
+        }
+    }
+    out.sort_by_key(|(_, i)| *i);
+    out
+}
+
+/// Frames for exact timestamps (checkpoint resume): video frames are
+/// extracted at each timestamp via ffmpeg, GIF timestamps are frame
+/// indices, stills yield their single frame. Returns the timestamps that
+/// were actually read, aligned with the frames.
+pub fn sample_frames_for_timestamps(
+    path: &Path,
+    timestamps: &[f64],
+    duration_hint: Option<f64>,
+    is_video_flag: bool,
+) -> (Vec<image::DynamicImage>, Vec<f64>) {
+    if timestamps.is_empty() {
+        return (vec![], vec![]);
+    }
+    let video = is_video_flag || is_video_path(path);
+    if video {
+        let _ = duration_hint;
+        let mut frames = Vec::new();
+        let mut read_ts = Vec::new();
+        for t in timestamps {
+            if let Some(f) = extract_video_frame(path, *t) {
+                frames.push(flatten_to_rgb(&f));
+                read_ts.push(*t);
+            }
+        }
+        return (frames, read_ts);
+    }
+    let is_gif = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase() == "gif")
+        .unwrap_or(false);
+    if is_gif {
+        let Ok(bytes) = std::fs::read(path) else {
+            return (vec![], vec![]);
+        };
+        let indices: Vec<usize> = timestamps.iter().map(|t| t.max(0.0) as usize).collect();
+        let picked = gif_frames_at_indices(&bytes, &indices);
+        let frames: Vec<image::DynamicImage> =
+            picked.iter().map(|(f, _)| flatten_to_rgb(f)).collect();
+        let read_ts: Vec<f64> = picked.iter().map(|(_, i)| *i as f64).collect();
+        return (frames, read_ts);
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => match image::load_from_memory(&bytes) {
+            Ok(img) => (vec![flatten_to_rgb(&img)], vec![timestamps[0]]),
+            Err(_) => (vec![], vec![]),
+        },
+        Err(_) => (vec![], vec![]),
     }
 }
 
@@ -2878,7 +3340,7 @@ pub struct TestOutcome {
 }
 
 impl TaggerService {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn predict_file_blocking(
         &self,
         ctx: &TaggerCtx,
@@ -2890,32 +3352,110 @@ impl TaggerService {
         duration: Option<f64>,
         is_video_flag: bool,
     ) -> Result<Vec<PredictedTag>, String> {
+        self.predict_file_blocking_checkpointed(
+            ctx,
+            wd,
+            model,
+            file_path,
+            params,
+            multi,
+            duration,
+            is_video_flag,
+            None,
+            &|_, _| {},
+            &|_, _| {},
+        )
+    }
+
+    /// Like `predict_file_blocking`, with frame-checkpoint resume + progress.
+    /// `resume` is (timestamps, scores) from a previous interrupted run for
+    /// this file; it is only honored when the timestamps match the freshly
+    /// sampled ones exactly. `on_progress(frames_done, frames_total)` and
+    /// `on_checkpoint(timestamps, scores_so_far)` fire when frames_total > 1:
+    /// once before the first remaining batch (with the resumed progress)
+    /// and after every inferred batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_file_blocking_checkpointed(
+        &self,
+        ctx: &TaggerCtx,
+        wd: &Value,
+        model: &str,
+        file_path: &Path,
+        params: &PredictParams,
+        multi: &MultiFrameSettings,
+        duration: Option<f64>,
+        is_video_flag: bool,
+        resume: Option<&(Vec<f64>, Vec<Vec<f32>>)>,
+        on_progress: &FrameProgressFn,
+        on_checkpoint: &LocalCheckpointFn,
+    ) -> Result<Vec<PredictedTag>, String> {
+        self.ensure_loaded_blocking(ctx, wd, model)?;
+        // Serialize the whole pipeline (sampling + preparing + inference):
+        // concurrent requests must not pile up decoded/prepared frames
+        // before queueing on the session run.
+        let _inference_guard = self.inference_lock.lock().unwrap();
         self.ensure_loaded_blocking(ctx, wd, model)?;
         let (meta, _tags, _) = self.loaded_meta_snapshot(model)?;
         let cfg = self.resolve_loaded_config(ctx, wd, model, params.config_override.as_ref());
-        let frames = sample_frames(
-            file_path,
-            multi.effective_max_frames(),
-            duration,
-            is_video_flag,
-        );
-        if frames.is_empty() {
+        // Resume path (upstream semantics): trust the checkpoint timestamps
+        // and extract/preprocess only the remaining frames — completed
+        // frames are neither re-extracted nor re-inferred.
+        let (frames, sampled_ts, mut all_scores) = match resume {
+            Some((cts, cscores)) if cts.len() > 1 && cscores.len() <= cts.len() => {
+                let remaining = &cts[cscores.len()..];
+                let (f, _read) =
+                    sample_frames_for_timestamps(file_path, remaining, duration, is_video_flag);
+                (f, cts.clone(), cscores.clone())
+            }
+            _ => {
+                let (f, ts) = sample_frames_with_timestamps(
+                    file_path,
+                    multi.effective_max_frames(),
+                    duration,
+                    is_video_flag,
+                );
+                (f, ts, Vec::new())
+            }
+        };
+        if frames.is_empty() && all_scores.is_empty() {
             return Ok(vec![]);
         }
+        let total_frames = sampled_ts.len() as i64;
+        // Consume source images as they are prepared so neither the decoded
+        // frames nor the prepared tensors outlive their batch.
         let mut prepared: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
         let mut dims: Vec<usize> = vec![];
-        for f in &frames {
-            let (vals, d) = prepare_image(f, &cfg, meta.is_nchw);
+        for f in frames {
+            let (vals, d) = prepare_image(&f, &cfg, meta.is_nchw);
             dims = d;
             prepared.push(vals);
         }
-        let (scores_raw, _resolved) =
-            self.infer_and_postprocess(model, &cfg, &prepared, &dims, meta.fixed_batch_one)?;
+        if total_frames > 1 {
+            on_progress(all_scores.len() as i64, total_frames);
+            on_checkpoint(&sampled_ts, &all_scores);
+        }
+        if !prepared.is_empty() {
+            self.infer_and_postprocess_progress(
+                model,
+                &cfg,
+                &prepared,
+                &dims,
+                meta.fixed_batch_one,
+                &mut |batch_probs| {
+                    all_scores.extend(batch_probs);
+                    if total_frames > 1 {
+                        on_progress(all_scores.len() as i64, total_frames);
+                        on_checkpoint(&sampled_ts, &all_scores);
+                    }
+                },
+            )?;
+        }
+        drop(prepared);
         let g = self.loaded.lock().unwrap();
         let l = g.as_ref().ok_or("model unloaded during inference")?;
         Ok(aggregate_frame_scores(
             &l.tags,
-            &scores_raw,
+            &all_scores,
             params.general_threshold,
             params.character_threshold,
             multi.consistency(),
@@ -2924,6 +3464,7 @@ impl TaggerService {
         ))
     }
 
+    #[allow(dead_code)]
     fn infer_and_postprocess(
         &self,
         model: &str,
@@ -2932,16 +3473,48 @@ impl TaggerService {
         dims: &[usize],
         fixed_batch_one: bool,
     ) -> Result<(Vec<Vec<f32>>, String), String> {
-        let raw_rows = self.infer_frames(model, cfg, prepared, dims, fixed_batch_one)?;
-        let mut all_probs: Vec<Vec<f32>> = Vec::with_capacity(raw_rows.len());
-        let mut resolved = "none".to_string();
-        for row in &raw_rows {
-            let (probs, r) =
-                apply_output_postprocessing(row, &cfg.output_activation, cfg.temperature);
-            resolved = r;
-            all_probs.push(probs);
-        }
+        let mut all_probs: Vec<Vec<f32>> = Vec::with_capacity(prepared.len());
+        let resolved = self.infer_and_postprocess_progress(
+            model,
+            cfg,
+            prepared,
+            dims,
+            fixed_batch_one,
+            &mut |batch_probs| all_probs.extend(batch_probs),
+        )?;
         Ok((all_probs, resolved))
+    }
+
+    /// Postprocesses each raw batch as it arrives (dropping it right after)
+    /// and forwards the probabilities to `on_batch`.
+    fn infer_and_postprocess_progress(
+        &self,
+        model: &str,
+        cfg: &ModelInferenceConfig,
+        prepared: &[Vec<f32>],
+        dims: &[usize],
+        fixed_batch_one: bool,
+        on_batch: &mut dyn FnMut(Vec<Vec<f32>>),
+    ) -> Result<String, String> {
+        let mut resolved = "none".to_string();
+        self.infer_batches(
+            model,
+            cfg,
+            prepared,
+            dims,
+            fixed_batch_one,
+            &mut |raw_rows| {
+                let mut batch_probs: Vec<Vec<f32>> = Vec::with_capacity(raw_rows.len());
+                for row in &raw_rows {
+                    let (probs, r) =
+                        apply_output_postprocessing(row, &cfg.output_activation, cfg.temperature);
+                    resolved = r;
+                    batch_probs.push(probs);
+                }
+                on_batch(batch_probs);
+            },
+        )?;
+        Ok(resolved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2957,6 +3530,8 @@ impl TaggerService {
         hide_rating_tags: bool,
         character_tags_first: bool,
     ) -> Result<TestOutcome, String> {
+        self.ensure_loaded_blocking(ctx, wd, model)?;
+        let _inference_guard = self.inference_lock.lock().unwrap();
         self.ensure_loaded_blocking(ctx, wd, model)?;
         let (meta, tag_data, provider) = self.loaded_meta_snapshot(model)?;
         let mut warnings: Vec<String> = Vec::new();
@@ -4783,6 +5358,40 @@ pub async fn predict_external_file(
     multi: &MultiFrameSettings,
     pool: Option<&PgPool>,
 ) -> Result<Vec<PredictedTag>, ExternalError> {
+    predict_external_file_checkpointed(
+        ext,
+        file_path,
+        duration,
+        is_video_flag,
+        model_name,
+        general_threshold,
+        character_threshold,
+        character_tags_first,
+        multi,
+        pool,
+        None,
+        &|_, _| {},
+        &|_, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn predict_external_file_checkpointed(
+    ext: &Value,
+    file_path: &Path,
+    duration: Option<f64>,
+    is_video_flag: bool,
+    model_name: &str,
+    general_threshold: f64,
+    character_threshold: f64,
+    character_tags_first: bool,
+    multi: &MultiFrameSettings,
+    pool: Option<&PgPool>,
+    resume: Option<&ExternalFrameCheckpoint>,
+    on_progress: &FrameProgressFn,
+    on_checkpoint: &ExternalCheckpointFn,
+) -> Result<Vec<PredictedTag>, ExternalError> {
     let provider = ext_str(ext, "provider", PROVIDER_BLOMBOORU_TAGGER).to_string();
     let inf_cfg = if provider == PROVIDER_BLOMBOORU_TAGGER {
         resolve_external_inference_config(ext, model_name)
@@ -4791,20 +5400,38 @@ pub async fn predict_external_file(
     };
     let max_side = resolve_external_frame_max_side(inf_cfg.as_ref());
     let batch_size = resolve_external_batch_size(&provider, inf_cfg.as_ref());
-    let frames = sample_frames(
-        file_path,
-        multi.effective_max_frames(),
-        duration,
-        is_video_flag,
-    );
-    if frames.is_empty() {
+    let (frames, sampled_ts, mut all_frame_tags) = match resume {
+        Some(ckpt)
+            if ckpt.timestamps.len() > 1 && ckpt.frame_tags.len() <= ckpt.timestamps.len() =>
+        {
+            let remaining = &ckpt.timestamps[ckpt.frame_tags.len()..];
+            let (f, _read) =
+                sample_frames_for_timestamps(file_path, remaining, duration, is_video_flag);
+            (f, ckpt.timestamps.clone(), ckpt.frame_tags.clone())
+        }
+        _ => {
+            let (f, ts) = sample_frames_with_timestamps(
+                file_path,
+                multi.effective_max_frames(),
+                duration,
+                is_video_flag,
+            );
+            (f, ts, Vec::new())
+        }
+    };
+    if frames.is_empty() && all_frame_tags.is_empty() {
         return Ok(vec![]);
     }
+    let total_frames = sampled_ts.len() as i64;
     let pngs: Vec<Vec<u8>> = frames
         .iter()
         .map(|f| encode_frame_png(f, max_side))
         .collect();
-    let mut all_frame_tags: Vec<Vec<PredictedTag>> = Vec::new();
+    drop(frames);
+    if total_frames > 1 {
+        on_progress(all_frame_tags.len() as i64, total_frames);
+        on_checkpoint(&sampled_ts, &all_frame_tags);
+    }
     if provider == PROVIDER_BLOMBOORU_TAGGER {
         for chunk in pngs.chunks(batch_size) {
             let frame_tags = blombooru_predict_frames(
@@ -4818,6 +5445,10 @@ pub async fn predict_external_file(
             )
             .await?;
             all_frame_tags.extend(frame_tags);
+            if total_frames > 1 {
+                on_progress(all_frame_tags.len() as i64, total_frames);
+                on_checkpoint(&sampled_ts, &all_frame_tags);
+            }
         }
     } else {
         for png in &pngs {
@@ -4831,6 +5462,10 @@ pub async fn predict_external_file(
                 general_threshold,
                 character_threshold,
             ));
+            if total_frames > 1 {
+                on_progress(all_frame_tags.len() as i64, total_frames);
+                on_checkpoint(&sampled_ts, &all_frame_tags);
+            }
         }
     }
     Ok(aggregate_external_frame_tags(
@@ -5169,6 +5804,159 @@ pub fn install_custom_model(
 // HuggingFace downloads into the HF cache layout under data/models
 // ---------------------------------------------------------------------------
 
+/// Per-file integrity metadata from the HF tree API
+/// (`GET /api/models/<repo>/tree/<sha>`): `size` is the file size and
+/// `lfs.sha256` the LFS object hash (HF's blob/etag identity Server-side).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HfFileMeta {
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+pub fn parse_hf_tree_entries(value: &Value) -> HashMap<String, HfFileMeta> {
+    let mut out = HashMap::new();
+    let Some(arr) = value.as_array() else {
+        return out;
+    };
+    for entry in arr {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let lfs = entry.get("lfs");
+        let size = lfs
+            .and_then(|l| l.get("size"))
+            .and_then(Value::as_u64)
+            .or_else(|| entry.get("size").and_then(Value::as_u64));
+        let sha256 = lfs
+            .and_then(|l| l.get("sha256"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| is_sha256_hex(s));
+        out.insert(path.to_string(), HfFileMeta { size, sha256 });
+    }
+    out
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sha256_hex(bytes_digest: &[u8]) -> String {
+    hex::encode(bytes_digest)
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        use std::io::Read as _;
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex(&hasher.finalize()))
+}
+
+/// Sanitizes an HF etag into a safe blob filename. Prefer the expected
+/// SHA-256 (HF's canonical LFS blob name), then a usable etag, then random.
+fn blob_name_for(expected_sha256: Option<&str>, etag: Option<&str>) -> String {
+    if let Some(s) = expected_sha256 {
+        let s = s.trim().to_lowercase();
+        if is_sha256_hex(&s) {
+            return s;
+        }
+    }
+    if let Some(e) = etag {
+        let cleaned: String = e
+            .trim()
+            .trim_matches('"')
+            .trim_start_matches(['.', '-', '_'])
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .take(128)
+            .collect();
+        let cleaned = cleaned.trim_end_matches(['.', '-', '_']).to_string();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    random_hex(32)
+}
+
+/// Verifies one downloaded file against HF metadata (size + SHA-256) and,
+/// when no metadata hash is available, against `expected_sha256` (derived
+/// from the HF `x-linked-etag`, which is the LFS SHA-256). A file with no
+/// expected hash and no metadata is only size-checked when a size is known.
+pub fn check_downloaded_file(
+    path: &Path,
+    meta: Option<&HfFileMeta>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !md.is_file() || md.len() == 0 {
+        return Err(format!("{}: missing or empty", path.display()));
+    }
+    if let Some(expected_size) = meta.and_then(|m| m.size) {
+        if md.len() != expected_size {
+            return Err(format!(
+                "{}: size {} != expected {expected_size}",
+                path.display(),
+                md.len()
+            ));
+        }
+    }
+    let want = meta
+        .and_then(|m| m.sha256.as_deref())
+        .or_else(|| expected_sha256.filter(|s| is_sha256_hex(s)));
+    if let Some(want) = want {
+        let got = sha256_file(path)?;
+        if got != want.to_lowercase() {
+            return Err(format!(
+                "{}: sha256 mismatch (got {got}, expected {})",
+                path.display(),
+                want.to_lowercase()
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_hf_file_metadata(
+    repo: &str,
+    sha: &str,
+) -> Result<HashMap<String, HfFileMeta>, String> {
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/{sha}");
+    let v: Value = reqwest::get(&url)
+        .await
+        .map_err(|e| format!("failed to reach HuggingFace: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HuggingFace API error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("invalid HuggingFace API response: {e}"))?;
+    Ok(parse_hf_tree_entries(&v))
+}
+
+/// Removes orphaned partial-download temp files (upstream
+/// `cleanup_orphaned_model_temp_files`): `tmp*` in the models root and the
+/// repo's blobs directory.
+fn cleanup_orphan_model_temps(models_dir: &Path, blobs_dir: &Path) {
+    for dir in [models_dir, blobs_dir] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp") && entry.path().is_file() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hf_download_file(
     url: &str,
@@ -5179,6 +5967,7 @@ async fn hf_download_file(
     fname: &str,
     file_index: usize,
     expected_total: u64,
+    expected_meta: Option<&HfFileMeta>,
 ) -> Result<(String, u64), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -5192,40 +5981,50 @@ async fn hf_download_file(
     if !resp.status().is_success() {
         return Err(format!("download failed for {url}: HTTP {}", resp.status()));
     }
-    let etag = resp
+    let etag_header = resp
         .headers()
         .get("x-linked-etag")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_else(|| random_hex(32));
+        .map(|s| s.trim_matches('"').to_string());
+    // `x-linked-size` is sent by HF on resolve redirects when available.
+    let linked_size = resp
+        .headers()
+        .get("x-linked-size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let total = resp.content_length().unwrap_or(0);
+    let expected_size = expected_meta
+        .and_then(|m| m.size)
+        .or(linked_size)
+        .filter(|n| *n > 0);
     std::fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
     let tmp = blob_dir.join(format!("tmp.{}", random_hex(6)));
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_report = std::time::Instant::now();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if task.is_cancelled() {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err("cancelled".into());
-        }
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
-        downloaded += chunk.len() as u64;
-        let now = std::time::Instant::now();
-        if now.duration_since(last_report) >= std::time::Duration::from_millis(250)
-            || (total > 0 && downloaded >= total)
-        {
-            last_report = now;
-            let total_dl = cumulative_before + downloaded;
-            let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let effective_total = expected_total.max(total_dl);
-            let percent = if effective_total > 0 {
-                Some(((total_dl as f64 / effective_total as f64) * 100.0).min(99.9))
-            } else {
-                None
-            };
-            task.notify(json!({
+    let stream_result = async {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if task.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            downloaded += chunk.len() as u64;
+            let now = std::time::Instant::now();
+            if now.duration_since(last_report) >= std::time::Duration::from_millis(250)
+                || (total > 0 && downloaded >= total)
+            {
+                last_report = now;
+                let total_dl = cumulative_before + downloaded;
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let effective_total = expected_total.max(total_dl);
+                let percent = if effective_total > 0 {
+                    Some(((total_dl as f64 / effective_total as f64) * 100.0).min(99.9))
+                } else {
+                    None
+                };
+                task.notify(json!({
                 "type": "progress",
                 "filename": fname,
                 "file_index": file_index,
@@ -5237,12 +6036,66 @@ async fn hf_download_file(
                 "speed_bps": (total_dl as f64 / elapsed) as u64,
                 "elapsed_seconds": (elapsed * 10.0).round() / 10.0,
             }));
+            }
         }
+        Ok(())
+    };
+    if let Err(e) = stream_result.await {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
     drop(file);
-    let blob_path = blob_dir.join(&etag);
-    std::fs::rename(&tmp, &blob_path).map_err(|e| e.to_string())?;
-    Ok((etag, downloaded))
+    // Integrity: Content-Length, HF metadata size, and SHA-256 (metadata
+    // hash wins; the x-linked-etag is the LFS SHA-256 when metadata is
+    // unavailable). Any mismatch discards the temp file — a partial or
+    // corrupt blob is never renamed into the cache.
+    if total > 0 && downloaded != total {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "download incomplete for {fname}: got {downloaded} of {total} bytes"
+        ));
+    }
+    if let Some(want_size) = expected_size {
+        if downloaded != want_size {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "download size mismatch for {fname}: got {downloaded}, expected {want_size}"
+            ));
+        }
+    }
+    let computed_sha = sha256_hex(&hasher.finalize());
+    let expected_sha = expected_meta
+        .and_then(|m| m.sha256.as_deref())
+        .filter(|s| is_sha256_hex(s))
+        .or_else(|| etag_header.as_deref().filter(|s| is_sha256_hex(s)));
+    if let Some(want) = expected_sha {
+        if computed_sha != want.to_lowercase() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "download integrity check failed for {fname}: sha256 {computed_sha} != expected {}",
+                want.to_lowercase()
+            ));
+        }
+    }
+    let blob_name = blob_name_for(expected_sha, etag_header.as_deref());
+    let blob_path = blob_dir.join(&blob_name);
+    if blob_path.exists() {
+        // Same content already cached (verified by hash above when a hash
+        // was expected); discard the duplicate temp file.
+        let _ = std::fs::remove_file(&tmp);
+    } else {
+        std::fs::rename(&tmp, &blob_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok((blob_name, downloaded))
 }
 
 /// Downloads (or verifies) a built-in model into the HF cache layout and
@@ -5265,6 +6118,7 @@ pub async fn download_model_http(
     let blobs = repo_dir.join("blobs");
     std::fs::create_dir_all(&snapshots).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&blobs).map_err(|e| e.to_string())?;
+    cleanup_orphan_model_temps(&models_dir, &blobs);
 
     // Resolve commit sha.
     let missing: Vec<String> = req_files
@@ -5286,6 +6140,21 @@ pub async fn download_model_http(
     std::fs::create_dir_all(&refs_dir).map_err(|e| e.to_string())?;
     let _ = std::fs::write(refs_dir.join("main"), &sha);
 
+    // Integrity metadata (size + LFS SHA-256 per file) from the HF tree
+    // API. Best-effort: when unavailable we still verify Content-Length,
+    // x-linked-size, and the etag-derived SHA-256 during download.
+    let file_meta: HashMap<String, HfFileMeta> = if sha == "main" {
+        HashMap::new()
+    } else {
+        match fetch_hf_file_metadata(&repo, &sha).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("AI tagger: HF integrity metadata unavailable for {repo}: {e}");
+                HashMap::new()
+            }
+        }
+    };
+
     let expected_total = download_size_bytes(model, &repo);
     let started = std::time::Instant::now();
     let mut cumulative: u64 = 0;
@@ -5295,11 +6164,20 @@ pub async fn download_model_http(
             return Err("cancelled".into());
         }
         let dest_link = snap_dir.join(fname);
-        if dest_link.exists() {
+        let meta = file_meta.get(*fname);
+        // Re-download unless the existing snapshot file verifies against
+        // HF metadata (size/SHA-256). A stale or corrupt file is replaced
+        // rather than trusted because it merely exists.
+        let existing_ok = std::fs::symlink_metadata(&dest_link).is_ok()
+            && check_downloaded_file(&dest_link, meta, None).is_ok();
+        if existing_ok {
             continue;
         }
+        if std::fs::symlink_metadata(&dest_link).is_ok() {
+            let _ = std::fs::remove_file(&dest_link);
+        }
         let url = format!("https://huggingface.co/{repo}/resolve/{sha}/{fname}");
-        let (etag, downloaded) = hf_download_file(
+        let (blob_name, downloaded) = hf_download_file(
             &url,
             &blobs,
             &task,
@@ -5308,11 +6186,22 @@ pub async fn download_model_http(
             fname,
             idx + 1,
             expected_total,
+            meta,
         )
         .await?;
         cumulative += downloaded;
-        let blob_path = blobs.join(&etag);
+        let blob_path = blobs.join(&blob_name);
         link_or_copy(&blob_path, &dest_link)?;
+    }
+
+    // Final verification of every required file before reporting success.
+    for fname in &req_files {
+        let dest_link = snap_dir.join(fname);
+        let meta = file_meta.get(*fname);
+        if let Err(e) = check_downloaded_file(&dest_link, meta, None) {
+            task.notify(json!({"type": "error", "error": e.clone()}));
+            return Err(e);
+        }
     }
 
     // Load the model (also validates the download).
@@ -5365,6 +6254,10 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // Clear a stale/dangling destination link so symlink creation cannot fail.
+    if std::fs::symlink_metadata(dst).is_ok() {
+        let _ = std::fs::remove_file(dst);
+    }
     #[cfg(unix)]
     {
         if std::os::unix::fs::symlink(src, dst).is_ok() {
@@ -5390,6 +6283,322 @@ pub fn delete_builtin_model(ctx: &TaggerCtx, model: &str) -> Result<bool, String
         }
     }
     Ok(deleted)
+}
+
+// ---------------------------------------------------------------------------
+// Frame checkpoints (upstream job_manager `_save_frame_checkpoint` etc.)
+// Local scores are stored as `<mid>.npz` (zip of timestamps.npy/scores.npy,
+// readable by numpy and by this module), external frame tags as
+// `<mid>.json` (`{"timestamps": [...], "frame_tags": [[...], ...]}`), under
+// `data/ai_tagger_jobs/<job_id>/checkpoints/`.
+// ---------------------------------------------------------------------------
+
+pub type LocalFrameCheckpointData = (Vec<f64>, Vec<Vec<f32>>);
+pub type ExternalFrameCheckpointData = (Vec<f64>, Vec<Vec<PredictedTag>>);
+pub type FrameProgressFn = dyn Fn(i64, i64) + Send + Sync;
+pub type LocalCheckpointFn = dyn Fn(&[f64], &[Vec<f32>]) + Send + Sync;
+pub type ExternalCheckpointFn = dyn Fn(&[f64], &[Vec<PredictedTag>]) + Send + Sync;
+
+#[derive(Debug, Clone)]
+pub struct ExternalFrameCheckpoint {
+    pub timestamps: Vec<f64>,
+    pub frame_tags: Vec<Vec<PredictedTag>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FrameCheckpoint {
+    Local {
+        timestamps: Vec<f64>,
+        scores: Vec<Vec<f32>>,
+    },
+    External(ExternalFrameCheckpoint),
+}
+
+pub fn job_checkpoints_dir(jobs_dir: &Path, job_id: &str) -> PathBuf {
+    jobs_dir.join(job_id).join("checkpoints")
+}
+
+fn npy_encode(descr: &str, shape: &[usize], data: &[u8]) -> Vec<u8> {
+    let shape_str = if shape.len() == 1 {
+        format!("({},)", shape[0])
+    } else {
+        let parts: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+        format!("({})", parts.join(", "))
+    };
+    let dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
+    // Header (including the 10-byte v1 preamble) padded to a 64-byte boundary.
+    let total_without_pad = 10 + dict.len() + 1;
+    let pad = (64 - (total_without_pad % 64)) % 64;
+    let header = format!("{dict}{}\n", " ".repeat(pad));
+    let mut out = Vec::with_capacity(10 + header.len() + data.len());
+    out.extend_from_slice(b"\x93NUMPY");
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn npy_decode(data: &[u8]) -> Result<(String, Vec<usize>, &[u8]), String> {
+    if data.len() < 10 || &data[0..6] != b"\x93NUMPY" {
+        return Err("invalid npy magic".into());
+    }
+    let major = data[6];
+    let (header_len, offset) = if major == 1 {
+        (u16::from_le_bytes([data[8], data[9]]) as usize, 10usize)
+    } else if major == 2 || major == 3 {
+        if data.len() < 12 {
+            return Err("truncated npy header".into());
+        }
+        (
+            u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize,
+            12usize,
+        )
+    } else {
+        return Err(format!("unsupported npy version {major}"));
+    };
+    let end = offset + header_len;
+    if data.len() < end {
+        return Err("truncated npy header".into());
+    }
+    let header = String::from_utf8_lossy(&data[offset..end]).into_owned();
+    let descr = header
+        .split("'descr':")
+        .nth(1)
+        .and_then(|s| s.trim().trim_start_matches('\'').split('\'').next())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if header.contains("'fortran_order': True") {
+        return Err("fortran-order npy not supported".into());
+    }
+    let shape_part = header
+        .split("'shape':")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .unwrap_or("");
+    let shape: Vec<usize> = shape_part
+        .trim()
+        .trim_start_matches('(')
+        .split(',')
+        .filter_map(|p| p.trim().parse::<usize>().ok())
+        .collect();
+    Ok((descr, shape, &data[end..]))
+}
+
+fn scores_to_npz_bytes(timestamps: &[f64], scores: &[Vec<f32>]) -> Result<Vec<u8>, String> {
+    let mut ts_bytes = Vec::with_capacity(timestamps.len() * 8);
+    for t in timestamps {
+        ts_bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    let cols = scores.first().map(|r| r.len()).unwrap_or(0);
+    let mut score_bytes = Vec::with_capacity(scores.len() * cols * 4);
+    for row in scores {
+        if row.len() != cols {
+            return Err("ragged scores matrix".into());
+        }
+        for v in row {
+            score_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let shape: &[usize] = if scores.is_empty() {
+        &[0, 0]
+    } else {
+        &[scores.len(), cols]
+    };
+    let buf = Cursor::new(Vec::new());
+    let mut zw = zip::ZipWriter::new(buf);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    use std::io::Write as _;
+    zw.start_file("timestamps.npy", opts)
+        .map_err(|e| e.to_string())?;
+    zw.write_all(&npy_encode("<f8", &[timestamps.len()], &ts_bytes))
+        .map_err(|e| e.to_string())?;
+    zw.start_file("scores.npy", opts)
+        .map_err(|e| e.to_string())?;
+    zw.write_all(&npy_encode("<f4", shape, &score_bytes))
+        .map_err(|e| e.to_string())?;
+    let buf = zw.finish().map_err(|e| e.to_string())?;
+    Ok(buf.into_inner())
+}
+
+fn npz_to_scores(bytes: &[u8]) -> Result<(Vec<f64>, Vec<Vec<f32>>), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut read_entry = |name: &str| -> Result<Vec<u8>, String> {
+        let mut entry = archive.by_name(name).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        entry.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    };
+    let ts_raw = read_entry("timestamps.npy")?;
+    let (tdescr, tshape, tdata) = npy_decode(&ts_raw)?;
+    if tdescr != "<f8" {
+        return Err(format!("unsupported timestamps dtype {tdescr}"));
+    }
+    let n_ts = tshape.first().copied().unwrap_or(0);
+    if tdata.len() < n_ts * 8 {
+        return Err("truncated timestamps".into());
+    }
+    let timestamps: Vec<f64> = (0..n_ts)
+        .map(|i| f64::from_le_bytes(tdata[i * 8..i * 8 + 8].try_into().unwrap()))
+        .collect();
+    let sc_raw = read_entry("scores.npy")?;
+    let (sdescr, sshape, sdata) = npy_decode(&sc_raw)?;
+    if sdescr != "<f4" {
+        return Err(format!("unsupported scores dtype {sdescr}"));
+    }
+    let (rows, cols) = if sshape.len() == 2 {
+        (sshape[0], sshape[1])
+    } else if sshape.len() == 1 {
+        (1, sshape[0])
+    } else {
+        (0, 0)
+    };
+    if rows > 0 && sdata.len() < rows * cols * 4 {
+        return Err("truncated scores".into());
+    }
+    let mut scores = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut row = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let off = (r * cols + c) * 4;
+            row.push(f32::from_le_bytes(sdata[off..off + 4].try_into().unwrap()));
+        }
+        scores.push(row);
+    }
+    Ok((timestamps, scores))
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_hex(4)));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+pub fn save_local_frame_checkpoint(
+    checkpoints_dir: &Path,
+    media_id: i32,
+    timestamps: &[f64],
+    scores: &[Vec<f32>],
+) {
+    if timestamps.is_empty() {
+        return;
+    }
+    let Ok(bytes) = scores_to_npz_bytes(timestamps, scores) else {
+        return;
+    };
+    let _ = atomic_write_bytes(&checkpoints_dir.join(format!("{media_id}.npz")), &bytes);
+}
+
+pub fn load_local_frame_checkpoint(
+    checkpoints_dir: &Path,
+    media_id: i32,
+) -> Option<(Vec<f64>, Vec<Vec<f32>>)> {
+    let bytes = std::fs::read(checkpoints_dir.join(format!("{media_id}.npz"))).ok()?;
+    let (timestamps, scores) = npz_to_scores(&bytes).ok()?;
+    if scores.len() > timestamps.len() {
+        return None;
+    }
+    Some((timestamps, scores))
+}
+
+pub fn save_external_frame_checkpoint(
+    checkpoints_dir: &Path,
+    media_id: i32,
+    timestamps: &[f64],
+    frame_tags: &[Vec<PredictedTag>],
+) {
+    if timestamps.is_empty() {
+        return;
+    }
+    let value = json!({
+        "timestamps": timestamps,
+        "frame_tags": frame_tags
+            .iter()
+            .map(|ft| ft.iter().map(|t| t.to_value()).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    });
+    let _ = atomic_write_json(&checkpoints_dir.join(format!("{media_id}.json")), &value);
+}
+
+pub fn load_external_frame_checkpoint(
+    checkpoints_dir: &Path,
+    media_id: i32,
+) -> Option<ExternalFrameCheckpoint> {
+    let text = std::fs::read_to_string(checkpoints_dir.join(format!("{media_id}.json"))).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    let obj = data.as_object()?;
+    let timestamps: Vec<f64> = obj
+        .get("timestamps")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let frame_tags: Vec<Vec<PredictedTag>> = obj
+        .get("frame_tags")?
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| {
+                            let o = t.as_object()?;
+                            Some(PredictedTag {
+                                name: o.get("name")?.as_str()?.to_string(),
+                                category: o
+                                    .get("category")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("general")
+                                    .to_string(),
+                                confidence: o
+                                    .get("confidence")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(1.0),
+                                rating: o
+                                    .get("rating")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("none")
+                                    .to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    Some(ExternalFrameCheckpoint {
+        timestamps,
+        frame_tags,
+    })
+}
+
+pub fn delete_frame_checkpoint(checkpoints_dir: &Path, media_id: i32) {
+    for ext in ["npz", "json"] {
+        let _ = std::fs::remove_file(checkpoints_dir.join(format!("{media_id}.{ext}")));
+    }
+}
+
+pub fn load_frame_checkpoint_for_mode(
+    checkpoints_dir: &Path,
+    media_id: i32,
+    external: bool,
+) -> Option<FrameCheckpoint> {
+    if external {
+        load_external_frame_checkpoint(checkpoints_dir, media_id).map(FrameCheckpoint::External)
+    } else {
+        load_local_frame_checkpoint(checkpoints_dir, media_id)
+            .map(|(timestamps, scores)| FrameCheckpoint::Local { timestamps, scores })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5428,7 +6637,69 @@ pub fn read_job_meta(jobs_dir: &Path, job_id: &str) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+fn jobs_initialized_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static S: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Upstream `initialize_on_startup`: persisted jobs that were queued/running
+/// when the previous process died become `interrupted` (resumable), with
+/// current-frame progress cleared. Runs at most once per jobs dir per
+/// process, triggered lazily by the first job listing/creation/resume —
+/// before any job of this process exists, so in-process jobs are never
+/// mis-marked.
+pub fn initialize_jobs_on_startup(jobs_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(jobs_dir) else {
+        return;
+    };
+    let now = utc_now_iso();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !valid_job_id(&name) || !entry.path().is_dir() {
+            continue;
+        }
+        let meta_path = entry.path().join("meta.json");
+        if !meta_path.is_file() || !entry.path().join("media_ids.json").is_file() {
+            continue;
+        }
+        let Some(meta) = read_job_meta(jobs_dir, &name) else {
+            continue;
+        };
+        if meta.get("id").and_then(Value::as_str) != Some(name.as_str()) {
+            continue;
+        }
+        let status = meta
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if status != "queued" && status != "running" {
+            continue;
+        }
+        let _ = update_job_meta(jobs_dir, &name, |obj| {
+            obj.insert("status".into(), json!("interrupted"));
+            obj.insert("current_media_id".into(), Value::Null);
+            obj.insert("current_filename".into(), Value::Null);
+            obj.insert("frames_done".into(), json!(0));
+            obj.insert("frames_total".into(), json!(0));
+            let _ = &now;
+        });
+    }
+}
+
+fn ensure_jobs_initialized(jobs_dir: &Path) {
+    let key = jobs_dir.to_path_buf();
+    let first = {
+        let mut g = jobs_initialized_dirs().lock().unwrap();
+        g.insert(key.clone())
+    };
+    if first {
+        initialize_jobs_on_startup(jobs_dir);
+    }
+}
+
 pub fn list_jobs(jobs_dir: &Path) -> Value {
+    ensure_jobs_initialized(jobs_dir);
     let mut jobs: Vec<Value> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(jobs_dir) {
         for dir in rd.flatten() {
@@ -5540,7 +6811,10 @@ pub fn create_job_files(
     media_ids: &[i32],
     snapshot: Value,
     initial_results: Option<&[Value]>,
+    initial_local_checkpoints: Option<&HashMap<i32, LocalFrameCheckpointData>>,
+    initial_external_checkpoints: Option<&HashMap<i32, ExternalFrameCheckpointData>>,
 ) -> Result<Value, String> {
+    ensure_jobs_initialized(jobs_dir);
     let mut seen: HashSet<i32> = HashSet::new();
     let mut ordered: Vec<i32> = Vec::new();
     for id in media_ids {
@@ -5596,6 +6870,22 @@ pub fn create_job_files(
             text.push('\n');
         }
         std::fs::write(job_dir.join("results.jsonl"), text).map_err(|e| e.to_string())?;
+    }
+    // Promoted in-flight multi-frame work resumes from these checkpoints.
+    let checkpoints_dir = job_dir.join("checkpoints");
+    if let Some(ckpts) = initial_local_checkpoints {
+        for (mid, (ts, scores)) in ckpts {
+            if seen.contains(mid) && !completed.contains_key(mid) {
+                save_local_frame_checkpoint(&checkpoints_dir, *mid, ts, scores);
+            }
+        }
+    }
+    if let Some(ckpts) = initial_external_checkpoints {
+        for (mid, (ts, frame_tags)) in ckpts {
+            if seen.contains(mid) && !completed.contains_key(mid) {
+                save_external_frame_checkpoint(&checkpoints_dir, *mid, ts, frame_tags);
+            }
+        }
     }
     let (processed, tagged, skipped, failed, has_pred) = job_counts(&completed);
     let now = utc_now_iso();
@@ -5686,6 +6976,10 @@ struct StreamSession {
     results: Mutex<HashMap<i32, Value>>,
     promoted: AtomicBool,
     promoted_job_id: Mutex<Option<String>>,
+    /// In-flight multi-frame checkpoints (upstream `in_flight_checkpoints` /
+    /// `in_flight_external_checkpoints`), carried into a promoted job.
+    local_checkpoints: Mutex<HashMap<i32, LocalFrameCheckpointData>>,
+    external_checkpoints: Mutex<HashMap<i32, ExternalFrameCheckpointData>>,
 }
 
 fn stream_registry() -> &'static Mutex<HashMap<String, Arc<StreamSession>>> {
@@ -5703,6 +6997,8 @@ pub fn register_foreground_stream(media_ids: &[i32], snapshot: Value) -> String 
             results: Mutex::new(HashMap::new()),
             promoted: AtomicBool::new(false),
             promoted_job_id: Mutex::new(None),
+            local_checkpoints: Mutex::new(HashMap::new()),
+            external_checkpoints: Mutex::new(HashMap::new()),
         }),
     );
     stream_id
@@ -5719,6 +7015,8 @@ pub fn stream_record_result(stream_id: &str, media_id: i32, tags: &[PredictedTag
             media_id,
             json!({"media_id": media_id, "status": "ok", "tags": names, "has_new_tags": has_new}),
         );
+        s.local_checkpoints.lock().unwrap().remove(&media_id);
+        s.external_checkpoints.lock().unwrap().remove(&media_id);
     }
 }
 
@@ -5728,7 +7026,74 @@ pub fn stream_record_error(stream_id: &str, media_id: i32, error: &str) {
             media_id,
             json!({"media_id": media_id, "status": "error", "error": error}),
         );
+        s.local_checkpoints.lock().unwrap().remove(&media_id);
+        s.external_checkpoints.lock().unwrap().remove(&media_id);
     }
+}
+
+pub fn stream_update_local_checkpoint(
+    stream_id: &str,
+    media_id: i32,
+    timestamps: &[f64],
+    scores: &[Vec<f32>],
+) {
+    if timestamps.len() <= 1 {
+        return;
+    }
+    if let Some(s) = stream_registry().lock().unwrap().get(stream_id).cloned() {
+        s.local_checkpoints
+            .lock()
+            .unwrap()
+            .insert(media_id, (timestamps.to_vec(), scores.to_vec()));
+    }
+}
+
+pub fn stream_update_external_checkpoint(
+    stream_id: &str,
+    media_id: i32,
+    timestamps: &[f64],
+    frame_tags: &[Vec<PredictedTag>],
+) {
+    if timestamps.len() <= 1 {
+        return;
+    }
+    if let Some(s) = stream_registry().lock().unwrap().get(stream_id).cloned() {
+        s.external_checkpoints
+            .lock()
+            .unwrap()
+            .insert(media_id, (timestamps.to_vec(), frame_tags.to_vec()));
+    }
+}
+
+pub type PromotionSnapshot = (
+    Vec<Value>,
+    HashMap<i32, LocalFrameCheckpointData>,
+    HashMap<i32, ExternalFrameCheckpointData>,
+);
+
+/// Upstream `snapshot_for_promotion`: completed results plus in-flight
+/// checkpoints for media that have not completed yet.
+pub fn stream_snapshot_for_promotion(stream_id: &str) -> Option<PromotionSnapshot> {
+    let s = stream_registry().lock().unwrap().get(stream_id).cloned()?;
+    let results: Vec<Value> = s.results.lock().unwrap().values().cloned().collect();
+    let completed: HashSet<i32> = s.results.lock().unwrap().keys().copied().collect();
+    let local = s
+        .local_checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(mid, _)| !completed.contains(mid))
+        .map(|(mid, v)| (*mid, v.clone()))
+        .collect();
+    let external = s
+        .external_checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(mid, _)| !completed.contains(mid))
+        .map(|(mid, v)| (*mid, v.clone()))
+        .collect();
+    Some((results, local, external))
 }
 
 pub fn stream_is_promoted(stream_id: &str) -> bool {
@@ -5764,12 +7129,15 @@ pub async fn promote_stream_async(
         }
     }
     session.promoted.store(true, Ordering::SeqCst);
-    let initial: Vec<Value> = session.results.lock().unwrap().values().cloned().collect();
+    let (initial, local_ckpts, external_ckpts) =
+        stream_snapshot_for_promotion(stream_id).unwrap_or_default();
     let meta = create_job_files(
         &jobs_dir,
         &session.media_ids,
         session.snapshot.clone(),
         Some(&initial),
+        Some(&local_ckpts),
+        Some(&external_ckpts),
     )
     .map_err(PromoteError::Other)?;
     let job_id = meta
@@ -5885,6 +7253,7 @@ pub fn enqueue_job(state: &Arc<crate::AppState>, job_id: &str) {
 
 pub async fn resume_job(state: &Arc<crate::AppState>, job_id: &str) -> Result<Value, String> {
     let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
+    ensure_jobs_initialized(&jobs_dir);
     let meta = read_job_meta(&jobs_dir, job_id)
         .ok_or_else(|| "admin.ai_tagger.error_job_not_found".to_string())?;
     let status = meta
@@ -6015,6 +7384,7 @@ pub fn find_media_file(
     walk(original_dir, filename, 0)
 }
 
+#[derive(Clone)]
 pub struct PredictOneParams {
     pub general_threshold: f64,
     pub character_threshold: f64,
@@ -6023,6 +7393,14 @@ pub struct PredictOneParams {
     pub model_name: String,
     pub blacklisted_tags: Vec<String>,
     pub blacklisted_categories: Vec<String>,
+    /// Resume data for an interrupted multi-frame prediction. A variant
+    /// that does not match the active mode (local vs external) is ignored,
+    /// mirroring upstream clearing the checkpoint on mode fallback.
+    pub frame_checkpoint: Option<Arc<FrameCheckpoint>>,
+    /// `(frames_done, frames_total)` progress for multi-frame files.
+    pub on_frame_progress: Option<Arc<dyn Fn(i64, i64) + Send + Sync>>,
+    /// Checkpoint sink fired with progress (initial + after each batch).
+    pub on_frame_checkpoint: Option<Arc<dyn Fn(FrameCheckpoint) + Send + Sync>>,
 }
 
 pub enum PredictError {
@@ -6113,7 +7491,32 @@ pub async fn predict_media(
         } else {
             provider.clone()
         };
-        match predict_external_file(
+        let ext_resume;
+        let ext_resume_ref = match &params.frame_checkpoint {
+            Some(c) => match &**c {
+                FrameCheckpoint::External(ec) => {
+                    ext_resume = ec.clone();
+                    Some(&ext_resume)
+                }
+                FrameCheckpoint::Local { .. } => None,
+            },
+            None => None,
+        };
+        let noop_progress = |_: i64, _: i64| {};
+        let progress_ext: &(dyn Fn(i64, i64) + Send + Sync) = match &params.on_frame_progress {
+            Some(f) => f.as_ref(),
+            None => &noop_progress,
+        };
+        let checkpoint_sink = params.on_frame_checkpoint.clone();
+        let checkpoint_ext = move |ts: &[f64], frame_tags: &[Vec<PredictedTag>]| {
+            if let Some(sink) = &checkpoint_sink {
+                sink(FrameCheckpoint::External(ExternalFrameCheckpoint {
+                    timestamps: ts.to_vec(),
+                    frame_tags: frame_tags.to_vec(),
+                }));
+            }
+        };
+        match predict_external_file_checkpointed(
             &ext,
             &file_path,
             duration,
@@ -6124,6 +7527,9 @@ pub async fn predict_media(
             params.character_tags_first,
             &multi,
             Some(&pool),
+            ext_resume_ref,
+            progress_ext,
+            &checkpoint_ext,
         )
         .await
         {
@@ -6282,8 +7688,24 @@ async fn predict_local(
         config_override: None,
     };
     let multi2 = multi.clone();
+    let local_resume: Option<(Vec<f64>, Vec<Vec<f32>>)> = match &params.frame_checkpoint {
+        Some(c) => match &**c {
+            FrameCheckpoint::Local { timestamps, scores } => {
+                Some((timestamps.clone(), scores.clone()))
+            }
+            FrameCheckpoint::External(_) => None,
+        },
+        None => None,
+    };
+    let progress_local = params
+        .on_frame_progress
+        .clone()
+        .unwrap_or_else(|| Arc::new(|_: i64, _: i64| {}) as Arc<dyn Fn(i64, i64) + Send + Sync>);
+    let checkpoint_local = params.on_frame_checkpoint.clone().unwrap_or_else(|| {
+        Arc::new(|_: FrameCheckpoint| {}) as Arc<dyn Fn(FrameCheckpoint) + Send + Sync>
+    });
     let raw = tokio::task::spawn_blocking(move || {
-        svc.predict_file_blocking(
+        svc.predict_file_blocking_checkpointed(
             &ctx2,
             &wd2,
             &model_owned,
@@ -6292,6 +7714,14 @@ async fn predict_local(
             &multi2,
             duration,
             is_video,
+            local_resume.as_ref(),
+            progress_local.as_ref(),
+            &move |ts: &[f64], scores: &[Vec<f32>]| {
+                checkpoint_local(FrameCheckpoint::Local {
+                    timestamps: ts.to_vec(),
+                    scores: scores.to_vec(),
+                });
+            },
         )
     })
     .await
@@ -6388,6 +7818,9 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
                     .collect()
             })
             .unwrap_or_default(),
+        frame_checkpoint: None,
+        on_frame_progress: None,
+        on_frame_checkpoint: None,
     };
 
     let pool_opt = state.pool.read().await.clone();
@@ -6419,8 +7852,54 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
             obj.insert("current_media_id".into(), json!(*media_id));
             obj.insert("current_filename".into(), json!(filename.clone()));
         });
+        // Frame checkpoint resume (upstream `_load_frame_checkpoint`): a
+        // previous interrupted run may have partial per-frame scores/tags
+        // for this media; the pipeline only computes the remaining frames.
+        let checkpoints_dir = job_checkpoints_dir(&jobs_dir, job_id);
+        let snap_external = snap
+            .get("external_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut media_params = params.clone();
+        media_params.frame_checkpoint =
+            load_frame_checkpoint_for_mode(&checkpoints_dir, *media_id, snap_external)
+                .map(Arc::new);
+        {
+            let jd = jobs_dir.clone();
+            let jid = job_id.to_string();
+            let fname = filename.clone();
+            let mid = *media_id;
+            media_params.on_frame_progress = Some(Arc::new(move |done: i64, total: i64| {
+                update_job_meta(&jd, &jid, |obj| {
+                    obj.insert("current_media_id".into(), json!(mid));
+                    obj.insert("current_filename".into(), json!(fname.clone()));
+                    obj.insert("frames_done".into(), json!(done));
+                    obj.insert("frames_total".into(), json!(total));
+                });
+            }));
+        }
+        {
+            let ckpt_dir = checkpoints_dir.clone();
+            let mid = *media_id;
+            media_params.on_frame_checkpoint =
+                Some(Arc::new(move |ckpt: FrameCheckpoint| match ckpt {
+                    FrameCheckpoint::Local { timestamps, scores } => {
+                        save_local_frame_checkpoint(&ckpt_dir, mid, &timestamps, &scores);
+                        // A local run supersedes any stale external checkpoint.
+                        let _ = std::fs::remove_file(ckpt_dir.join(format!("{mid}.json")));
+                    }
+                    FrameCheckpoint::External(ec) => {
+                        save_external_frame_checkpoint(
+                            &ckpt_dir,
+                            mid,
+                            &ec.timestamps,
+                            &ec.frame_tags,
+                        );
+                    }
+                }));
+        }
         // Snapshot external settings may be stale; predict_media reads live external config.
-        match predict_media(&state, *media_id, &params, None).await {
+        match predict_media(&state, *media_id, &media_params, None).await {
             Ok((tags, _used)) => {
                 let names: Vec<String> = tags.iter().map(|t| t.name.replace(' ', "_")).collect();
                 let has_new = names
@@ -6430,12 +7909,14 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
                 if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
                     tracing::error!("ai tagger job result append failed: {e}");
                 }
+                delete_frame_checkpoint(&checkpoints_dir, *media_id);
             }
             Err(PredictError::Http(_, detail)) => {
                 let rec = json!({"media_id": media_id, "status": "error", "error": detail});
                 if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
                     tracing::error!("ai tagger job result append failed: {e}");
                 }
+                delete_frame_checkpoint(&checkpoints_dir, *media_id);
             }
         }
         let records = read_results_map(&jobs_dir, job_id);
@@ -6446,6 +7927,8 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
             obj.insert("skipped".into(), json!(skipped));
             obj.insert("failed".into(), json!(failed));
             obj.insert("has_predictions".into(), json!(has_pred));
+            obj.insert("frames_done".into(), json!(0));
+            obj.insert("frames_total".into(), json!(0));
         });
     }
 
@@ -6463,6 +7946,8 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
             obj.insert("has_predictions".into(), json!(has_pred));
             obj.insert("current_media_id".into(), Value::Null);
             obj.insert("current_filename".into(), Value::Null);
+            obj.insert("frames_done".into(), json!(0));
+            obj.insert("frames_total".into(), json!(0));
         });
     } else {
         update_job_meta(&jobs_dir, job_id, |obj| {
@@ -6806,5 +8291,249 @@ mod tests {
     fn slugify_basic() {
         assert_eq!(slugify("My Cool Model!"), "my-cool-model");
         assert_eq!(slugify("---"), "model");
+    }
+
+    #[test]
+    fn adaptive_batch_size_progression() {
+        // No OOM yet: double up to max.
+        assert_eq!(next_adaptive_batch_size(1, 8, false, false), 2);
+        assert_eq!(next_adaptive_batch_size(2, 8, false, false), 4);
+        assert_eq!(next_adaptive_batch_size(4, 8, false, false), 8);
+        assert_eq!(next_adaptive_batch_size(8, 8, false, false), 8);
+        // After OOM: grow cautiously by 1 (upstream next_batch_size).
+        assert_eq!(next_adaptive_batch_size(1, 8, true, false), 2);
+        assert_eq!(next_adaptive_batch_size(4, 8, true, false), 5);
+        assert_eq!(next_adaptive_batch_size(8, 8, true, false), 8);
+        // Fixed-batch-one and max<=1 always stay at 1.
+        assert_eq!(next_adaptive_batch_size(4, 8, false, true), 1);
+        assert_eq!(next_adaptive_batch_size(4, 1, false, false), 1);
+        assert_eq!(oom_retry_batch_size(8), 4);
+        assert_eq!(oom_retry_batch_size(3), 1);
+        assert_eq!(oom_retry_batch_size(1), 1);
+    }
+
+    #[test]
+    fn ort_thread_and_idle_parsing() {
+        assert_eq!(ort_intra_threads(32, None), 8);
+        assert_eq!(ort_intra_threads(4, None), 4);
+        assert_eq!(ort_intra_threads(4, Some("3")), 3);
+        assert_eq!(ort_intra_threads(4, Some("999")), 64);
+        assert_eq!(ort_intra_threads(4, Some("0")), 4);
+        assert_eq!(ort_intra_threads(4, Some("bogus")), 4);
+        assert_eq!(idle_timeout_secs(None), 60);
+        assert_eq!(idle_timeout_secs(Some("0")), 0);
+        assert_eq!(idle_timeout_secs(Some("120")), 120);
+        assert_eq!(idle_timeout_secs(Some("bogus")), 60);
+    }
+
+    #[test]
+    fn checkpoint_remaining_timestamps_logic() {
+        let sampled = vec![0.5, 1.5, 2.5];
+        assert_eq!(
+            checkpoint_remaining_timestamps(&sampled, &sampled, 1),
+            Some(vec![1.5, 2.5])
+        );
+        assert_eq!(
+            checkpoint_remaining_timestamps(&sampled, &sampled, 3),
+            Some(vec![])
+        );
+        // Mismatched timestamps or overflow -> checkpoint ignored.
+        assert_eq!(
+            checkpoint_remaining_timestamps(&sampled, &[0.5, 9.9, 2.5], 1),
+            None
+        );
+        assert_eq!(checkpoint_remaining_timestamps(&sampled, &sampled, 4), None);
+        assert_eq!(checkpoint_remaining_timestamps(&sampled, &[0.5], 1), None);
+    }
+
+    #[test]
+    fn local_checkpoint_npz_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("blom-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let timestamps = vec![0.5, 1.5, 2.5];
+        let scores = vec![vec![0.1f32, 0.9], vec![0.8, 0.2]];
+        save_local_frame_checkpoint(&dir, 42, &timestamps, &scores);
+        let loaded = load_local_frame_checkpoint(&dir, 42).expect("checkpoint loads");
+        assert_eq!(loaded.0, timestamps);
+        assert_eq!(loaded.1, scores);
+        // Mode routing + deletion.
+        let ckpt = load_frame_checkpoint_for_mode(&dir, 42, false).unwrap();
+        assert!(matches!(ckpt, FrameCheckpoint::Local { .. }));
+        assert!(load_frame_checkpoint_for_mode(&dir, 42, true).is_none());
+        delete_frame_checkpoint(&dir, 42);
+        assert!(load_local_frame_checkpoint(&dir, 42).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_checkpoint_json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("blom-ckpt2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let timestamps = vec![0.25, 0.75];
+        let frame_tags = vec![vec![PredictedTag::new("blue_hair", "general", 0.9)], vec![]];
+        save_external_frame_checkpoint(&dir, 7, &timestamps, &frame_tags);
+        let loaded = load_external_frame_checkpoint(&dir, 7).expect("external loads");
+        assert_eq!(loaded.timestamps, timestamps);
+        assert_eq!(loaded.frame_tags.len(), 2);
+        assert_eq!(loaded.frame_tags[0][0].name, "blue_hair");
+        assert!((loaded.frame_tags[0][0].confidence - 0.9).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hf_tree_parsing_and_blob_names() {
+        let v = json!([
+            {"path": "model.onnx", "size": 100, "lfs": {"size": 100, "sha256": "AABB"}},
+            {"path": "selected_tags.csv", "size": 10},
+            {"path": "model.onnx.data", "size": 5, "lfs": {"size": 5, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+        ]);
+        let m = parse_hf_tree_entries(&v);
+        assert_eq!(m["model.onnx"].size, Some(100));
+        // Short/invalid hashes are rejected.
+        assert_eq!(m["model.onnx"].sha256, None);
+        assert_eq!(m["selected_tags.csv"].sha256, None);
+        assert_eq!(
+            m["model.onnx.data"].sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            blob_name_for(
+                Some("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"),
+                Some("etag")
+            ),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(blob_name_for(None, Some("\"abc-123\"")), "abc-123");
+        assert_eq!(blob_name_for(None, Some("../evil")), "evil");
+        assert_eq!(blob_name_for(None, None).len(), 64);
+    }
+
+    #[test]
+    fn downloaded_file_verification() {
+        let dir = std::env::temp_dir().join(format!("blom-hfverify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("model.onnx");
+        std::fs::write(&p, b"hello world").unwrap();
+        let sha = sha256_file(&p).unwrap();
+        let good = HfFileMeta {
+            size: Some(11),
+            sha256: Some(sha.clone()),
+        };
+        assert!(check_downloaded_file(&p, Some(&good), None).is_ok());
+        // Etag-derived hash fallback when metadata has no hash.
+        assert!(check_downloaded_file(&p, None, Some(&sha)).is_ok());
+        // Size mismatch.
+        let bad_size = HfFileMeta {
+            size: Some(12),
+            sha256: None,
+        };
+        assert!(check_downloaded_file(&p, Some(&bad_size), None).is_err());
+        // Hash mismatch.
+        let bad_sha = HfFileMeta {
+            size: Some(11),
+            sha256: Some("0".repeat(64)),
+        };
+        assert!(check_downloaded_file(&p, Some(&bad_sha), None).is_err());
+        // Empty file never verifies.
+        let empty = dir.join("empty.onnx");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(check_downloaded_file(&empty, None, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_model_downloaded_layouts() {
+        let root = std::env::temp_dir().join(format!("blom-models-{}", std::process::id()));
+        let models_dir = root.join("models");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let ctx = TaggerCtx {
+            models_dir: models_dir.clone(),
+            custom_models_dir: root.join("custom_models"),
+            data_dir: root.clone(),
+        };
+        // Bare files at the models root must NOT count for any model.
+        std::fs::write(models_dir.join("model.onnx"), b"x").unwrap();
+        std::fs::write(models_dir.join("selected_tags.csv"), b"x").unwrap();
+        assert!(!is_model_downloaded(&ctx, "wd-eva02-large-tagger-v3"));
+        assert!(!is_model_downloaded(&ctx, "wd-vit-tagger-v3"));
+        // Partial HF layout (model only) is not downloaded.
+        let snap = models_dir
+            .join("models--SmilingWolf--wd-eva02-large-tagger-v3")
+            .join("snapshots")
+            .join("abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("model.onnx"), b"weights").unwrap();
+        assert!(!is_model_downloaded(&ctx, "wd-eva02-large-tagger-v3"));
+        // Complete HF layout counts.
+        std::fs::write(snap.join("selected_tags.csv"), b"name,category\na,0\n").unwrap();
+        assert!(is_model_downloaded(&ctx, "wd-eva02-large-tagger-v3"));
+        // Other models still not downloaded (no cross-model leakage).
+        assert!(!is_model_downloaded(&ctx, "wd-vit-tagger-v3"));
+        // Empty files do not count.
+        let snap2 = models_dir
+            .join("models--SmilingWolf--wd-vit-tagger-v3")
+            .join("snapshots")
+            .join("def456");
+        std::fs::create_dir_all(&snap2).unwrap();
+        std::fs::write(snap2.join("model.onnx"), b"").unwrap();
+        std::fs::write(snap2.join("selected_tags.csv"), b"x").unwrap();
+        assert!(!is_model_downloaded(&ctx, "wd-vit-tagger-v3"));
+        // Repo-scoped direct layout counts.
+        let direct = models_dir.join("SmilingWolf--wd-vit-tagger-v3");
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(direct.join("model.onnx"), b"weights").unwrap();
+        std::fs::write(direct.join("selected_tags.csv"), b"x").unwrap();
+        assert!(is_model_downloaded(&ctx, "wd-vit-tagger-v3"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn job_create_writes_promoted_checkpoints() {
+        let root = std::env::temp_dir().join(format!("blom-jobckpt-{}", std::process::id()));
+        let jobs_dir = root.join("jobs");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut local: HashMap<i32, (Vec<f64>, Vec<Vec<f32>>)> = HashMap::new();
+        local.insert(5, (vec![0.5, 1.5], vec![vec![0.9f32]]));
+        let mut external: HashMap<i32, (Vec<f64>, Vec<Vec<PredictedTag>>)> = HashMap::new();
+        external.insert(
+            6,
+            (
+                vec![0.5, 1.5],
+                vec![vec![PredictedTag::new("a", "general", 0.8)]],
+            ),
+        );
+        let meta = create_job_files(
+            &jobs_dir,
+            &[5, 6, 7],
+            json!({"model_name": "wd-eva02-large-tagger-v3"}),
+            None,
+            Some(&local),
+            Some(&external),
+        )
+        .unwrap();
+        let job_id = meta.get("id").and_then(Value::as_str).unwrap().to_string();
+        let ckpt_dir = job_checkpoints_dir(&jobs_dir, &job_id);
+        assert!(load_local_frame_checkpoint(&ckpt_dir, 5).is_some());
+        assert!(load_external_frame_checkpoint(&ckpt_dir, 6).is_some());
+        assert!(load_local_frame_checkpoint(&ckpt_dir, 7).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_checkpoints_snapshot_excludes_completed() {
+        let sid = register_foreground_stream(&[1, 2], json!({}));
+        stream_update_local_checkpoint(&sid, 1, &[0.5, 1.5], &[vec![0.9f32]]);
+        stream_update_external_checkpoint(
+            &sid,
+            2,
+            &[0.5, 1.5],
+            &[vec![PredictedTag::new("a", "general", 0.9)]],
+        );
+        stream_record_result(&sid, 1, &[PredictedTag::new("a", "general", 0.9)], true);
+        let (_results, local, external) = stream_snapshot_for_promotion(&sid).unwrap();
+        assert!(!local.contains_key(&1));
+        assert!(external.contains_key(&2));
+        unregister_foreground_stream(&sid);
     }
 }

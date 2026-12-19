@@ -9,6 +9,9 @@ mod batch_share;
 mod cache;
 mod config;
 mod db;
+mod endpoints_admin;
+mod endpoints_misc;
+mod endpoints_tags;
 mod interface_api;
 mod login_rate_limiter;
 mod maintenance;
@@ -519,6 +522,14 @@ async fn main() -> anyhow::Result<()> {
             "/api/ai-tagger/custom-models",
             post(interface_api::ai_tagger_custom_model_upload),
         )
+        .route(
+            "/api/admin/custom-background/upload",
+            post(endpoints_admin::admin_custom_background_upload),
+        )
+        .route(
+            "/api/admin/custom-themes/import",
+            post(endpoints_admin::admin_custom_theme_import),
+        )
         .layer(axum::extract::DefaultBodyLimit::disable());
 
     let app = Router::new()
@@ -541,7 +552,44 @@ async fn main() -> anyhow::Result<()> {
             "/api/admin/update-admin-password",
             post(update_admin_password),
         )
-        .route("/api/admin/settings", get(api::admin_settings))
+        .route(
+            "/api/admin/settings",
+            get(api::admin_settings)
+                .patch(endpoints_admin::admin_settings_patch)
+                .post(endpoints_admin::admin_settings_patch),
+        )
+        .route(
+            "/api/admin/test-redis",
+            post(endpoints_admin::admin_test_redis),
+        )
+        .route(
+            "/api/admin/test-shared-tag-db",
+            post(endpoints_admin::admin_test_shared_tag_db),
+        )
+        .route(
+            "/api/admin/shared-tags/status",
+            get(endpoints_admin::admin_shared_tags_status),
+        )
+        .route(
+            "/api/admin/shared-tags/sync",
+            post(endpoints_admin::admin_shared_tags_sync),
+        )
+        .route(
+            "/api/admin/shared-tags/reconnect",
+            post(endpoints_admin::admin_shared_tags_reconnect),
+        )
+        .route(
+            "/api/system/update/check",
+            get(endpoints_admin::system_update_check),
+        )
+        .route(
+            "/api/system/update/perform",
+            post(endpoints_admin::system_update_perform),
+        )
+        .route(
+            "/api/acknowledgements",
+            get(endpoints_admin::acknowledgements_get),
+        )
         .route("/api/instance-info", get(api::instance_info))
         // P1 read path
         .route("/api/media", get(api::media_list))
@@ -558,14 +606,56 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/media/{id}/file", get(api::media_file))
         .route("/api/media/{id}/thumbnail", get(api::media_thumbnail))
+        .route(
+            "/api/media/{id}/children/reorder",
+            axum::routing::put(endpoints_misc::media_children_reorder_put)
+                .delete(endpoints_misc::media_children_reorder_delete),
+        )
         .route("/api/search", get(api::media_search))
         .route("/api/search/", get(api::media_search))
-        .route("/api/tags", get(api::tags_list_simple))
-        .route("/api/tags/", get(api::tags_list_simple))
+        .route("/api/search/random", get(endpoints_tags::search_random))
+        .route(
+            "/api/search/syntax-guide",
+            get(endpoints_tags::search_syntax_guide),
+        )
+        .route(
+            "/api/media/preview-description",
+            post(endpoints_tags::preview_description),
+        )
+        .route(
+            "/api/tags",
+            get(api::tags_list_simple).post(endpoints_tags::create_tag),
+        )
+        .route(
+            "/api/tags/",
+            get(api::tags_list_simple).post(endpoints_tags::create_tag),
+        )
         .route("/api/tags/list", get(api::tags_list_paginated))
         .route("/api/tags/list/", get(api::tags_list_paginated))
         .route("/api/tags/autocomplete", get(api::tags_autocomplete))
-        .route("/api/tags/{name}", get(api::tag_detail))
+        .route("/api/tags/related", get(endpoints_tags::tags_related_query))
+        .route(
+            "/api/tags/search-related",
+            get(endpoints_tags::search_related_tags),
+        )
+        .route(
+            "/api/tags/batch-validate",
+            post(endpoints_tags::batch_validate_tags),
+        )
+        .route(
+            "/api/tags/batch-resolve-combined",
+            post(endpoints_tags::batch_resolve_combined_tags),
+        )
+        .route(
+            "/api/tags/{name}",
+            get(api::tag_detail)
+                .patch(endpoints_tags::tag_patch)
+                .delete(endpoints_tags::tag_delete),
+        )
+        .route(
+            "/api/tags/{name}/related",
+            get(endpoints_tags::tag_related_by_name),
+        )
         .route(
             "/api/albums",
             get(api::albums_list).post(tag_album_write::album_create),
@@ -657,9 +747,98 @@ async fn main() -> anyhow::Result<()> {
             "/api/media/url-import/proxy",
             get(url_import::url_import_proxy),
         )
+        .route(
+            "/api/media/url-import/import",
+            post(endpoints_misc::url_import_import),
+        )
+        .route(
+            "/api/booru-import/fetch",
+            post(endpoints_misc::booru_import_fetch),
+        )
+        .route(
+            "/api/booru-import/download",
+            post(endpoints_misc::booru_import_download),
+        )
+        .route(
+            "/api/booru-import/proxy-image",
+            get(endpoints_misc::booru_import_proxy_image),
+        )
+        .route(
+            "/api/admin/get-untracked-file-info",
+            get(endpoints_misc::admin_untracked_file_info),
+        )
+        .route(
+            "/api/admin/get-untracked-file",
+            get(endpoints_misc::admin_untracked_file),
+        )
         .route("/posts.json", get(api::danbooru_posts))
         .route("/posts/{id}", get(api::danbooru_post_single))
         .route("/tags.json", get(api::danbooru_tags))
+        .route(
+            "/explore/posts/popular.json",
+            get(endpoints_misc::danbooru_posts_popular),
+        )
+        .route(
+            "/explore/posts/viewed.json",
+            get(endpoints_misc::danbooru_posts_viewed),
+        )
+        .route("/users.json", get(endpoints_misc::danbooru_users_list))
+        .route(
+            "/users/{id}",
+            get(endpoints_misc::danbooru_user_single).patch(endpoints_misc::danbooru_user_patch),
+        )
+        .route("/profile.json", get(endpoints_misc::danbooru_profile))
+        .route(
+            "/autocomplete.json",
+            get(endpoints_misc::danbooru_autocomplete),
+        )
+        .route(
+            "/related_tag.json",
+            get(endpoints_misc::danbooru_related_tag),
+        )
+        .route("/artists.json", get(endpoints_misc::danbooru_artists_list))
+        .route("/artists/{id}", get(endpoints_misc::danbooru_artist_single))
+        .route("/pools.json", get(endpoints_misc::danbooru_pools_list))
+        .route("/pools/{id}", get(endpoints_misc::danbooru_pool_single))
+        .route(
+            "/counts/posts.json",
+            get(endpoints_misc::danbooru_counts_posts),
+        )
+        .route(
+            "/post_versions.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route("/post_votes.json", get(endpoints_misc::danbooru_empty_stub))
+        .route(
+            "/posts/{id}/favorites.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route(
+            "/forum_topics.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route(
+            "/artist_commentaries.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route("/comments.json", get(endpoints_misc::danbooru_empty_stub))
+        .route(
+            "/explore/posts/searches.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route(
+            "/wiki_pages/{name}",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route("/dmails.json", get(endpoints_misc::danbooru_empty_stub))
+        .route(
+            "/user_name_change_requests.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
+        .route(
+            "/favorite_groups.json",
+            get(endpoints_misc::danbooru_empty_stub),
+        )
         // Interface-support endpoints (admin panel + page-load calls)
         .route(
             "/api/search/qualifier-autocomplete",
@@ -802,11 +981,28 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/tag-implications",
-            get(interface_api::tag_implications_list),
+            get(interface_api::tag_implications_list).post(endpoints_tags::create_implication),
         )
         .route(
             "/api/tag-implications/",
-            get(interface_api::tag_implications_list),
+            get(interface_api::tag_implications_list).post(endpoints_tags::create_implication),
+        )
+        .route(
+            "/api/tag-implications/expand",
+            post(endpoints_tags::expand_implications),
+        )
+        .route(
+            "/api/tag-implications/simulate-apply-all",
+            post(endpoints_tags::simulate_apply_all),
+        )
+        .route(
+            "/api/tag-implications/backfill-implied-tags",
+            post(endpoints_tags::backfill_implied_tags),
+        )
+        .route(
+            "/api/tag-implications/{id}",
+            axum::routing::put(endpoints_tags::update_implication)
+                .delete(endpoints_tags::delete_implication),
         )
         .route(
             "/api/admin/media-stats",
@@ -816,7 +1012,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/stats", get(interface_api::admin_stats))
         .route(
             "/api/admin/near-duplicates",
-            get(interface_api::near_duplicates_get),
+            get(interface_api::near_duplicates_get).put(endpoints_admin::admin_near_duplicates_put),
         )
         .route("/api/admin/themes", get(interface_api::admin_themes))
         .route(
@@ -825,7 +1021,17 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/admin/custom-themes",
-            get(interface_api::admin_custom_themes),
+            get(interface_api::admin_custom_themes)
+                .post(endpoints_admin::admin_custom_theme_create),
+        )
+        .route(
+            "/api/admin/custom-themes/{theme_id}",
+            axum::routing::put(endpoints_admin::admin_custom_theme_update)
+                .delete(endpoints_admin::admin_custom_theme_delete),
+        )
+        .route(
+            "/api/admin/custom-themes/{theme_id}/export",
+            get(endpoints_admin::admin_custom_theme_export),
         )
         .route("/api/admin/languages", get(interface_api::admin_languages))
         .route(

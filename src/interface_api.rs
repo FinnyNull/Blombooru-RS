@@ -20,7 +20,6 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 macro_rules! bind_all {
@@ -3262,35 +3261,13 @@ pub async fn clear_cache(
 
 // ---------------- AI tagger status (read-only until P5 inference) ----------------
 
-fn model_downloaded(models_dir: &std::path::Path, model_name: &str) -> bool {
-    let lower = model_name.to_lowercase();
-    let core = lower
-        .strip_suffix("-fp16")
-        .or_else(|| lower.strip_suffix("-fp32"))
-        .or_else(|| lower.strip_suffix("-int8"))
-        .unwrap_or(&lower)
-        .to_string();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(models_dir.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = p.to_string_lossy().to_lowercase();
-            if name.contains(&lower) || name.contains(&core) {
-                return true;
-            }
-            if p.is_dir() {
-                stack.push((p, depth + 1));
-            }
-        }
-    }
-    false
-}
+// NOTE: the former lenient filename scan (`model_downloaded`) was removed:
+// any path containing the model name counted as "downloaded", which falsely
+// reported missing/partial installs as ready. `is_downloaded` now comes
+// solely from `build_model_descriptor` -> `ai_tagger::is_model_downloaded`,
+// which requires every required file of the active repo to exist (non-empty)
+// in the HF cache layout `data/models/models--<owner>--<repo>/snapshots/...`
+// or the repo-scoped direct layouts. See `ai_tagger::find_repo_file`.
 
 pub async fn ai_tagger_status(
     State(state): State<Arc<AppState>>,
@@ -3373,11 +3350,6 @@ pub async fn ai_tagger_models(
                 "is_downloading".into(),
                 json!(state.ai_tagger.is_downloading(&id)),
             );
-            if obj.get("is_downloaded").and_then(Value::as_bool) == Some(false)
-                && model_downloaded(&ctx.models_dir, &id)
-            {
-                obj.insert("is_downloaded".into(), json!(true));
-            }
         }
     }
     Json(json!(models)).into_response()
@@ -3499,13 +3471,10 @@ pub async fn ai_tagger_model_status(
             )
         }
     };
-    let mut is_downloaded = desc
+    let is_downloaded = desc
         .get("is_downloaded")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if !is_downloaded && model_downloaded(&ctx.models_dir, &model_name) {
-        is_downloaded = true;
-    }
     Json(json!({
         "model_name": model_name,
         "display_name": desc.get("display_name").cloned().unwrap_or_else(|| json!(model_name)),
@@ -3576,6 +3545,9 @@ fn predict_params_from(req: &Value, wd: &Value) -> ai_tagger::PredictOneParams {
                     .collect()
             })
             .unwrap_or_default(),
+        frame_checkpoint: None,
+        on_frame_progress: None,
+        on_frame_checkpoint: None,
     }
 }
 
@@ -4109,9 +4081,18 @@ impl futures_core::Stream for ChanStream {
         }
         match self.rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(ev)) => {
+                // Raw string events are emitted verbatim (SSE heartbeats).
+                if let Some(raw) = ev.as_str() {
+                    return std::task::Poll::Ready(Some(Ok(axum::body::Bytes::from(
+                        raw.to_string(),
+                    ))));
+                }
+                // Per-item predict-stream errors are non-terminal; stream
+                // end is signalled by `complete`/`cancelled` or channel close
+                // (the download path closes its channel after an error event).
                 let terminal = matches!(
                     ev.get("type").and_then(Value::as_str),
-                    Some("complete") | Some("error") | Some("cancelled")
+                    Some("complete") | Some("cancelled")
                 );
                 if terminal {
                     self.done = true;
@@ -4168,8 +4149,16 @@ pub async fn ai_tagger_predict_stream(
         apply_sse_headers(resp.headers_mut());
         return resp;
     }
-    // Existing tags for has_new_tags bookkeeping (stream promotion).
+    // Resolve media files upfront (upstream predict-stream): missing media
+    // or missing files are reported as upfront error events and do not
+    // count toward `total`.
     let pool_opt = state.pool.read().await.clone();
+    let (base_dir, original_dir) = {
+        let s = state.settings.read().await;
+        (s.base_dir.clone(), s.original_dir())
+    };
+    let mut file_info: Vec<i32> = Vec::new();
+    let mut failed_ids: Vec<i32> = Vec::new();
     let mut existing_map: HashMap<i32, HashSet<String>> = HashMap::new();
     if let Some(pool) = pool_opt.as_ref() {
         let tags_map = crate::api::fetch_media_tags(pool, &media_ids).await;
@@ -4179,6 +4168,24 @@ pub async fn ai_tagger_predict_stream(
                 tags.iter().map(|t| t.row.name.to_lowercase()).collect(),
             );
         }
+        for media_id in &media_ids {
+            match fetch_media_by_id(pool, *media_id).await {
+                Some(row)
+                    if ai_tagger::find_media_file(
+                        &original_dir,
+                        &row.filename,
+                        &row.path,
+                        &base_dir,
+                    )
+                    .is_some() =>
+                {
+                    file_info.push(*media_id);
+                }
+                _ => failed_ids.push(*media_id),
+            }
+        }
+    } else {
+        file_info = media_ids.clone();
     }
     let effective_model = if ext_enabled {
         let provider =
@@ -4208,55 +4215,127 @@ pub async fn ai_tagger_predict_stream(
     );
     let stream_id = ai_tagger::register_foreground_stream(&media_ids, snapshot);
 
-    let mut out = String::from(": heartbeat\n\n");
-    out.push_str(&format!(
-        "data: {}\n\n",
-        json!({"type": "session", "stream_id": stream_id})
-    ));
-    let total = media_ids.len();
-    let mut processed = 0usize;
-    let mut promoted = false;
-    for media_id in &media_ids {
-        if ai_tagger::stream_is_promoted(&stream_id) {
-            promoted = true;
-            break;
-        }
-        match ai_tagger::predict_media(&state, *media_id, &pp, None).await {
-            Ok((tags, _used)) => {
-                processed += 1;
-                let cur = existing_map.get(media_id).cloned().unwrap_or_default();
-                let has_new = tags
-                    .iter()
-                    .any(|t| !cur.contains(&t.name.replace(' ', "_").to_lowercase()));
-                ai_tagger::stream_record_result(&stream_id, *media_id, &tags, has_new);
-                out.push_str(&format!(
-                    "data: {}\n\n",
-                    json!({
-                        "type": "result",
-                        "media_id": media_id,
-                        "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
-                        "progress": processed,
-                        "total": total,
-                    })
-                ));
+    // True SSE streaming (upstream `generate()`): events are sent as each
+    // media/frame completes instead of buffering the whole response.
+    // Frame progress (`frame_progress` events) and in-flight checkpoints
+    // feed promotion to a background job without losing partial work.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let stop_heartbeat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let tx_hb = tx.clone();
+        let stop_hb = stop_heartbeat.clone();
+        tokio::spawn(async move {
+            let mut ticks = 0u32;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if stop_hb.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                ticks += 1;
+                if ticks >= 10 {
+                    ticks = 0;
+                    if tx_hb
+                        .send(Value::String(": heartbeat\n\n".to_string()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
-            Err(ai_tagger::PredictError::Http(_s, detail)) => {
-                ai_tagger::stream_record_error(&stream_id, *media_id, &detail);
-                out.push_str(&format!(
-                    "data: {}\n\n",
-                    json!({"type": "error", "media_id": media_id, "error": detail})
-                ));
+        });
+    }
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(Value::String(": heartbeat\n\n".to_string()));
+        let _ = tx.send(json!({"type": "session", "stream_id": stream_id}));
+        for media_id in &failed_ids {
+            ai_tagger::stream_record_error(&stream_id, *media_id, "File not found");
+            let _ = tx.send(json!({
+                "type": "error", "media_id": media_id, "error": "File not found",
+            }));
+        }
+        let total = file_info.len();
+        let mut processed = 0usize;
+        let mut promoted = false;
+        if !file_info.is_empty() {
+            for media_id in &file_info {
+                if ai_tagger::stream_is_promoted(&stream_id) {
+                    promoted = true;
+                    break;
+                }
+                let mut media_pp = pp.clone();
+                {
+                    let tx_prog = tx.clone();
+                    let mid = *media_id;
+                    media_pp.on_frame_progress =
+                        Some(Arc::new(move |done: i64, frames_total: i64| {
+                            let _ = tx_prog.send(json!({
+                                "type": "frame_progress",
+                                "media_id": mid,
+                                "frames_done": done,
+                                "frames_total": frames_total,
+                            }));
+                        }));
+                }
+                {
+                    let sid = stream_id.clone();
+                    let mid = *media_id;
+                    media_pp.on_frame_checkpoint = Some(Arc::new(
+                        move |ckpt: ai_tagger::FrameCheckpoint| match ckpt {
+                            ai_tagger::FrameCheckpoint::Local { timestamps, scores } => {
+                                ai_tagger::stream_update_local_checkpoint(
+                                    &sid,
+                                    mid,
+                                    &timestamps,
+                                    &scores,
+                                );
+                            }
+                            ai_tagger::FrameCheckpoint::External(ec) => {
+                                ai_tagger::stream_update_external_checkpoint(
+                                    &sid,
+                                    mid,
+                                    &ec.timestamps,
+                                    &ec.frame_tags,
+                                );
+                            }
+                        },
+                    ));
+                }
+                match ai_tagger::predict_media(&state2, *media_id, &media_pp, None).await {
+                    Ok((tags, _used)) => {
+                        processed += 1;
+                        let cur = existing_map.get(media_id).cloned().unwrap_or_default();
+                        let has_new = tags
+                            .iter()
+                            .any(|t| !cur.contains(&t.name.replace(' ', "_").to_lowercase()));
+                        ai_tagger::stream_record_result(&stream_id, *media_id, &tags, has_new);
+                        let _ = tx.send(json!({
+                            "type": "result",
+                            "media_id": media_id,
+                            "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
+                            "progress": processed,
+                            "total": total,
+                        }));
+                    }
+                    Err(ai_tagger::PredictError::Http(_s, detail)) => {
+                        ai_tagger::stream_record_error(&stream_id, *media_id, &detail);
+                        let _ = tx.send(json!({
+                            "type": "error", "media_id": media_id, "error": detail,
+                        }));
+                    }
+                }
             }
         }
-    }
-    if !promoted {
-        out.push_str(&format!(
-            "data: {}\n\n",
-            json!({"type": "complete", "total": processed})
-        ));
-    }
-    ai_tagger::unregister_foreground_stream(&stream_id);
-    let mut resp = axum::body::Body::from(out).into_response();
+        if !promoted {
+            let _ = tx.send(json!({"type": "complete", "total": processed}));
+        }
+        stop_heartbeat.store(true, std::sync::atomic::Ordering::SeqCst);
+        ai_tagger::unregister_foreground_stream(&stream_id);
+    });
+
+    let stream = ChanStream { rx, done: false };
+    let body = axum::body::Body::from_stream(stream);
+    let mut resp = body.into_response();
     apply_sse_headers(resp.headers_mut());
     resp
 }
@@ -4889,7 +4968,14 @@ pub async fn ai_tagger_job_create(
         .and_then(Value::as_array)
         .cloned();
     let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
-    match ai_tagger::create_job_files(&jobs_dir, &media_ids, snapshot, initial_results.as_deref()) {
+    match ai_tagger::create_job_files(
+        &jobs_dir,
+        &media_ids,
+        snapshot,
+        initial_results.as_deref(),
+        None,
+        None,
+    ) {
         Ok(job) => {
             if job.get("status").and_then(Value::as_str) == Some("queued") {
                 if let Some(id) = job.get("id").and_then(Value::as_str).map(|s| s.to_string()) {

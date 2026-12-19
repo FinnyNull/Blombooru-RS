@@ -257,12 +257,49 @@ fn jpeg_exif_tags_bytes(bytes: &[u8]) -> HashMap<u16, String> {
     out
 }
 
-/// JPEG APP1 XMP segment (`http://ns.adobe.com/xap/1.0/\0` prefix), if present.
-fn jpeg_xmp_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Extract the `xmpNote:HasExtendedXMP` GUID (32 hex chars) from a main
+/// XMP packet, whether it appears as an attribute or element value.
+fn extended_xmp_guid(main_packet: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(main_packet);
+    let idx = text.find("HasExtendedXMP")?;
+    let tail = &text[idx + "HasExtendedXMP".len()..];
+    let mut run = String::new();
+    for ch in tail.chars() {
+        if ch.is_ascii_hexdigit() {
+            run.push(ch);
+            if run.len() == 32 {
+                return Some(run.to_lowercase());
+            }
+        } else if !run.is_empty() {
+            // First hex run after the name is the value; a shorter run
+            // means this occurrence was not the value — stop scanning
+            // this occurrence rather than guessing later attributes.
+            if run.len() >= 32 {
+                return Some(run[..32].to_lowercase());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// JPEG APP1 XMP packets: the main packet (`http://ns.adobe.com/xap/1.0/\0`
+/// prefix) plus, when present, the reassembled Extended XMP packet from
+/// `http://ns.adobe.com/xmp/extension/\0` segments (Adobe XMP
+/// specification, part 3: 32-char GUID, u32 total length, u32 chunk
+/// offset, then chunk data). Extended chunks are accepted only when
+/// their GUID matches the main packet's `HasExtendedXMP` value and the
+/// reassembled bytes are complete; otherwise the main packet alone is
+/// returned.
+fn jpeg_xmp_packets(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return None;
+        return out;
     }
     const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_NS: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    let mut main: Option<Vec<u8>> = None;
+    let mut ext_segments: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
     let mut i = 2usize;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
@@ -276,15 +313,80 @@ fn jpeg_xmp_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
         if len < 2 || i + 2 + len > bytes.len() {
             break;
         }
-        if marker == 0xE1
-            && bytes.len() >= i + 4 + XMP_NS.len()
-            && &bytes[i + 4..i + 4 + XMP_NS.len()] == XMP_NS
-        {
-            return Some(bytes[i + 4 + XMP_NS.len()..i + 2 + len].to_vec());
+        if marker == 0xE1 {
+            let payload = &bytes[i + 4..i + 2 + len];
+            if payload.len() >= XMP_NS.len() && &payload[..XMP_NS.len()] == XMP_NS {
+                if main.is_none() {
+                    main = Some(payload[XMP_NS.len()..].to_vec());
+                }
+            } else if payload.len() >= EXT_NS.len() + 40 && &payload[..EXT_NS.len()] == EXT_NS {
+                let rest = &payload[EXT_NS.len()..];
+                let guid = String::from_utf8_lossy(&rest[0..32]).to_lowercase();
+                let total = u32::from_be_bytes([rest[32], rest[33], rest[34], rest[35]]);
+                let offset = u32::from_be_bytes([rest[36], rest[37], rest[38], rest[39]]);
+                if guid.len() == 32 && total > 0 {
+                    ext_segments.push((guid, total, offset, rest[40..].to_vec()));
+                }
+            }
         }
         i += 2 + len;
     }
-    None
+    let Some(main_packet) = main else {
+        return out;
+    };
+    out.push(main_packet.clone());
+    if !ext_segments.is_empty() {
+        if let Some(want) = extended_xmp_guid(&main_packet) {
+            let segs: Vec<&(String, u32, u32, Vec<u8>)> = ext_segments
+                .iter()
+                .filter(|(g, _, _, _)| g == &want)
+                .collect();
+            if let Some(assembled) = assemble_extended_xmp(&segs) {
+                out.push(assembled);
+            }
+        }
+    }
+    out
+}
+
+/// Reassemble Extended XMP chunks (any order) into the full packet.
+/// Returns None on inconsistent totals, out-of-range chunks, conflicts,
+/// gaps, or an implausible total size.
+fn assemble_extended_xmp(segs: &[&(String, u32, u32, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut total: Option<u32> = None;
+    for (_, t, _, _) in segs {
+        match total {
+            None => total = Some(*t),
+            Some(prev) if prev != *t => return None,
+            _ => {}
+        }
+    }
+    let total = total? as usize;
+    if total == 0 || total > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; total];
+    let mut filled = vec![false; total];
+    for (_, _, offset, chunk) in segs {
+        let start = *offset as usize;
+        let end = start.checked_add(chunk.len())?;
+        if end > total {
+            return None;
+        }
+        for (j, b) in chunk.iter().enumerate() {
+            let pos = start + j;
+            if filled[pos] && buf[pos] != *b {
+                return None;
+            }
+            buf[pos] = *b;
+            filled[pos] = true;
+        }
+    }
+    if filled.iter().all(|f| *f) {
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 /// Iterate PNG chunks: (type, data).
@@ -328,10 +430,468 @@ fn webp_chunks(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
     out
 }
 
+/// True when `b` starts with a TIFF header (`II*\0` or `MM\0*`).
+fn is_tiff_start(b: &[u8]) -> bool {
+    b.len() >= 4 && (&b[0..4] == b"II*\0" || &b[0..4] == b"MM\0*")
+}
+
+/// Parse an EXIF item/box payload: HEIF/JXL `Exif` payloads may start
+/// with a u32 offset to the TIFF header (usually 4); bare TIFF payloads
+/// start directly with the TIFF header.
+fn parse_exif_item_payload(data: &[u8]) -> HashMap<u16, String> {
+    if is_tiff_start(data) {
+        return parse_tiff_tags(data);
+    }
+    if data.len() >= 8 {
+        let off = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if off >= 4 && off < data.len() && is_tiff_start(&data[off..]) {
+            return parse_tiff_tags(&data[off..]);
+        }
+    }
+    HashMap::new()
+}
+
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    typ: [u8; 4],
+    start: usize,
+    end: usize,
+}
+
+/// Iterate ISO-BMFF / JPEG XL boxes in `data[start..end]`: u32 BE size
+/// (1 = u64 largesize follows, 0 = extends to `end`), 4-byte type.
+/// Stops at the first malformed/truncated box.
+fn bmff_boxes(data: &[u8], mut pos: usize, end: usize) -> Vec<BoxSpan> {
+    let mut out = Vec::new();
+    let end = end.min(data.len());
+    while pos + 8 <= end {
+        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let typ: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let (size, header) = match size32 {
+            0 => (end - pos, 8usize),
+            1 => {
+                if pos + 16 > end {
+                    break;
+                }
+                let large = u64::from_be_bytes([
+                    data[pos + 8],
+                    data[pos + 9],
+                    data[pos + 10],
+                    data[pos + 11],
+                    data[pos + 12],
+                    data[pos + 13],
+                    data[pos + 14],
+                    data[pos + 15],
+                ]);
+                if large > usize::MAX as u64 {
+                    break;
+                }
+                (large as usize, 16usize)
+            }
+            n => (n as usize, 8usize),
+        };
+        if size < header || pos + size > end {
+            break;
+        }
+        out.push(BoxSpan {
+            typ,
+            start: pos + header,
+            end: pos + size,
+        });
+        pos += size;
+    }
+    out
+}
+
+fn read_be_uint(data: &[u8], pos: &mut usize, size: usize) -> Option<u64> {
+    if size == 0 {
+        return Some(0);
+    }
+    let slice = data.get(*pos..*pos + size)?;
+    let mut v: u64 = 0;
+    for b in slice {
+        v = (v << 8) | (*b as u64);
+    }
+    *pos += size;
+    Some(v)
+}
+
+fn read_cstring(data: &[u8], pos: &mut usize) -> String {
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
+    if *pos < data.len() {
+        *pos += 1;
+    }
+    s
+}
+
+/// True for AVIF/HEIF-family files: `ftyp` whose major or a compatible
+/// brand is avif/avis/heic/heif/heix/hevc/heim/heis/hevm/mif1/mif2/msf1.
+fn is_bmff_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    const BRANDS: &[&[u8; 4]] = &[
+        b"avif", b"avis", b"heic", b"heif", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"mif1",
+        b"mif2", b"msf1",
+    ];
+    let ftyp_end = bmff_boxes(bytes, 0, bytes.len())
+        .first()
+        .map(|b| b.end)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let mut pos = 8usize;
+    while pos + 4 <= ftyp_end {
+        let brand = &bytes[pos..pos + 4];
+        if BRANDS.iter().any(|b| b.as_slice() == brand) {
+            return true;
+        }
+        pos += 4;
+    }
+    false
+}
+
+/// Extract EXIF payloads and XMP packets from an AVIF/HEIF `meta` box via
+/// its `iinf` (item types/content types) and `iloc` (item extents)
+/// tables. Item types handled: `Exif`, and `mime` items whose content
+/// type mentions rdf/xml/xmp. Returns (exif_payloads, xmp_packets).
+fn bmff_metadata_items(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut exif_payloads: Vec<Vec<u8>> = Vec::new();
+    let mut xmp_packets: Vec<Vec<u8>> = Vec::new();
+    let top = bmff_boxes(bytes, 0, bytes.len());
+    let Some(meta) = top.iter().find(|b| &b.typ == b"meta") else {
+        return (exif_payloads, xmp_packets);
+    };
+    if meta.start + 4 > meta.end {
+        return (exif_payloads, xmp_packets);
+    }
+    let children = bmff_boxes(bytes, meta.start + 4, meta.end);
+    // Direct metadata boxes some muxers place in meta (not via items).
+    for child in &children {
+        if &child.typ == b"xml " || &child.typ == b"XMP " {
+            let payload = bytes[child.start..child.end].to_vec();
+            if !payload.is_empty() {
+                xmp_packets.push(payload);
+            }
+        } else if &child.typ == b"Exif" {
+            exif_payloads.push(bytes[child.start..child.end].to_vec());
+        }
+    }
+    if !exif_payloads.is_empty() && !xmp_packets.is_empty() {
+        return (exif_payloads, xmp_packets);
+    }
+    // iinf: item_id -> (item_type, content_type)
+    let mut item_info: HashMap<u32, (String, String)> = HashMap::new();
+    if let Some(iinf) = children.iter().find(|b| &b.typ == b"iinf") {
+        let payload = &bytes[iinf.start..iinf.end];
+        let mut pos = 4usize; // version/flags
+        let version = payload.first().copied().unwrap_or(0);
+        if version == 0 {
+            pos += 2;
+        } else {
+            pos += 4;
+        }
+        if pos <= payload.len() {
+            let infe_boxes = bmff_boxes(bytes, iinf.start + pos, iinf.end);
+            for infe in infe_boxes {
+                let p = &bytes[infe.start..infe.end];
+                if p.is_empty() {
+                    continue;
+                }
+                let iver = p[0];
+                let mut cur = 4usize; // version/flags
+                let item_id = if iver >= 3 {
+                    let Some(id) = read_be_uint(p, &mut cur, 4) else {
+                        continue;
+                    };
+                    id as u32
+                } else {
+                    let Some(id) = read_be_uint(p, &mut cur, 2) else {
+                        continue;
+                    };
+                    id as u32
+                };
+                let Some(_) = read_be_uint(p, &mut cur, 2) else {
+                    continue;
+                }; // protection index
+                if cur + 4 > p.len() {
+                    continue;
+                }
+                let item_type = String::from_utf8_lossy(&p[cur..cur + 4]).into_owned();
+                cur += 4;
+                let _item_name = read_cstring(p, &mut cur);
+                let mut content_type = String::new();
+                if item_type == "mime" && cur < p.len() {
+                    content_type = read_cstring(p, &mut cur);
+                }
+                item_info.insert(item_id, (item_type, content_type));
+            }
+        }
+    }
+    // iloc: item_id -> extents (construction_method 0 = file offsets)
+    if let Some(iloc) = children.iter().find(|b| &b.typ == b"iloc") {
+        let p = &bytes[iloc.start..iloc.end];
+        if p.len() >= 6 {
+            let version = p[0];
+            let offset_size = (p[4] >> 4) as usize;
+            let length_size = (p[4] & 0x0F) as usize;
+            let base_offset_size = (p[5] >> 4) as usize;
+            let index_size = if version == 1 || version == 2 {
+                (p[5] & 0x0F) as usize
+            } else {
+                0
+            };
+            let mut cur = 6usize;
+            let item_count = if version < 2 {
+                read_be_uint(p, &mut cur, 2)
+            } else {
+                read_be_uint(p, &mut cur, 4)
+            };
+            if let Some(count) = item_count {
+                for _ in 0..count.min(10_000) {
+                    let item_id = if version < 2 {
+                        read_be_uint(p, &mut cur, 2)
+                    } else {
+                        read_be_uint(p, &mut cur, 4)
+                    };
+                    let Some(item_id) = item_id else { break };
+                    let construction_method = if version == 1 || version == 2 {
+                        match read_be_uint(p, &mut cur, 2) {
+                            Some(v) => v,
+                            None => break,
+                        }
+                    } else {
+                        0
+                    };
+                    if read_be_uint(p, &mut cur, 2).is_none() {
+                        break;
+                    } // data_reference_index
+                    let base_offset = match read_be_uint(p, &mut cur, base_offset_size) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    let extent_count = match read_be_uint(p, &mut cur, 2) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    let mut payload: Vec<u8> = Vec::new();
+                    let mut ok = true;
+                    for _ in 0..extent_count.min(10_000) {
+                        if index_size > 0 && read_be_uint(p, &mut cur, index_size).is_none() {
+                            ok = false;
+                            break;
+                        }
+                        let off = match read_be_uint(p, &mut cur, offset_size) {
+                            Some(v) => v,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let len = match read_be_uint(p, &mut cur, length_size) {
+                            Some(v) => v,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        if construction_method == 0 {
+                            let start = base_offset.saturating_add(off) as usize;
+                            let end = (start as u64).saturating_add(len);
+                            if end > bytes.len() as u64 {
+                                ok = false;
+                                break;
+                            }
+                            payload.extend_from_slice(&bytes[start..end as usize]);
+                        }
+                    }
+                    if !ok || payload.is_empty() || construction_method != 0 {
+                        continue;
+                    }
+                    if let Some((item_type, content_type)) = item_info.get(&(item_id as u32)) {
+                        if item_type == "Exif" {
+                            exif_payloads.push(payload);
+                        } else if item_type == "mime"
+                            && (content_type.contains("rdf")
+                                || content_type.contains("xml")
+                                || content_type.contains("xmp"))
+                        {
+                            xmp_packets.push(payload);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (exif_payloads, xmp_packets)
+}
+
+/// True for JPEG XL files: container signature box (`JXL `) or a bare
+/// codestream (`FF 0A` marker).
+fn is_jxl(bytes: &[u8]) -> bool {
+    (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+}
+
+/// Collect top-level JPEG XL `xml ` (XMP) and `Exif` box payloads.
+/// Codestream-only files have no container boxes here (metadata boxes
+/// inside the codestream follow frame data and cannot be located
+/// without full codestream parsing); callers fall back to an XMP scan.
+fn jxl_metadata_items(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut exif_payloads: Vec<Vec<u8>> = Vec::new();
+    let mut xmp_packets: Vec<Vec<u8>> = Vec::new();
+    for b in bmff_boxes(bytes, 0, bytes.len()) {
+        if &b.typ == b"xml " {
+            let payload = bytes[b.start..b.end].to_vec();
+            if !payload.is_empty() {
+                xmp_packets.push(payload);
+            }
+        } else if &b.typ == b"Exif" {
+            exif_payloads.push(bytes[b.start..b.end].to_vec());
+        }
+    }
+    (exif_payloads, xmp_packets)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+/// Fallback XMP recovery for BMFF/JXL files whose box tables yielded no
+/// packet (e.g. codestream-embedded XMP): locate complete
+/// `<x:xmpmeta>...</x:xmpmeta>` / `<rdf:RDF>...</rdf:RDF>` spans. The
+/// markers are distinctive enough that coincidental matches in image
+/// data are not a practical concern; partial spans are ignored.
+fn scan_xmp_packets(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (open, close) in [
+        (&b"<x:xmpmeta"[..], &b"</x:xmpmeta>"[..]),
+        (&b"<rdf:RDF"[..], &b"</rdf:RDF>"[..]),
+    ] {
+        let mut from = 0usize;
+        while out.len() < 4 {
+            let Some(start) = find_subslice(bytes, open, from) else {
+                break;
+            };
+            let Some(close_at) = find_subslice(bytes, close, start) else {
+                break;
+            };
+            let end = close_at + close.len();
+            let packet = bytes[start..end].to_vec();
+            if !packet.is_empty() && !out.contains(&packet) {
+                out.push(packet);
+            }
+            from = end;
+        }
+    }
+    out
+}
+
+fn gif_read_subblocks(bytes: &[u8], pos: &mut usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    while *pos < bytes.len() {
+        let size = bytes[*pos] as usize;
+        *pos += 1;
+        if size == 0 {
+            break;
+        }
+        let Some(chunk) = bytes.get(*pos..(*pos).saturating_add(size)) else {
+            break;
+        };
+        out.extend_from_slice(chunk);
+        *pos += size;
+    }
+    out
+}
+
+/// GIF XMP via the Adobe Application Extension (`XMP Data` / `XMP`
+/// identifier, sub-blocks concatenated). GIF89a defines no EXIF/TIFF
+/// slot — there is no standard EXIF location in GIF (and Pillow's
+/// `getexif()` likewise returns nothing for GIF), so EXIF extraction
+/// deliberately returns nothing for GIF instead of scanning image data
+/// for TIFF-looking bytes.
+fn gif_xmp_packets(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if bytes.len() < 13 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return out;
+    }
+    let mut pos = 13usize; // header (6) + logical screen descriptor (7)
+    let packed = bytes[10];
+    if packed & 0x80 != 0 {
+        let gct_size = 3 * (1usize << ((packed & 0x07) + 1));
+        pos = pos.saturating_add(gct_size);
+    }
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3B => break, // trailer
+            0x21 => {
+                pos += 1;
+                let Some(&label) = bytes.get(pos) else { break };
+                pos += 1;
+                if label == 0xFF {
+                    let Some(&bs) = bytes.get(pos) else { break };
+                    pos += 1;
+                    let bs = bs as usize;
+                    let Some(app) = bytes.get(pos..pos.saturating_add(bs)) else {
+                        break;
+                    };
+                    let is_xmp =
+                        app.len() >= 11 && &app[0..8] == b"XMP Data" && &app[8..11] == b"XMP";
+                    pos += bs;
+                    let data = gif_read_subblocks(bytes, &mut pos);
+                    if is_xmp && !data.is_empty() {
+                        out.push(data);
+                    }
+                } else if label == 0xF9 {
+                    // Graphic Control: one sized block + terminator.
+                    let Some(&bs) = bytes.get(pos) else { break };
+                    pos += 1 + bs as usize;
+                    if bytes.get(pos) == Some(&0) {
+                        pos += 1;
+                    }
+                } else {
+                    let _ = gif_read_subblocks(bytes, &mut pos);
+                }
+            }
+            0x2C => {
+                // Image separator + 9-byte descriptor.
+                pos += 1;
+                let Some(desc) = bytes.get(pos..pos.saturating_add(9)) else {
+                    break;
+                };
+                let local = desc[8];
+                pos += 9;
+                if local & 0x80 != 0 {
+                    pos = pos.saturating_add(3 * (1usize << ((local & 0x07) + 1)));
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // LZW minimum code size
+                let _ = gif_read_subblocks(bytes, &mut pos);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 /// EXIF tags from any supported still container, by magic bytes (not by
 /// extension): JPEG APP1 `Exif\0\0`, PNG `eXIf` chunk (raw TIFF), WebP
-/// `EXIF` chunk (raw TIFF), or a bare TIFF file. Mirrors what upstream
-/// gets from Pillow's `getexif()` across formats.
+/// `EXIF` chunk (raw TIFF), a bare TIFF file, AVIF/HEIF `Exif` items
+/// (via `meta`/`iloc`), and JPEG XL `Exif` boxes. GIF has no standard
+/// EXIF slot (see `gif_xmp_packets`); codestream-only JXL EXIF lives
+/// behind frame data and is not located without new dependencies.
+/// Mirrors what upstream gets from Pillow's `getexif()` across formats.
 pub(crate) fn embedded_exif_tags(path: &Path) -> HashMap<u16, String> {
     let out = HashMap::new();
     let Ok(bytes) = std::fs::read(path) else {
@@ -363,27 +923,63 @@ pub(crate) fn embedded_exif_tags_bytes(bytes: &[u8]) -> HashMap<u16, String> {
     if bytes.len() >= 4 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
         return parse_tiff_tags(bytes);
     }
+    if is_bmff_image(bytes) {
+        let (payloads, _) = bmff_metadata_items(bytes);
+        for payload in &payloads {
+            let tags = parse_exif_item_payload(payload);
+            if !tags.is_empty() {
+                return tags;
+            }
+        }
+        return HashMap::new();
+    }
+    if is_jxl(bytes) {
+        let (payloads, _) = jxl_metadata_items(bytes);
+        for payload in &payloads {
+            let tags = parse_exif_item_payload(payload);
+            if !tags.is_empty() {
+                return tags;
+            }
+        }
+        return HashMap::new();
+    }
+    // GIF: no standard EXIF location (see gif_xmp_packets).
     HashMap::new()
 }
 
-/// Embedded XMP packets from any supported still container, in file order:
-/// PNG `XML:com.adobe.xmp` text chunks (via the shared ordered text-chunk
-/// parser), JPEG APP1 XMP segment, and WebP `XMP ` chunk.
+/// Embedded XMP packets from any supported still container, in file
+/// order: PNG `XML:com.adobe.xmp` text chunks (via the shared ordered
+/// text-chunk parser), JPEG APP1 main + Extended XMP segments, WebP
+/// `XMP ` chunk, AVIF/HEIF `mime` metadata items (with a complete-packet
+/// scan fallback), JPEG XL `xml ` boxes (same fallback for
+/// codestream-only files), and GIF `XMP Data` application extensions.
 pub(crate) fn embedded_xmp_packets(path: &Path) -> Vec<Vec<u8>> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
     let mut out: Vec<Vec<u8>> = Vec::new();
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        if let Some(xmp) = jpeg_xmp_bytes(&bytes) {
-            out.push(xmp);
-        }
+        out.extend(jpeg_xmp_packets(&bytes));
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         for (fourcc, data) in webp_chunks(&bytes) {
             if &fourcc == b"XMP " && !data.is_empty() {
                 out.push(data);
             }
         }
+    } else if is_bmff_image(&bytes) {
+        let (_, packets) = bmff_metadata_items(&bytes);
+        out.extend(packets);
+        if out.is_empty() {
+            out.extend(scan_xmp_packets(&bytes));
+        }
+    } else if is_jxl(&bytes) {
+        let (_, packets) = jxl_metadata_items(&bytes);
+        out.extend(packets);
+        if out.is_empty() {
+            out.extend(scan_xmp_packets(&bytes));
+        }
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        out.extend(gif_xmp_packets(&bytes));
     }
     // PNG text chunks are also read through parse_png_text_ordered below by
     // callers that already have them; include them here for completeness
@@ -709,13 +1305,101 @@ fn effective_rel(media: &MediaRow) -> String {
     }
 }
 
-fn stripped_cache_path(base: &Path, hash: &str, effective: &Path) -> PathBuf {
-    let ext = effective
+/// Target (extension, mime, encoder format) for a stripped-cache file.
+///
+/// The `image` crate has no AVIF encoder (decode only, Linux
+/// `avif-native`), and no JPEG XL / HEIC / TIFF encoder is enabled
+/// either, so those sources are transcoded to WebP for the stripped
+/// cache: cached bytes, cache extension, and served MIME then all say
+/// WebP instead of the old behaviour (PNG bytes in a `.avif` file
+/// served as `image/avif`). Formats the crate can encode
+/// (jpeg/png/gif/webp/bmp) keep their original extension and format.
+fn stripped_cache_target(
+    mime: &str,
+    effective: &Path,
+) -> (String, &'static str, image::ImageFormat) {
+    let orig_ext = effective
         .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
+    match mime {
+        "image/jpeg" => (
+            if orig_ext.is_empty() {
+                ".jpg".to_string()
+            } else {
+                orig_ext
+            },
+            "image/jpeg",
+            image::ImageFormat::Jpeg,
+        ),
+        "image/png" => (
+            if orig_ext.is_empty() {
+                ".png".to_string()
+            } else {
+                orig_ext
+            },
+            "image/png",
+            image::ImageFormat::Png,
+        ),
+        "image/gif" => (
+            if orig_ext.is_empty() {
+                ".gif".to_string()
+            } else {
+                orig_ext
+            },
+            "image/gif",
+            image::ImageFormat::Gif,
+        ),
+        "image/webp" => (
+            if orig_ext.is_empty() {
+                ".webp".to_string()
+            } else {
+                orig_ext
+            },
+            "image/webp",
+            image::ImageFormat::WebP,
+        ),
+        "image/bmp" => (
+            if orig_ext.is_empty() {
+                ".bmp".to_string()
+            } else {
+                orig_ext
+            },
+            "image/bmp",
+            image::ImageFormat::Bmp,
+        ),
+        _ => (".webp".to_string(), "image/webp", image::ImageFormat::WebP),
+    }
+}
+
+fn stripped_cache_path(base: &Path, hash: &str, effective: &Path, mime: &str) -> PathBuf {
+    let (ext, _, _) = stripped_cache_target(mime, effective);
     base.join("media/cache/stripped")
         .join(format!("{}{}", hash, ext))
+}
+
+/// True when the file's magic bytes match the target mime of the cache
+/// file at `path` (derived from its extension). Guards against serving
+/// stale/legacy cache files whose bytes are not what the extension and
+/// served MIME claim (e.g. pre-fix PNG bytes in a `.avif` cache file).
+fn cache_file_matches_target(path: &Path, target_mime: &str) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..n];
+    match target_mime {
+        "image/webp" => head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP",
+        "image/png" => head.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF,
+        "image/gif" => head.starts_with(b"GIF8"),
+        "image/bmp" => head.starts_with(b"BM"),
+        _ => false,
+    }
 }
 
 fn mime_for_path(p: &Path) -> String {
@@ -771,6 +1455,15 @@ fn migrate_legacy_cache(
             .unwrap_or_default();
         if let Some((_, rest)) = name.split_once('_') {
             if names.contains(rest) {
+                // Never migrate bytes whose format does not match the
+                // new cache path (pre-fix AVIF caches hold PNG bytes);
+                // drop the stale legacy file so a fresh stripped cache
+                // is generated at the correct target instead.
+                let target_mime = mime_for_path(cache_path);
+                if !cache_file_matches_target(&p, &target_mime) {
+                    let _ = std::fs::remove_file(&p);
+                    continue;
+                }
                 if let Some(parent) = cache_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -825,8 +1518,9 @@ fn cache_status_for(base: &Path, media: &MediaRow) -> String {
         return "error".into();
     }
     let hash = media.hash.clone().unwrap_or_default();
-    let cache_path = stripped_cache_path(base, &hash, &effective);
-    if cache_path.is_file() {
+    let cache_path = stripped_cache_path(base, &hash, &effective, &mime);
+    let (_, target_mime, _) = stripped_cache_target(&mime, &effective);
+    if cache_path.is_file() && cache_file_matches_target(&cache_path, target_mime) {
         return "ready".into();
     }
     if migrate_legacy_cache(base, media, &effective, &cache_path) {
@@ -848,23 +1542,20 @@ async fn create_stripped_cache(base: &Path, media: &MediaRow, max_mb: i64) -> Op
     if hash.is_empty() {
         return None;
     }
-    let cache_path = stripped_cache_path(base, &hash, &effective);
+    let cache_path = stripped_cache_path(base, &hash, &effective, &mime);
+    let (target_ext, target_mime, format) = stripped_cache_target(&mime, &effective);
     if cache_path.is_file() {
-        let _ = filetime_touch(&cache_path);
-        return Some(cache_path);
+        if cache_file_matches_target(&cache_path, target_mime) {
+            let _ = filetime_touch(&cache_path);
+            return Some(cache_path);
+        }
+        // Stale/mismatched bytes at the target path: regenerate.
+        let _ = std::fs::remove_file(&cache_path);
     }
     if migrate_legacy_cache(base, media, &effective, &cache_path) {
         let _ = filetime_touch(&cache_path);
         return Some(cache_path);
     }
-    let format = match mime.as_str() {
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/png" => image::ImageFormat::Png,
-        "image/gif" => image::ImageFormat::Gif,
-        "image/webp" => image::ImageFormat::WebP,
-        "image/bmp" => image::ImageFormat::Bmp,
-        _ => image::ImageFormat::Png,
-    };
     let tmp_path = cache_path.with_extension(format!(
         "{}.tmp",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
@@ -954,6 +1645,19 @@ async fn create_stripped_cache(base: &Path, media: &MediaRow, max_mb: i64) -> Op
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::rename(&tmp_path, &cache_path).ok()?;
+    // Drop a stale pre-fix cache file under the source extension (e.g.
+    // PNG bytes in `<hash>.avif`) when the target format differs.
+    if let Some(orig) = effective.extension() {
+        let orig_ext = format!(".{}", orig.to_string_lossy().to_lowercase());
+        if orig_ext != target_ext {
+            let stale = base
+                .join("media/cache/stripped")
+                .join(format!("{}{}", hash, orig_ext));
+            if stale != cache_path {
+                let _ = std::fs::remove_file(stale);
+            }
+        }
+    }
     evict_stripped_cache(base, max_mb);
     Some(cache_path)
 }
@@ -1017,98 +1721,201 @@ fn delete_stripped_cache(base: &Path, media: &MediaRow) {
     }
 }
 
-async fn serve_with_range(path: &Path, mime: &str, chunked: bool, headers: &HeaderMap) -> Response {
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRangeSpec {
+    /// Header syntactically invalid or not a bytes range: ignore it (full 200).
+    Ignore,
+    /// Syntactically valid but no satisfiable range: 416.
+    Unsatisfiable,
+    /// Inclusive `(start, end)` byte range.
+    Range(u64, u64),
+}
+
+fn parse_byte_range(spec: &str, len: u64) -> ByteRangeSpec {
+    let spec = spec.trim();
+    let Some(rest) = spec.strip_prefix("bytes=") else {
+        return ByteRangeSpec::Ignore;
+    };
+    let Some(first) = rest.split(',').next() else {
+        return ByteRangeSpec::Ignore;
+    };
+    let Some((s, e)) = first.split_once('-') else {
+        return ByteRangeSpec::Ignore;
+    };
+    let s = s.trim();
+    let e = e.trim();
+    if s.is_empty() {
+        let Ok(suffix) = e.parse::<u64>() else {
+            return ByteRangeSpec::Ignore;
+        };
+        if suffix == 0 || len == 0 {
+            return ByteRangeSpec::Unsatisfiable;
+        }
+        let start = len.saturating_sub(suffix);
+        return ByteRangeSpec::Range(start, len - 1);
+    }
+    let Ok(start) = s.parse::<u64>() else {
+        return ByteRangeSpec::Ignore;
+    };
+    let end = if e.is_empty() {
+        len.saturating_sub(1)
+    } else {
+        match e.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => return ByteRangeSpec::Ignore,
+        }
+    };
+    if len == 0 || start >= len || end < start {
+        return ByteRangeSpec::Unsatisfiable;
+    }
+    ByteRangeSpec::Range(start, end.min(len - 1))
+}
+
+struct RangeStream {
+    file: tokio::fs::File,
+    remaining: u64,
+    done: bool,
+}
+
+impl futures_core::Stream for RangeStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        use tokio::io::AsyncRead as _;
+        let this = self.get_mut();
+        if this.done || this.remaining == 0 {
+            this.done = true;
+            return Poll::Ready(None);
+        }
+        let to_read = this.remaining.min(64 * 1024) as usize;
+        let mut buf = vec![0u8; to_read];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled().len();
+                if filled == 0 {
+                    this.done = true;
+                    Poll::Ready(None)
+                } else {
+                    this.remaining -= filled as u64;
+                    buf.truncate(filled);
+                    Poll::Ready(Some(Ok(axum::body::Bytes::from(buf))))
+                }
+            }
+            Poll::Ready(Err(e)) => {
+                this.done = true;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn serve_range_impl(
+    path: &Path,
+    mime: &str,
+    chunked: bool,
+    headers: &HeaderMap,
+    cache: bool,
+) -> Response {
+    use std::io::Seek as _;
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let cache_resp = |status: StatusCode, body: axum::body::Body| {
-        let mut resp = body.into_response();
-        *resp.status_mut() = status;
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable".parse().unwrap(),
-        );
+    let add_common = |resp: &mut Response| {
+        if cache {
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".parse().unwrap(),
+            );
+        }
         resp.headers_mut()
             .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        resp
+    };
+    let mime_header = || {
+        mime.parse()
+            .unwrap_or_else(|_| "application/octet-stream".parse().unwrap())
     };
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let parse_range = |spec: &str, len: u64| -> Option<(u64, u64)> {
-        let spec = spec.trim().strip_prefix("bytes=")?;
-        let first = spec.split(',').next()?;
-        let (s, e) = first.split_once('-')?;
-        if s.is_empty() {
-            let suffix: u64 = e.trim().parse().ok()?;
-            if suffix == 0 || len == 0 {
-                return None;
-            }
-            let start = len.saturating_sub(suffix);
-            Some((start, len - 1))
-        } else {
-            let start: u64 = s.trim().parse().ok()?;
-            if start >= len {
-                return None;
-            }
-            let end: u64 = if e.trim().is_empty() {
-                len - 1
-            } else {
-                e.trim().parse().ok()?
-            };
-            Some((start, end.min(len - 1)))
-        }
+    let mut parsed = range_hdr.as_deref().map(|r| parse_byte_range(r, len));
+    if matches!(parsed, Some(ByteRangeSpec::Unsatisfiable)) {
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        add_common(&mut resp);
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, mime_header());
+        resp.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes */{}", len).parse().unwrap(),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+        return resp;
+    }
+    let mut range = match parsed.take() {
+        Some(ByteRangeSpec::Range(s, e)) => Some((s, e)),
+        _ => None,
     };
-    let mut range = range_hdr.as_deref().and_then(|r| parse_range(r, len));
     if range.is_none() && chunked && mime.starts_with("video/") && len > 0 {
         range = Some((0, (2 * 1024 * 1024u64).min(len) - 1));
     }
     if let Some((start, mut end)) = range {
-        if chunked && end - start >= 25 * 1024 * 1024 {
+        if chunked && end.saturating_sub(start) >= 25 * 1024 * 1024 {
             end = start + 25 * 1024 * 1024 - 1;
         }
-        let want = (end - start + 1) as usize;
-        let mut buf = vec![0u8; want];
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let read_ok = {
-            let mut f = match tokio::fs::File::open(path).await {
-                Ok(f) => f,
-                Err(_) => return err(StatusCode::NOT_FOUND, "File not found"),
-            };
-            if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                false
-            } else {
-                f.read_exact(&mut buf).await.is_ok()
-            }
+        let want = end.saturating_sub(start).saturating_add(1);
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => return err(StatusCode::NOT_FOUND, "File not found"),
         };
-        if !read_ok {
+        if file.seek(std::io::SeekFrom::Start(start)).is_err() {
             return err(StatusCode::NOT_FOUND, "File not found");
         }
-        let mut resp = cache_resp(StatusCode::PARTIAL_CONTENT, axum::body::Body::from(buf));
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            mime.parse()
-                .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
-        );
+        let stream = RangeStream {
+            file: tokio::fs::File::from_std(file),
+            remaining: want,
+            done: false,
+        };
+        let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        add_common(&mut resp);
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, mime_header());
         resp.headers_mut().insert(
             header::CONTENT_RANGE,
             format!("bytes {}-{}/{}", start, end, len).parse().unwrap(),
         );
-        resp.headers_mut().insert(
-            header::CONTENT_LENGTH,
-            (end - start + 1).to_string().parse().unwrap(),
-        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, want.to_string().parse().unwrap());
         return resp;
     }
     let streamed = serve_path_stream(path, mime);
     let (parts, body) = streamed.into_parts();
     let mut resp = axum::response::Response::from_parts(parts, body);
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        "public, max-age=31536000, immutable".parse().unwrap(),
-    );
+    add_common(&mut resp);
     resp.headers_mut()
-        .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        .insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
     resp
+}
+
+async fn serve_with_range(path: &Path, mime: &str, chunked: bool, headers: &HeaderMap) -> Response {
+    serve_range_impl(path, mime, chunked, headers, true).await
+}
+
+/// Media endpoint range/chunked serving: same RFC range semantics as shared
+/// files but without cache-immutable headers (guarded by read access).
+pub(crate) async fn serve_media_range(
+    path: &Path,
+    mime: &str,
+    chunked: bool,
+    headers: &HeaderMap,
+) -> Response {
+    serve_range_impl(path, mime, chunked, headers, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,14 +2293,16 @@ pub async fn media_batch_scan_dates(
             Some(vp) => extract_embedded_date(vp).await,
             None => None,
         };
+        // Automatic picks (upstream `resolve_custom_date` booru/sidecar
+        // steps) use bounded candidate parsing, not the explicit parser.
         let resolved: Option<(String, &'static str)> = booru_date
             .as_deref()
-            .and_then(crate::uploads::parse_ts)
+            .and_then(crate::uploads::parse_candidate_ts)
             .map(|dt| (iso_of(&dt), "booru"))
             .or_else(|| {
                 sidecar_date
                     .as_deref()
-                    .and_then(crate::uploads::parse_ts)
+                    .and_then(crate::uploads::parse_candidate_ts)
                     .map(|dt| (iso_of(&dt), "sidecar"))
             })
             .or_else(|| embedded.map(|dt| (iso_of(&dt), "exif")));
@@ -2616,7 +3425,16 @@ pub async fn shared_file(
     } else {
         effective.clone()
     };
-    serve_with_range(&serve_path, &mime, chunked, &headers).await
+    // Serve the MIME matching the bytes actually sent: a stripped cache
+    // file may have been transcoded (AVIF -> WebP), so its extension
+    // determines the MIME; the original effective file keeps the
+    // effective-file MIME.
+    let serve_mime = if serve_path == effective {
+        mime.clone()
+    } else {
+        mime_for_path(&serve_path)
+    };
+    serve_with_range(&serve_path, &serve_mime, chunked, &headers).await
 }
 
 pub async fn shared_thumbnail(
@@ -2910,6 +3728,328 @@ mod tests {
         );
     }
 
+    fn jpeg_app1(payload: &[u8]) -> Vec<u8> {
+        let mut seg: Vec<u8> = vec![0xFF, 0xE1];
+        seg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        seg.extend_from_slice(payload);
+        seg
+    }
+
+    #[test]
+    fn jpeg_extended_xmp_reassembled_out_of_order() {
+        let guid = "0123456789abcdef0123456789abcdef";
+        let main_xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="{}"/></rdf:RDF></x:xmpmeta>"#,
+            guid
+        );
+        let ext_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>extended desc</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let ext = ext_xml.as_bytes();
+        let total = ext.len() as u32;
+        let chunks: [(u32, &[u8]); 3] = [(0, &ext[0..10]), (10, &ext[10..40]), (40, &ext[40..])];
+        let mut bytes: Vec<u8> = vec![0xFF, 0xD8];
+        let mut main_payload: Vec<u8> = Vec::new();
+        main_payload.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+        main_payload.extend_from_slice(main_xml.as_bytes());
+        bytes.extend(jpeg_app1(&main_payload));
+        // Extension segments deliberately out of offset order.
+        for (offset, chunk) in [chunks[2], chunks[0], chunks[1]] {
+            let mut payload: Vec<u8> = Vec::new();
+            payload.extend_from_slice(b"http://ns.adobe.com/xmp/extension/\0");
+            payload.extend_from_slice(guid.as_bytes());
+            payload.extend_from_slice(&total.to_be_bytes());
+            payload.extend_from_slice(&offset.to_be_bytes());
+            payload.extend_from_slice(chunk);
+            bytes.extend(jpeg_app1(&payload));
+        }
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let path = tmp_bytes("extxmp.jpg", &bytes);
+        let packets = embedded_xmp_packets(&path);
+        assert_eq!(packets.len(), 2, "{:?}", packets.len());
+        assert_eq!(packets[1], ext_xml.as_bytes());
+
+        // A mismatched GUID discards the extended packet.
+        let mut bad_main: Vec<u8> = Vec::new();
+        bad_main.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+        bad_main.extend_from_slice(
+            main_xml
+                .replace(guid, "ffffffffffffffffffffffffffffffff")
+                .as_bytes(),
+        );
+        let mut bad_bytes: Vec<u8> = vec![0xFF, 0xD8];
+        bad_bytes.extend(jpeg_app1(&bad_main));
+        let ext_start = 2 + main_payload.len() + 4;
+        bad_bytes.extend_from_slice(&bytes[ext_start..]);
+        let bad_path = tmp_bytes("extxmp_bad.jpg", &bad_bytes);
+        assert_eq!(embedded_xmp_packets(&bad_path).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn jpeg_extended_xmp_merges_into_metadata() {
+        let guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let main_xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="{}"/></rdf:RDF></x:xmpmeta>"#,
+            guid
+        );
+        let ext_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>from extended</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut bytes: Vec<u8> = vec![0xFF, 0xD8];
+        let mut main_payload: Vec<u8> = Vec::new();
+        main_payload.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+        main_payload.extend_from_slice(main_xml.as_bytes());
+        bytes.extend(jpeg_app1(&main_payload));
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(b"http://ns.adobe.com/xmp/extension/\0");
+        payload.extend_from_slice(guid.as_bytes());
+        payload.extend_from_slice(&(ext_xml.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(ext_xml.as_bytes());
+        bytes.extend(jpeg_app1(&payload));
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let path = tmp_bytes("extxmp_meta.jpg", &bytes);
+        let meta = extract_media_metadata(&path).await;
+        assert_eq!(
+            meta.get("xmp")
+                .and_then(|x| x.get("description"))
+                .and_then(Value::as_str),
+            Some("from extended")
+        );
+    }
+
+    #[test]
+    fn jxl_xml_and_exif_boxes() {
+        fn jxl_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        }
+        let tiff = make_tiff_le(&[(0x9003, 2, b"2024:05:18 10:14:22\0")]);
+        let mut exif_payload: Vec<u8> = Vec::new();
+        exif_payload.extend_from_slice(&4u32.to_be_bytes());
+        exif_payload.extend_from_slice(&tiff);
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>jxl desc</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&12u32.to_be_bytes());
+        bytes.extend_from_slice(b"JXL ");
+        bytes.extend_from_slice(b"\x0d\x0a\x87\x0a");
+        bytes.extend(jxl_box(b"xml ", xml.as_bytes()));
+        bytes.extend(jxl_box(b"Exif", &exif_payload));
+        let tags = embedded_exif_tags_bytes(&bytes);
+        assert_eq!(
+            tags.get(&0x9003).map(|s| s.as_str()),
+            Some("2024:05:18 10:14:22")
+        );
+        let path = tmp_bytes("meta.jxl", &bytes);
+        let packets = embedded_xmp_packets(&path);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], xml.as_bytes());
+    }
+
+    #[test]
+    fn gif_xmp_application_extension() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>gif desc</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        bytes.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]); // LSD, no GCT
+        bytes.extend_from_slice(&[0x21, 0xFF, 11]);
+        bytes.extend_from_slice(b"XMP Data");
+        bytes.extend_from_slice(b"XMP");
+        let half = xml.len() / 2;
+        bytes.push(half as u8);
+        bytes.extend_from_slice(&xml.as_bytes()[..half]);
+        bytes.push((xml.len() - half) as u8);
+        bytes.extend_from_slice(&xml.as_bytes()[half..]);
+        bytes.push(0);
+        bytes.push(0x3B);
+        let path = tmp_bytes("meta.gif", &bytes);
+        let packets = embedded_xmp_packets(&path);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], xml.as_bytes());
+        // GIF defines no EXIF slot: extraction stays empty by design.
+        assert!(embedded_exif_tags_bytes(&bytes).is_empty());
+    }
+
+    #[test]
+    fn avif_meta_items_exif_and_xmp() {
+        fn bmff_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        }
+        fn infe_box(item_id: u16, typ: &[u8; 4], content_type: Option<&str>) -> Vec<u8> {
+            let mut payload: Vec<u8> = vec![2, 0, 0, 0]; // version 2, flags 0
+            payload.extend_from_slice(&item_id.to_be_bytes());
+            payload.extend_from_slice(&0u16.to_be_bytes());
+            payload.extend_from_slice(typ);
+            payload.push(0); // empty item_name
+            if let Some(ct) = content_type {
+                payload.extend_from_slice(ct.as_bytes());
+                payload.push(0);
+            }
+            bmff_box(b"infe", &payload)
+        }
+        let tiff = make_tiff_le(&[(0x9003, 2, b"2024:05:18 10:14:22\0")]);
+        let mut exif_item: Vec<u8> = Vec::new();
+        exif_item.extend_from_slice(&4u32.to_be_bytes());
+        exif_item.extend_from_slice(&tiff);
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>avif desc</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let xmp_item = xml.as_bytes();
+
+        let mut ftyp_payload: Vec<u8> = Vec::new();
+        ftyp_payload.extend_from_slice(b"avif");
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"avif");
+        ftyp_payload.extend_from_slice(b"mif1");
+        let ftyp = bmff_box(b"ftyp", &ftyp_payload);
+
+        let infe1 = infe_box(1, b"Exif", None);
+        let infe2 = infe_box(2, b"mime", Some("application/rdf+xml"));
+        let mut iinf_payload: Vec<u8> = vec![0, 0, 0, 0];
+        iinf_payload.extend_from_slice(&2u16.to_be_bytes());
+        iinf_payload.extend_from_slice(&infe1);
+        iinf_payload.extend_from_slice(&infe2);
+        let iinf = bmff_box(b"iinf", &iinf_payload);
+
+        // iloc v0: offset_size=4, length_size=4, base/index sizes 0.
+        let iloc_len = 8 + 4 + 1 + 1 + 2 + 2 * (2 + 2 + 2 + 4 + 4);
+        let meta_len = 8 + 4 + iinf.len() + iloc_len;
+        let mdat_payload_start = ftyp.len() + meta_len + 8;
+        let exif_off = mdat_payload_start as u32;
+        let xmp_off = exif_off + exif_item.len() as u32;
+        let mut iloc_payload: Vec<u8> = vec![0, 0, 0, 0, 0x44, 0x00];
+        iloc_payload.extend_from_slice(&2u16.to_be_bytes());
+        for (id, off, len) in [
+            (1u16, exif_off, exif_item.len() as u32),
+            (2u16, xmp_off, xmp_item.len() as u32),
+        ] {
+            iloc_payload.extend_from_slice(&id.to_be_bytes());
+            iloc_payload.extend_from_slice(&0u16.to_be_bytes());
+            iloc_payload.extend_from_slice(&1u16.to_be_bytes());
+            iloc_payload.extend_from_slice(&off.to_be_bytes());
+            iloc_payload.extend_from_slice(&len.to_be_bytes());
+        }
+        let iloc = bmff_box(b"iloc", &iloc_payload);
+        assert_eq!(iloc.len(), iloc_len);
+        let mut meta_payload: Vec<u8> = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iinf);
+        meta_payload.extend_from_slice(&iloc);
+        let meta = bmff_box(b"meta", &meta_payload);
+
+        let mut mdat_payload: Vec<u8> = Vec::new();
+        mdat_payload.extend_from_slice(&exif_item);
+        mdat_payload.extend_from_slice(xmp_item);
+        let mdat = bmff_box(b"mdat", &mdat_payload);
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&ftyp);
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&mdat);
+
+        assert!(is_bmff_image(&bytes));
+        let tags = embedded_exif_tags_bytes(&bytes);
+        assert_eq!(
+            tags.get(&0x9003).map(|s| s.as_str()),
+            Some("2024:05:18 10:14:22")
+        );
+        let path = tmp_bytes("meta.avif", &bytes);
+        let packets = embedded_xmp_packets(&path);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], xml.as_bytes());
+    }
+
+    fn test_media_row(hash: &str, path: &str, filename: &str) -> MediaRow {
+        MediaRow {
+            id: 1,
+            filename: filename.to_string(),
+            path: path.to_string(),
+            transcoded_path: None,
+            thumbnail_path: None,
+            hash: Some(hash.to_string()),
+            phash: None,
+            file_type: "image".to_string(),
+            mime_type: None,
+            file_size: None,
+            width: None,
+            height: None,
+            duration: None,
+            rating: "safe".to_string(),
+            uploaded_at: Utc::now(),
+            custom_date: None,
+            is_shared: Some(true),
+            share_uuid: Some("uuid".to_string()),
+            share_ai_metadata: Some(false),
+            share_language: None,
+            source: None,
+            description: None,
+            description_enlarged: Some(false),
+            parent_id: None,
+            parent_sort_position: None,
+            has_children: false,
+        }
+    }
+
+    #[test]
+    fn stripped_cache_targets_keep_bytes_ext_mime_consistent() {
+        let base = Path::new("base");
+        // AVIF (and other unencodable image mimes) transcode to WebP.
+        for (eff, mime) in [
+            ("media/original/x.avif", "image/avif"),
+            ("media/original/x.heic", "image/heic"),
+            ("media/original/x.jxl", "image/jxl"),
+            ("media/original/x.tiff", "image/tiff"),
+        ] {
+            let p = stripped_cache_path(base, "abc123", Path::new(eff), mime);
+            assert!(p.ends_with("abc123.webp"), "{:?} for {}", p, eff);
+            let (_, target_mime, format) = stripped_cache_target(mime, Path::new(eff));
+            assert_eq!(target_mime, "image/webp");
+            assert_eq!(format, image::ImageFormat::WebP);
+        }
+        // Encodable formats keep their format and source extension.
+        for (eff, mime, ext) in [
+            ("media/original/x.jpg", "image/jpeg", "abc123.jpg"),
+            ("media/original/x.jpeg", "image/jpeg", "abc123.jpeg"),
+            ("media/original/x.png", "image/png", "abc123.png"),
+            ("media/original/x.gif", "image/gif", "abc123.gif"),
+            ("media/original/x.webp", "image/webp", "abc123.webp"),
+            ("media/original/x.bmp", "image/bmp", "abc123.bmp"),
+        ] {
+            let p = stripped_cache_path(base, "abc123", Path::new(eff), mime);
+            assert!(p.ends_with(ext), "{:?} for {}", p, eff);
+        }
+        // Magic validation distinguishes WebP bytes from PNG bytes.
+        let png_path = tmp_bytes("cachecheck.png", b"\x89PNG\r\n\x1a\nrest");
+        let webp_path = tmp_bytes("cachecheck.webp", b"RIFFxxxxWEBPrest");
+        assert!(cache_file_matches_target(&png_path, "image/png"));
+        assert!(!cache_file_matches_target(&png_path, "image/webp"));
+        assert!(cache_file_matches_target(&webp_path, "image/webp"));
+        assert!(!cache_file_matches_target(&webp_path, "image/png"));
+    }
+
+    #[test]
+    fn legacy_migration_rejects_mismatched_cache_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "blombooru-stripped-legacy-test-{}",
+            std::process::id()
+        ));
+        let cache_dir = dir.join("media/cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let media = test_media_row("abc123", "media/original/x.avif", "x.avif");
+        let effective = dir.join("media/original/x.avif");
+        let target = dir.join("media/cache/stripped/abc123.webp");
+        // Legacy upstream/Rust-bug bytes: PNG payload, .avif name.
+        let legacy = cache_dir.join("pre_x.avif");
+        std::fs::write(&legacy, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert!(!migrate_legacy_cache(&dir, &media, &effective, &target));
+        assert!(!legacy.exists(), "mismatched legacy file dropped");
+        assert!(!target.exists());
+        // Genuine WebP legacy bytes migrate to the .webp target.
+        let legacy2 = cache_dir.join("pre_x.avif");
+        std::fs::write(&legacy2, b"RIFFxxxxWEBPrest").unwrap();
+        assert!(migrate_legacy_cache(&dir, &media, &effective, &target));
+        assert!(target.is_file());
+    }
+
     #[tokio::test]
     async fn ai_metadata_prompt_never_object() {
         let path = write_tmp_png("nonai.png", &[("prompt", r#"{"foo":"bar"}"#)]);
@@ -2918,5 +4058,120 @@ mod tests {
             meta.get("prompt"),
             Some(Value::Object(_)) | Some(Value::Array(_))
         ));
+    }
+
+    #[test]
+    fn byte_range_parsing_edges() {
+        assert_eq!(
+            parse_byte_range("bytes=0-99", 1000),
+            ByteRangeSpec::Range(0, 99)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-", 1000),
+            ByteRangeSpec::Range(100, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-50", 1000),
+            ByteRangeSpec::Range(950, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-5000", 1000),
+            ByteRangeSpec::Range(0, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=999-5000", 1000),
+            ByteRangeSpec::Range(999, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=1000-", 1000),
+            ByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-0", 1000),
+            ByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-50", 1000),
+            ByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-0", 0),
+            ByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=abc-def", 1000),
+            ByteRangeSpec::Ignore
+        );
+        assert_eq!(parse_byte_range("items=0-1", 1000), ByteRangeSpec::Ignore);
+        assert_eq!(
+            parse_byte_range("bytes=0-9,20-29", 100),
+            ByteRangeSpec::Range(0, 9)
+        );
+    }
+
+    async fn range_resp(path: &Path, hdrs: &[(&str, &str)], chunked: bool) -> Response {
+        let mut headers = HeaderMap::new();
+        for (k, v) in hdrs {
+            headers.insert(
+                header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                header::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        serve_media_range(path, "video/mp4", chunked, &headers).await
+    }
+
+    #[tokio::test]
+    async fn media_range_serving_statuses_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("blombooru-range-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.mp4");
+        std::fs::write(&path, b"0123456789").unwrap();
+
+        let r = range_resp(&path, &[("range", "bytes=2-4")], false).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-4/10"
+        );
+        assert_eq!(r.headers().get(header::CONTENT_LENGTH).unwrap(), "3");
+        assert_eq!(r.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert!(r.headers().get(header::CACHE_CONTROL).is_none());
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"234");
+
+        let r = range_resp(&path, &[], false).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(header::CONTENT_LENGTH).unwrap(), "10");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0123456789");
+
+        for hdr in ["bytes=50-", "bytes=-0", "bytes=5-2"] {
+            let r = range_resp(&path, &[("range", hdr)], false).await;
+            assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{hdr}");
+            assert_eq!(
+                r.headers().get(header::CONTENT_RANGE).unwrap(),
+                "bytes */10"
+            );
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body.is_empty());
+        }
+
+        let r = range_resp(&path, &[("range", "bytes=abc-def")], false).await;
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = range_resp(&path, &[], true).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-9/10"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

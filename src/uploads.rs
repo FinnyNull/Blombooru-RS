@@ -94,13 +94,22 @@ fn iso_now() -> String {
 /// Parse a timestamp string with broad format coverage (ISO incl.
 /// compact/`T`-less/timezone forms, `YYYY-MM-DDTHH:MM`, space datetimes,
 /// slash and RFC-style dates, epoch strings) and **no** auto-detection
-/// bounds, mirroring upstream `parse_explicit_custom_date`. Bounded
-/// candidate semantics are applied only where upstream applies them
-/// (booru/sidecar/client picks in `resolve_date`, embedded dates);
-/// callers dealing in already-validated ISO strings are unaffected
-/// beyond accepting more spellings.
+/// bounds, mirroring upstream `parse_explicit_custom_date`. This is the
+/// *explicit* parser: only user-supplied custom dates and already
+/// resolved/stored ISO strings may use it. Automatic picks (booru,
+/// sidecar, client, embedded/container dates in `resolve_date` and the
+/// batch scan-dates path) must use [`parse_candidate_ts`], which enforces
+/// upstream `parse_candidate_datetime` bounds (year >= 1970, no epoch
+/// zero / 1904 epoch, nothing more than 24h in the future).
 pub(crate) fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     crate::sidecar_parsers::parse_explicit_datetime_str(s)
+}
+
+/// Explicit custom-date parse (upstream `parse_explicit_custom_date`):
+/// same implementation as [`parse_ts`], named for call-site clarity so
+/// automatic paths cannot pick it up by accident.
+pub(crate) fn parse_explicit_ts(s: &str) -> Option<DateTime<Utc>> {
+    parse_ts(s)
 }
 
 /// Bounded candidate parse (upstream `parse_candidate_datetime`):
@@ -589,6 +598,236 @@ fn expand_preview_implications(
     additions
 }
 
+/// Commit-time implication expansion mirroring upstream
+/// `_expand_implications_with_sources` (`tag_utils.py`): pattern-only
+/// rules fire on active names, target-tag rules need every target id
+/// active plus any pattern constraints, each rule fires at most once
+/// per call, trigger groups follow `_build_rule_trigger_groups`
+/// (cartesian product over pattern matches, unioned with base target
+/// names), and `seed_trigger_names` restricts attributions to groups
+/// containing a seed (newly implied tags become eligible in turn).
+/// `extra_names` are not-yet-persisted trigger names (empty at commit
+/// time, where newly proposed tags have just been created). Returns
+/// `(implied_tag_id, trigger_name_groups)` in discovery order; tags in
+/// the initial set (by id or by name) are never returned as implied.
+fn expand_implications_with_sources(
+    initial_ids: &HashSet<i32>,
+    extra_names: &HashSet<String>,
+    seed_trigger_names: Option<&HashSet<String>>,
+    rules: &[PreviewImplicationRule],
+    name_by_id: &HashMap<i32, String>,
+) -> Vec<(i32, Vec<Vec<String>>)> {
+    let extra_lower: HashSet<String> = extra_names
+        .iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if initial_ids.is_empty() && extra_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut eligible: Option<HashSet<String>> = seed_trigger_names.map(|seed| {
+        seed.iter()
+            .map(|n| n.trim().to_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    if let Some(e) = &eligible {
+        if e.is_empty() {
+            return Vec::new();
+        }
+    }
+    let lower_name =
+        |id: i32| -> Option<String> { name_by_id.get(&id).map(|n| n.trim().to_lowercase()) };
+    let mut initial_names_lower: HashSet<String> = extra_lower.clone();
+    for id in initial_ids {
+        if let Some(n) = lower_name(*id) {
+            initial_names_lower.insert(n);
+        }
+    }
+    let mut active_ids: HashSet<i32> = initial_ids.clone();
+    let mut active_names: HashSet<String> = initial_names_lower.clone();
+    let mut additions: Vec<(i32, Vec<Vec<String>>)> = Vec::new();
+    let mut addition_index: HashMap<i32, usize> = HashMap::new();
+    let mut ancestors: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut applied: HashSet<usize> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rule(
+        rule: &PreviewImplicationRule,
+        active_names: &HashSet<String>,
+        eligible: &mut Option<HashSet<String>>,
+        ancestors: &mut HashMap<String, HashSet<String>>,
+        initial_ids: &HashSet<i32>,
+        initial_names_lower: &HashSet<String>,
+        name_by_id: &HashMap<i32, String>,
+        additions: &mut Vec<(i32, Vec<Vec<String>>)>,
+        addition_index: &mut HashMap<i32, usize>,
+        newly: &mut Vec<i32>,
+    ) -> (bool, bool) {
+        let base_names: Vec<String> = rule
+            .target_ids
+            .iter()
+            .filter_map(|t| name_by_id.get(t).cloned())
+            .collect();
+        let Some(groups) = build_rule_trigger_groups(&base_names, &rule.patterns, active_names)
+        else {
+            return (false, false);
+        };
+        let groups: Vec<Vec<String>> = match eligible {
+            Some(e) => groups
+                .into_iter()
+                .filter(|g| g.iter().any(|n| e.contains(&n.to_lowercase())))
+                .collect(),
+            None => groups,
+        };
+        if groups.is_empty() {
+            return (false, false);
+        }
+        let mut rule_ancestors: HashSet<String> = HashSet::new();
+        for grp in &groups {
+            for trig in grp {
+                let key = trig.to_lowercase();
+                rule_ancestors.insert(key.clone());
+                if let Some(anc) = ancestors.get(&key) {
+                    rule_ancestors.extend(anc.iter().cloned());
+                }
+            }
+        }
+        let mut added_attribution = false;
+        for iid in &rule.implied_ids {
+            let Some(iname) = name_by_id.get(iid) else {
+                continue;
+            };
+            let iname_lower = iname.trim().to_lowercase();
+            if initial_ids.contains(iid) || initial_names_lower.contains(&iname_lower) {
+                continue;
+            }
+            if rule_ancestors.contains(&iname_lower) {
+                continue;
+            }
+            if !newly.contains(iid) {
+                newly.push(*iid);
+            }
+            if let Some(e) = eligible.as_mut() {
+                e.insert(iname_lower.clone());
+            }
+            let effective: Vec<Vec<String>> = groups
+                .iter()
+                .filter(|g| !g.iter().any(|n| n.to_lowercase() == iname_lower))
+                .cloned()
+                .collect();
+            if let Some(&idx) = addition_index.get(iid) {
+                let existing = &mut additions[idx].1;
+                for g in effective {
+                    if !existing.contains(&g) {
+                        existing.push(g);
+                        added_attribution = true;
+                    }
+                }
+            } else {
+                addition_index.insert(*iid, additions.len());
+                additions.push((*iid, effective));
+            }
+            ancestors
+                .entry(iname_lower)
+                .or_default()
+                .extend(rule_ancestors.iter().cloned());
+        }
+        (true, added_attribution)
+    }
+
+    for _depth in 0..1000 {
+        let mut newly: Vec<i32> = Vec::new();
+        let mut added_any_attribution = false;
+        // Pattern-only rules first (upstream evaluates them before the
+        // target-tag query in every pass).
+        for (idx, rule) in rules.iter().enumerate() {
+            if applied.contains(&idx) {
+                continue;
+            }
+            if !rule.target_ids.is_empty() || rule.patterns.is_empty() {
+                continue;
+            }
+            if !rule
+                .patterns
+                .iter()
+                .all(|pat| active_names.iter().any(|n| fnmatch_name(pat, n)))
+            {
+                continue;
+            }
+            let (fired, added) = record_rule(
+                rule,
+                &active_names,
+                &mut eligible,
+                &mut ancestors,
+                initial_ids,
+                &initial_names_lower,
+                name_by_id,
+                &mut additions,
+                &mut addition_index,
+                &mut newly,
+            );
+            if fired {
+                applied.insert(idx);
+            }
+            added_any_attribution |= added;
+        }
+        // Target-tag rules: every target id active, patterns satisfied.
+        if !active_ids.is_empty() {
+            for (idx, rule) in rules.iter().enumerate() {
+                if applied.contains(&idx) || rule.target_ids.is_empty() {
+                    continue;
+                }
+                if !rule.target_ids.iter().all(|t| active_ids.contains(t)) {
+                    continue;
+                }
+                if !rule.patterns.is_empty()
+                    && !rule
+                        .patterns
+                        .iter()
+                        .all(|pat| active_names.iter().any(|n| fnmatch_name(pat, n)))
+                {
+                    continue;
+                }
+                let (fired, added) = record_rule(
+                    rule,
+                    &active_names,
+                    &mut eligible,
+                    &mut ancestors,
+                    initial_ids,
+                    &initial_names_lower,
+                    name_by_id,
+                    &mut additions,
+                    &mut addition_index,
+                    &mut newly,
+                );
+                if fired {
+                    applied.insert(idx);
+                }
+                added_any_attribution |= added;
+            }
+        }
+        let new_ids: Vec<i32> = newly
+            .iter()
+            .copied()
+            .filter(|id| !active_ids.contains(id))
+            .collect();
+        if new_ids.is_empty() && !added_any_attribution {
+            break;
+        }
+        for id in &newly {
+            active_ids.insert(*id);
+            if let Some(n) = lower_name(*id) {
+                active_names.insert(n);
+            }
+        }
+        if new_ids.is_empty() {
+            break;
+        }
+    }
+    additions
+}
+
 fn norm_rating_str(r: Option<&str>) -> String {
     match r.map(|s| s.trim().to_lowercase()).as_deref() {
         Some("safe") => "safe".into(),
@@ -980,7 +1219,7 @@ fn resolve_date(
         }
     };
     if let Some(e) = explicit.filter(|s| !s.trim().is_empty()) {
-        return match parse_ts(e.trim()) {
+        return match parse_explicit_ts(e.trim()) {
             Some(dt) => Ok((iso_of(&dt), "explicit".into())),
             None => Err((
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1766,7 +2005,7 @@ async fn apply_item_update(
                     item["custom_date_origin"] = origin;
                 }
             }
-            Some(Value::String(s)) => match parse_ts(s.trim()) {
+            Some(Value::String(s)) => match parse_explicit_ts(s.trim()) {
                 Some(dt) => {
                     item["custom_date"] = json!(iso_of(&dt));
                     item["custom_date_origin"] = json!("explicit");
@@ -3243,9 +3482,16 @@ async fn resolve_commit_tags(
         .collect();
         (tags, aliases)
     };
+    let mut name_by_id: HashMap<i32, String> = by_name
+        .iter()
+        .map(|(name, id)| (*id, name.clone()))
+        .collect();
     let mut linked: Vec<(i32, bool, Value)> = Vec::new();
     let mut linked_ids: HashSet<i32> = HashSet::new();
-    let mut pre_implied: HashMap<i32, Vec<Value>> = HashMap::new();
+    // Raw staged `implied_by` groups per tag id, resolved to ids only
+    // after every candidate (including newly created tags) exists, so
+    // trigger names created later in the list still resolve.
+    let mut pre_raw: HashMap<i32, Vec<Value>> = HashMap::new();
     let resolve_name = |name: &str,
                         by_name: &HashMap<String, i32>,
                         alias_map: &HashMap<String, i32>|
@@ -3291,52 +3537,159 @@ async fn resolve_commit_tags(
         };
         if let Some(tid) = tid_opt {
             by_name.insert(n.clone(), tid);
+            name_by_id.entry(tid).or_insert_with(|| n.clone());
             let is_imp = t.get("implied").and_then(Value::as_bool) == Some(true);
             if is_imp {
-                let groups = resolve_groups_names_to_ids(
-                    t.get("implied_by").cloned().unwrap_or_else(|| json!([])),
-                    &by_name,
-                    &alias_map,
-                );
-                pre_implied.insert(tid, groups);
+                let entry = pre_raw.entry(tid).or_default();
+                if let Some(groups) = t.get("implied_by").and_then(Value::as_array) {
+                    for grp in groups {
+                        entry.push(grp.clone());
+                    }
+                }
             }
             if linked_ids.insert(tid) {
                 linked.push((tid, false, Value::Null));
             }
         }
     }
+    // Resolve staged pre-implied groups now that all candidate tags
+    // (including newly created ones) are known by name.
+    let pre_implied: HashMap<i32, Vec<Value>> = pre_raw
+        .iter()
+        .map(|(tid, groups)| {
+            (
+                *tid,
+                resolve_groups_names_to_ids(Value::Array(groups.clone()), &by_name, &alias_map),
+            )
+        })
+        .collect();
+    let candidate_ids: Vec<i32> = linked.iter().map(|e| e.0).collect();
+    let candidate_set: HashSet<i32> = candidate_ids.iter().copied().collect();
+    let pre_set: HashSet<i32> = pre_implied.keys().copied().collect();
+    let explicit_ids: HashSet<i32> = candidate_set
+        .iter()
+        .copied()
+        .filter(|id| !pre_set.contains(id))
+        .collect();
+
+    // Commit-time expansion (upstream `get_or_create_tags_with_implications`
+    // with `expand=not tags_reviewed`): phase 1 expands from the explicit
+    // tags only; phase 2 (only when staged pre-implied tags exist) expands
+    // from explicit + phase-1 + pre-implied tags with the pre-implied
+    // names as seed triggers, so chains starting at a pre-implied tag are
+    // picked up while purely explicit chains are not double-attributed.
+    // Pattern-only and target+pattern rules are evaluated by name as well
+    // as by id, so newly proposed tags (created above) trigger them
+    // exactly like preview does — no reliance on preview carry-over.
+    let mut expansion_groups: HashMap<i32, Vec<Vec<String>>> = HashMap::new();
+    let mut expansion_order: Vec<i32> = Vec::new();
     let mut newly_added: Vec<i32> = Vec::new();
-    if expand {
-        let implications = fetch_implications(pool).await;
-        for _ in 0..10 {
-            let current: HashSet<i32> = linked_ids.clone();
-            let mut added_any = false;
-            for (targets, implied_ids) in &implications {
-                if targets.iter().all(|t| current.contains(t)) {
-                    for iid in implied_ids {
-                        if linked_ids.insert(*iid) {
-                            added_any = true;
-                            newly_added.push(*iid);
-                            let mut group = targets.clone();
-                            group.sort_unstable();
-                            linked.push((*iid, true, json!([group])));
-                        }
+    if expand && !candidate_ids.is_empty() {
+        let rules: Vec<PreviewImplicationRule> = fetch_implications_with_patterns(pool)
+            .await
+            .into_iter()
+            .map(
+                |(target_ids, patterns, implied_ids)| PreviewImplicationRule {
+                    target_ids,
+                    patterns,
+                    implied_ids,
+                },
+            )
+            .collect();
+        let empty_names: HashSet<String> = HashSet::new();
+        let merge_additions = |additions: Vec<(i32, Vec<Vec<String>>)>,
+                               expansion_groups: &mut HashMap<i32, Vec<Vec<String>>>,
+                               expansion_order: &mut Vec<i32>| {
+            for (iid, groups) in additions {
+                if !expansion_groups.contains_key(&iid) {
+                    expansion_order.push(iid);
+                }
+                let entry = expansion_groups.entry(iid).or_default();
+                for g in groups {
+                    if !entry.contains(&g) {
+                        entry.push(g);
                     }
                 }
             }
-            if !added_any {
-                break;
+        };
+        let phase1 = expand_implications_with_sources(
+            &explicit_ids,
+            &empty_names,
+            None,
+            &rules,
+            &name_by_id,
+        );
+        merge_additions(phase1, &mut expansion_groups, &mut expansion_order);
+        if !pre_set.is_empty() {
+            let mut phase2_initial: HashSet<i32> = candidate_set.clone();
+            for id in &expansion_order {
+                phase2_initial.insert(*id);
+            }
+            let seed_names: HashSet<String> = pre_set
+                .iter()
+                .filter_map(|id| name_by_id.get(id).map(|n| n.trim().to_lowercase()))
+                .collect();
+            let phase2 = expand_implications_with_sources(
+                &phase2_initial,
+                &empty_names,
+                Some(&seed_names),
+                &rules,
+                &name_by_id,
+            );
+            merge_additions(phase2, &mut expansion_groups, &mut expansion_order);
+        }
+        for iid in &expansion_order {
+            if !candidate_set.contains(iid) && !newly_added.contains(iid) {
+                newly_added.push(*iid);
             }
         }
     }
-    // Apply pre-implied bookkeeping onto linked rows.
-    for entry in linked.iter_mut() {
-        if let Some(groups) = pre_implied.get(&entry.0) {
-            entry.1 = true;
-            entry.2 = json!(groups);
+
+    // Convert name trigger groups from expansion to id groups.
+    let expansion_id_groups: HashMap<i32, Vec<Value>> = expansion_groups
+        .iter()
+        .map(|(iid, groups)| {
+            (
+                *iid,
+                resolve_groups_names_to_ids(json!(groups), &by_name, &alias_map),
+            )
+        })
+        .collect();
+
+    // Build linked rows: candidates keep first-occurrence order,
+    // pre-implied candidates merge staged + expansion attributions,
+    // expansion-only tags append in discovery order.
+    let mut out_linked: Vec<(i32, bool, Value)> = Vec::new();
+    for tid in &candidate_ids {
+        if let Some(groups) = pre_implied.get(tid) {
+            let mut merged: Vec<Value> = groups.clone();
+            if let Some(extra) = expansion_id_groups.get(tid) {
+                for g in extra {
+                    if !merged.contains(g) {
+                        merged.push(g.clone());
+                    }
+                }
+            }
+            out_linked.push((*tid, true, json!(merged)));
+        } else {
+            out_linked.push((*tid, false, Value::Null));
         }
     }
-    (linked, newly_added)
+    for iid in &newly_added {
+        let mut merged: Vec<Value> = Vec::new();
+        if let Some(groups) = pre_implied.get(iid) {
+            merged.extend(groups.iter().cloned());
+        }
+        if let Some(extra) = expansion_id_groups.get(iid) {
+            for g in extra {
+                if !merged.contains(g) {
+                    merged.push(g.clone());
+                }
+            }
+        }
+        out_linked.push((*iid, true, json!(merged)));
+    }
+    (out_linked, newly_added)
 }
 
 fn resolve_groups_names_to_ids(
@@ -3664,10 +4017,14 @@ pub async fn session_commit(
             item.get("rating").and_then(Value::as_str).unwrap_or(""),
         )
         .unwrap_or("safe");
+        // Stored custom_date was already resolved at staging time
+        // (explicit picks unbounded, automatic picks bounded there);
+        // deserialize it with the explicit parser so vintage explicit
+        // dates survive the round trip.
         let custom_date: Option<DateTime<Utc>> = item
             .get("custom_date")
             .and_then(Value::as_str)
-            .and_then(parse_ts);
+            .and_then(parse_explicit_ts);
         let empty_to_none = |v: &Value| -> Option<String> {
             v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())
         };
@@ -4372,7 +4729,7 @@ pub async fn upload_finalize(
         .cloned()
         .filter(|s| !s.trim().is_empty());
     let custom_dt: Option<DateTime<Utc>> = match &custom_date_s {
-        Some(s) => match parse_ts(s.trim()) {
+        Some(s) => match parse_explicit_ts(s.trim()) {
             Some(dt) => Some(dt),
             None => {
                 return err(
@@ -4640,6 +4997,220 @@ mod tests {
         let bare = expand_preview_implications(&initial_ids, &bare_names, &rules, &name_by_id);
         let bare_ids: Vec<i32> = bare.iter().map(|(id, _)| *id).collect();
         assert_eq!(bare_ids, vec![5], "{:?}", bare);
+    }
+
+    #[test]
+    fn commit_expansion_pattern_only_and_new_names() {
+        let name_by_id: HashMap<i32, String> = [
+            (1, "cat_ears".to_string()),
+            (2, "human".to_string()),
+            (3, "animal_humanoid".to_string()),
+            (4, "striped_socks".to_string()),
+            (5, "nekomimi".to_string()),
+            (6, "new_ears".to_string()),
+            (7, "both_patterns".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let rules = vec![
+            PreviewImplicationRule {
+                target_ids: vec![],
+                patterns: vec!["*_ears".to_string()],
+                implied_ids: vec![5],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![1],
+                patterns: vec!["*_socks".to_string()],
+                implied_ids: vec![2],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![2],
+                patterns: vec![],
+                implied_ids: vec![3],
+            },
+            // Multi-pattern rule: needs both an *_ears and a *_socks name.
+            PreviewImplicationRule {
+                target_ids: vec![],
+                patterns: vec!["*_ears".to_string(), "*_socks".to_string()],
+                implied_ids: vec![7],
+            },
+            // Unsatisfied pattern: never fires.
+            PreviewImplicationRule {
+                target_ids: vec![],
+                patterns: vec!["*_tail".to_string()],
+                implied_ids: vec![4],
+            },
+        ];
+        // Tag 6 stands in for a newly proposed tag created at commit time:
+        // it is in the initial id set with a known name, exactly like a
+        // tag row just inserted by resolve_commit_tags.
+        let initial_ids: HashSet<i32> = [1, 4, 6].into_iter().collect();
+        let additions = expand_implications_with_sources(
+            &initial_ids,
+            &HashSet::new(),
+            None,
+            &rules,
+            &name_by_id,
+        );
+        let ids: Vec<i32> = additions.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![5, 7, 2, 3], "{:?}", additions);
+        assert_eq!(
+            additions[0].1,
+            vec![vec!["cat_ears".to_string()], vec!["new_ears".to_string()]]
+        );
+        assert_eq!(
+            additions[1].1,
+            vec![
+                vec!["cat_ears".to_string(), "striped_socks".to_string()],
+                vec!["new_ears".to_string(), "striped_socks".to_string()],
+            ]
+        );
+        assert_eq!(
+            additions[2].1,
+            vec![vec!["cat_ears".to_string(), "striped_socks".to_string()]]
+        );
+        assert_eq!(additions[3].1, vec![vec!["human".to_string()]]);
+        // Without the new tag id/name the *_ears group shrinks to the
+        // pre-existing tag only.
+        let bare_ids: HashSet<i32> = [1, 4].into_iter().collect();
+        let bare =
+            expand_implications_with_sources(&bare_ids, &HashSet::new(), None, &rules, &name_by_id);
+        assert_eq!(bare[0].0, 5);
+        assert_eq!(bare[0].1, vec![vec!["cat_ears".to_string()]]);
+    }
+
+    #[test]
+    fn commit_expansion_seed_phase_only_fires_from_seed_chains() {
+        let name_by_id: HashMap<i32, String> = [
+            (1, "explicit_tag".to_string()),
+            (10, "pre_tag".to_string()),
+            (11, "from_pre".to_string()),
+            (12, "from_explicit".to_string()),
+            (13, "chained_from_pre".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let rules = vec![
+            PreviewImplicationRule {
+                target_ids: vec![10],
+                patterns: vec![],
+                implied_ids: vec![11],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![1],
+                patterns: vec![],
+                implied_ids: vec![12],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![11],
+                patterns: vec![],
+                implied_ids: vec![13],
+            },
+        ];
+        let initial_ids: HashSet<i32> = [1, 10].into_iter().collect();
+        let seed: HashSet<String> = ["pre_tag".to_string()].into_iter().collect();
+        let seeded = expand_implications_with_sources(
+            &initial_ids,
+            &HashSet::new(),
+            Some(&seed),
+            &rules,
+            &name_by_id,
+        );
+        let seeded_ids: Vec<i32> = seeded.iter().map(|(id, _)| *id).collect();
+        assert_eq!(seeded_ids, vec![11, 13], "{:?}", seeded);
+        assert_eq!(seeded[0].1, vec![vec!["pre_tag".to_string()]]);
+        assert_eq!(seeded[1].1, vec![vec!["from_pre".to_string()]]);
+        // Unseeded, every rule fires.
+        let plain = expand_implications_with_sources(
+            &initial_ids,
+            &HashSet::new(),
+            None,
+            &rules,
+            &name_by_id,
+        );
+        let plain_ids: Vec<i32> = plain.iter().map(|(id, _)| *id).collect();
+        assert_eq!(plain_ids, vec![11, 12, 13], "{:?}", plain);
+    }
+
+    #[test]
+    fn commit_expansion_cycle_terminates() {
+        let name_by_id: HashMap<i32, String> = [
+            (1, "a_tag".to_string()),
+            (2, "b_tag".to_string()),
+            (3, "c_tag".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let rules = vec![
+            PreviewImplicationRule {
+                target_ids: vec![1],
+                patterns: vec![],
+                implied_ids: vec![2],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![2],
+                patterns: vec![],
+                implied_ids: vec![3],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![3],
+                patterns: vec![],
+                implied_ids: vec![2],
+            },
+            PreviewImplicationRule {
+                target_ids: vec![],
+                patterns: vec!["*_tag".to_string()],
+                implied_ids: vec![1],
+            },
+        ];
+        let initial_ids: HashSet<i32> = [1].into_iter().collect();
+        let additions = expand_implications_with_sources(
+            &initial_ids,
+            &HashSet::new(),
+            None,
+            &rules,
+            &name_by_id,
+        );
+        let ids: Vec<i32> = additions.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![2, 3], "{:?}", additions);
+    }
+
+    #[test]
+    fn resolve_date_automatic_bounds_fall_through() {
+        // Out-of-bounds booru pick falls through to a valid sidecar pick.
+        let (_, origin) = resolve_date(
+            None,
+            Some("2099-01-01T00:00:00Z"),
+            Some("2024-01-15 12:30:45"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(origin, "sidecar");
+        // Pre-1970 sidecar pick falls through to a valid client pick.
+        let (_, origin) = resolve_date(
+            None,
+            None,
+            Some("1890-05-01"),
+            None,
+            Some("2024-01-15T12:30:00Z"),
+        )
+        .unwrap();
+        assert_eq!(origin, "client");
+        // Epoch-zero and 1904-epoch automatic picks are rejected.
+        let (_, origin) = resolve_date(
+            None,
+            Some("1970-01-01 00:00:00"),
+            Some("1904-01-01"),
+            None,
+            Some("1904-01-01 00:00:00"),
+        )
+        .unwrap();
+        assert_eq!(origin, "default");
+        // The same values stay valid as an explicit pick.
+        let (d, origin) = resolve_date(Some("1904-01-01"), None, None, None, None).unwrap();
+        assert_eq!(origin, "explicit");
+        assert!(d.starts_with("1904-01-01"));
     }
 
     #[test]

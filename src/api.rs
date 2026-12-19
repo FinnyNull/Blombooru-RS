@@ -671,6 +671,16 @@ async fn serve_file_kind(
         }
     };
     let path = resolve_rel(&base, &rel);
+    if kind != "thumbnail" && !download {
+        if !path.is_file() {
+            return err(StatusCode::NOT_FOUND, not_found_detail);
+        }
+        let chunked = params
+            .get("chunked")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        return crate::batch_share::serve_media_range(&path, &mime, chunked, headers).await;
+    }
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::NOT_FOUND, not_found_detail),
