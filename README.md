@@ -1,506 +1,403 @@
 # Blombooru-RS
 
-A Rust reimplementation of [Blombooru](https://github.com/mrblomblo/blombooru) — a
-self-hosted, personal booru for organizing and tagging a private media collection.
-The UI display name in this build is **Blombooru-RS**.
+A self-hosted, personal booru for organizing and tagging your own images,
+videos, and GIFs. Blombooru-RS is a Rust implementation of
+[Blombooru](https://github.com/mrblomblo/blombooru) and a **drop-in
+replacement** for existing Blombooru libraries: point it at the same
+PostgreSQL data, `data/`, and media, and your library, settings, and logins
+keep working.
 
-Runs on **Linux** with either **Docker Compose** or **Podman + Quadlet**. Pick one —
-the two are separate installs and switching an existing installation between Docker
-and Podman is not supported.
+Runs on **Linux (`amd64`)** with either **Docker Compose** or **Podman +
+Quadlet**. Pick one for your install — switching an existing installation
+between Docker and Podman later is not supported.
 
-Both installs are deliberately minimal:
+## What runs
 
-- PostgreSQL 17 for all data (tags, albums, users, settings references)
-- One Rust application container
-- Redis **optional** (cache only; the app runs fine without it)
-- AI auto-tagging **optional and disabled by default** (enable later from the admin panel)
+- One Blombooru-RS web container (Rust app, includes ffmpeg)
+- PostgreSQL 17 for the database
+- Redis **optional** (cache only, off by default)
+- AI auto-tagging **optional** (off by default; can be enabled later)
 
 ## Requirements
 
-| | Docker install | Podman install |
-|---|---|---|
-| Runtime | Docker Engine + Compose v2 | Podman ≥ 4.4 (Quadlet; ≥ 5 recommended) |
-| Init | systemd not required | systemd **user** services |
-
-Only port `8000` (configurable) is exposed. No other setup is needed — ffmpeg for
-video thumbnails/transcoding is baked into the application image.
-
-## Configuration (`.env`)
-
-Both installs read the same variable names. Create `.env` from `example.env` and
-change the marked values. The only difference between the two installs is the
-service hostnames (`db`/`redis` are Docker service names; Podman resolves by
-container name):
-
-```ini
-# Web UI port (host side)
-APP_PORT=8000
-
-# Database — used to initialize PostgreSQL on first start.
-# NOTE: after the first start these only describe the existing database;
-# changing POSTGRES_PASSWORD later does NOT change the database password.
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=CHANGE_ME_long_random_password
-POSTGRES_DB=blombooru
-POSTGRES_HOST=db                 # Docker: db      Podman: blombooru-db
-POSTGRES_PORT=5432
-
-# Admin account, created automatically on first start if the database is empty.
-# If these are unset, the setup/onboarding page is shown instead.
-BLOMBOORU_ADMIN_USERNAME=admin
-BLOMBOORU_ADMIN_PASSWORD=CHANGE_ME_admin_password
-
-# Redis (only needed if you enable the optional cache)
-REDIS_ENABLED=false
-REDIS_HOST=redis                 # Docker: redis   Podman: blombooru-redis
-REDIS_PORT=6379
-REDIS_DB=0
-REDIS_PASSWORD=CHANGE_ME_redis_password
-
-# Optional: local AI tagger device (auto|cuda|cpu; cuda fails loudly without a GPU)
-# BLOMBOORU_WD_TAGGER_DEVICE=auto
-# Optional: trusted reverse proxies for per-IP login rate limiting (comma-separated IPs/CIDRs)
-# BLOMBOORU_TRUSTED_PROXIES=
-```
+- Linux x86_64 (`amd64`)
+- One of:
+  - **Docker Engine** + **Docker Compose v2**, or
+  - **Podman ≥ 4.4** (5+ recommended) with **systemd user services** (Quadlet)
+- Port `8000` free on the host (or choose another — see below)
+- Optional, for local AI tagging: an NVIDIA GPU + NVIDIA Container
+  Toolkit/CDI support
+- No build step: release images are pulled from
+  `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed)
 
 ---
 
-## Option A — Docker Compose
+## 1. Get the setup files
 
-### 1. Get the files
+The Rust release files currently live on the `storage-port` branch of the
+repository:
 
 ```bash
-mkdir -p ~/blombooru && cd ~/blombooru
-# place compose.yml (below) and .env (above) in this folder
+git clone --branch storage-port https://github.com/FinnyNull/Blombooru-rs.git ~/blombooru
+cd ~/blombooru
+cp example.env .env
+chmod 600 .env
 ```
 
-### 2. `compose.yml`
+This gives you:
 
-```yaml
-services:
-  web:
-    image: ghcr.io/finnynull/blombooru-rs:latest
-    ports: ["${APP_PORT:-8000}:${APP_PORT:-8000}"]
-    env_file: [.env]
-    depends_on: [db]
-    volumes:
-      - media:/app/media
-      - data:/app/data
-    restart: unless-stopped
+| File / folder | Purpose |
+|---|---|
+| `compose.yml` | Docker Compose stack (web + PostgreSQL; optional Redis) |
+| `hwaccel.yml` | Optional Docker GPU passthrough for CUDA images |
+| `quadlet/` | Podman + Quadlet unit files |
+| `example.env` | Template for `.env` |
 
-  db:
-    image: postgres:17
-    restart: unless-stopped
-    environment:
-      - POSTGRES_USER=${POSTGRES_USER:-postgres}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-      - POSTGRES_DB=${POSTGRES_DB:-blombooru}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+The rest of the repository is source code; you do **not** need to build
+anything to run Blombooru-RS.
 
-  redis:                                   # optional cache
-    image: redis:7-alpine
-    restart: unless-stopped
-    profiles: [cache]
-    command: redis-server --requirepass ${REDIS_PASSWORD}
-    volumes:
-      - redisdata:/data
+## 2. Configure `.env`
 
-volumes:
-  pgdata:
-  redisdata:
-  media:
-  data:
+Open `.env` and set at least:
+
+```ini
+# Web UI port on the host (Docker Compose; for Quadlet edit PublishPort in the unit)
+APP_PORT=8000
+
+# PostgreSQL — used when the database is first initialized
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=replace_with_a_long_random_password
+POSTGRES_DB=blombooru
+POSTGRES_HOST=db
+POSTGRES_PORT=5432
+
+# Admin account created automatically on first start when the database is empty.
+# Leave these empty to use the browser onboarding page instead.
+BLOMBOORU_ADMIN_USERNAME=admin
+BLOMBOORU_ADMIN_PASSWORD=replace_with_a_strong_admin_password
+
+# Optional Redis cache (off by default)
+REDIS_ENABLED=false
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_PASSWORD=replace_with_a_redis_password
 ```
 
-### 3. Start it
+Generate strong passwords with:
+
+```bash
+openssl rand -hex 24
+```
+
+### Docker vs Podman values in `.env`
+
+| Variable | Docker Compose | Podman + Quadlet |
+|---|---|---|
+| `POSTGRES_HOST` | `db` | `blombooru-db` |
+| `REDIS_HOST` | `redis` | `blombooru-redis` |
+| `REDIS_PASSWORD` | a strong password (if using Redis) | leave empty (internal network only) |
+| `APP_PORT` | changes the published web port | ignored; edit `PublishPort=` in the web unit |
+
+**Important:** `POSTGRES_PASSWORD` only initializes a new database. Once
+`pgdata` exists, editing `.env` does not change the database password.
+
+If you left `BLOMBOORU_ADMIN_USERNAME` / `BLOMBOORU_ADMIN_PASSWORD` empty,
+the app shows the browser onboarding page on first visit instead of creating
+an account automatically.
+
+## 3. Start Blombooru-RS
+
+### Option A — Docker Compose
 
 ```bash
 docker compose up -d
-docker compose logs -f web        # watch first boot, Ctrl+C to stop following
+docker compose logs -f web    # watch first boot; press Ctrl+C to stop following
 ```
 
-On first boot the app creates the database schema and the admin account from
-`.env`, then writes its configuration to `data/settings.json` inside the `data`
-volume. Open <http://localhost:8000> and log in with
-`BLOMBOORU_ADMIN_USERNAME` / `BLOMBOORU_ADMIN_PASSWORD`. Change the admin
-password afterwards in the admin panel, and remove it from `.env` if you like.
+Open <http://localhost:8000>.
 
-### Docker commands
+### Option B — Podman + Quadlet
 
-```bash
-docker compose ps                 # status
-docker compose down               # stop (keeps all data)
-docker compose up -d              # start again
-docker compose up -d --pull always   # update to latest image
-docker compose --profile cache up -d # also start the optional Redis cache
-```
-
-> ⚠️ Never run `docker compose down -v` — `-v` deletes the `pgdata`, `media`,
-> and `data` volumes, i.e. your entire library.
-
-### Upgrading an existing (Python) Blombooru Docker install
-
-If you already run Blombooru with Docker Compose, there is nothing to migrate:
-
-1. `docker compose down` in the existing folder (never `-v`).
-2. In the existing `compose.yml`, change only the `web` image to the Rust image
-   above. Keep the `.env`, folder name, and volume lines exactly as they are.
-3. `docker compose up -d`.
-
-The same volumes are reused: PostgreSQL data, `data/settings.json` (including
-your secret key — existing logins keep working), and all media files. The Rust
-app detects the existing install, applies only additive database migrations,
-and skips setup entirely.
-
----
-
-## Option B — Podman + Quadlet
-
-Quadlet unit files live in `quadlet/` in this repo and are converted by Podman
-into systemd **user** services. Full unit contents are in the Appendix.
-
-### 1. Install the units
+The Quadlet units read the environment file from `~/blombooru/.env`. Make
+sure `.env` is there (the clone command above puts it there), with the Podman
+hostnames set as shown in the table above.
 
 ```bash
-mkdir -p ~/blombooru ~/.config/containers/systemd
-cp quadlet/*.network quadlet/*.volume quadlet/*.container \
+mkdir -p ~/.config/containers/systemd
+cp ~/blombooru/quadlet/*.network \
+   ~/blombooru/quadlet/*.volume \
+   ~/blombooru/quadlet/*.container \
    ~/.config/containers/systemd/
-cp example.env ~/blombooru/.env     # edit passwords (see Configuration above)
 ```
 
-The units reference the `.env` as `%h/blombooru/.env` (`%h` = your home
-directory). Copying `blombooru-redis.container` along with the rest is harmless
-— it has no `[Install]` section and won't start until you explicitly start it
-(see Optional features below).
-
-### 2. Start it
+Start the database and web services:
 
 ```bash
-loginctl enable-linger "$USER"      # keep containers running after logout
+loginctl enable-linger "$USER"     # keep containers running after logout
 systemctl --user daemon-reload
-systemctl --user enable --now blombooru-web.service
+systemctl --user enable --now blombooru-db.service blombooru-web.service
 journalctl --user -u blombooru-web -f
 ```
 
-Volumes `blombooru-pgdata`, `blombooru-data`, and `blombooru-media` are created
-automatically by the `.volume` units. Open <http://localhost:8000> and log in
-with the admin credentials from `.env` (created automatically on first start,
-same as the Docker install).
+Copying `blombooru-redis.container` is harmless: it has no `[Install]`
+section and will not start until you start it yourself (see Optional
+features).
 
-To use a different host port, edit `PublishPort=` in
-`blombooru-web.container`, then re-run `systemctl --user daemon-reload` and
-restart the service.
+Open <http://localhost:8000>.
 
-### Podman commands
+To use a different host port with Quadlet, edit the installed
+`~/.config/containers/systemd/blombooru-web.container`:
 
-```bash
-systemctl --user status blombooru-web.service
-systemctl --user stop blombooru-web.service        # stop (keeps all data)
-systemctl --user start blombooru-web.service       # start again
-podman pull ghcr.io/finnynull/blombooru-rs:latest   # update…
-systemctl --user restart blombooru-web.service     # …then restart
-journalctl --user -u blombooru-web                 # logs
+```ini
+PublishPort=8080:8000
 ```
 
-> ⚠️ Never delete the volumes (`podman volume rm blombooru-pgdata` etc.) —
-> that is your entire library.
+Then reload and restart:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart blombooru-web.service
+```
+
+The container's internal port stays `8000`; only the host side changes.
+
+## 4. First login
+
+If you set the admin values in `.env`, log in with that username and
+password. Otherwise, finish the onboarding page in your browser.
+
+After logging in, change the admin password in the admin panel. You can
+remove `BLOMBOORU_ADMIN_PASSWORD` from `.env` once the account exists.
+
+The first boot creates the database schema and `data/settings.json` inside
+the data volume automatically.
 
 ---
 
-## Images and tags
+## Optional: local GPU AI tagging
 
-Release images are built to `ghcr.io/finnynull/blombooru-rs` by
-the release workflow in `.github/workflows/release.yml` (amd64-only; builds the
-`final`, `cuda-latest`, and `cuda-legacy` targets of the shipped `Dockerfile`;
-no build args are used). The workflow has not yet published to GHCR — that
-happens once this tree is the canonical/pushed repo (see `HANDOFF.md`).
+The default `latest` image has **no CUDA runtime**; it supports external
+HTTP taggers only and runs fine without a GPU. For local ONNX inference on an
+NVIDIA GPU, use one of the CUDA images:
 
-| Tag | Architectures | Contents |
-|---|---|---|
-| `latest` | `linux/amd64` only | Rust app + ffmpeg (default); boots with no ONNX Runtime library - external HTTP tagger only |
-| `latest-cuda` | `linux/amd64` only | `latest` + recent CUDA runtime (`onnxruntime-gpu==1.23.2`, `nvidia-cudnn-cu12==9.24.0.43` + CUDA 12.9 libs) supplying `libonnxruntime` via `LD_LIBRARY_PATH` for built-in local inference |
-| `legacy-cuda` | `linux/amd64` only | `latest` + legacy CUDA runtime (`onnxruntime-gpu==1.22.0`, `nvidia-cudnn-cu12==9.10.2.21` instead) supplying `libonnxruntime` the same way |
+| Image tag | Use when |
+|---|---|
+| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, CUDA 12.9 libs, cuDNN 9.24) |
+| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Older NVIDIA driver/GPU if `latest-cuda` doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) |
 
-Release builds pushed from a `v*` git tag also carry semver tags
-(`<version>`, `<major>.<minor>`, and `<version>-cuda` / `<version>-legacy-cuda`
-for the CUDA images). The CUDA images are amd64-only because the NVIDIA
-runtime wheels they bundle are amd64-only; everything else is the same app,
-the same volumes, and the same configuration. Linux images decode AVIF stills
-(and generate thumbnails/pHash for them).
+Both CUDA images are `linux/amd64` only and are large downloads because they
+bundle the NVIDIA user-mode libraries.
+
+Set the device preference in `.env`:
+
+```ini
+# auto: use CUDA when available, otherwise CPU
+# cuda: require CUDA (fails loudly if the GPU/runtime is missing)
+# cpu:  force CPU
+BLOMBOORU_WD_TAGGER_DEVICE=auto
+```
+
+### Docker Compose with GPU
+
+1. In `compose.yml`, change the `image:` line under `web` to the CUDA image:
+
+   ```yaml
+   web:
+     image: ghcr.io/finnynull/blombooru-rs:latest-cuda
+   ```
+
+   Use `legacy-cuda` instead if needed.
+
+2. Uncomment the `extends:` block under `web` to enable the NVIDIA device
+   reservation from `hwaccel.yml`:
+
+   ```yaml
+   web:
+     image: ghcr.io/finnynull/blombooru-rs:latest-cuda
+     extends:
+       file: hwaccel.yml
+       service: cuda
+   ```
+
+3. Start or recreate the stack:
+
+   ```bash
+   docker compose up -d
+   ```
+
+The NVIDIA Container Toolkit must be installed and configured for Docker.
+
+### Podman + Quadlet with GPU
+
+Edit the installed
+`~/.config/containers/systemd/blombooru-web.container`:
+
+```ini
+Image=ghcr.io/finnynull/blombooru-rs:latest-cuda
+Device=nvidia.com/gpu=all
+```
+
+Use `legacy-cuda` instead of `latest-cuda` if needed. Then:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart blombooru-web.service
+```
+
+The host must have the NVIDIA driver and NVIDIA Container Toolkit/CDI
+configured (`nvidia-smi` should work). After the app starts, enable and
+configure the AI tagger in the admin panel. Models download on demand into
+the data volume.
+
+## Optional: Redis cache
+
+Redis is cache-only and off by default. The app works normally without it,
+and losing the Redis volume costs nothing.
+
+- **Docker Compose:** set a strong `REDIS_PASSWORD` and `REDIS_ENABLED=true`
+  in `.env`, then run `docker compose --profile cache up -d` (this starts
+  Redis and recreates the web container with the updated environment). You
+  can also toggle Redis later in the admin panel.
+- **Podman + Quadlet:** leave `REDIS_PASSWORD=` empty in `.env` (the shipped
+  Redis unit has no password and is only reachable on the internal network),
+  set `REDIS_ENABLED=true`, then start Redis and restart the web service:
+
+  ```bash
+  systemctl --user start blombooru-redis.service
+  systemctl --user restart blombooru-web.service
+  ```
+
+  You can also toggle Redis later in the admin panel.
 
 ---
 
-## Upgrading, downgrading, and rolling back
+## Updating
 
-**The rule for every move below: objects in `pgdata`, `data`, and `media` are
-never touched, renamed, or converted.** Swap only the `web` image, stop the
-stack without deleting volumes, and start it again with the same volumes.
-Stay within the same container engine — Docker ↔ Podman cross-install
-migration is not supported; Python ↔ Rust within the same install is.
+### Docker Compose
 
-Before any downgrade (or first upgrade), take a backup you trust: stop the
-stack and copy the three volumes (`pgdata` from PostgreSQL 17, `data`,
-`media`). See "Where your data lives" below.
+```bash
+docker compose pull web
+docker compose up -d
+```
 
-### Rust → newer Rust (update)
+### Podman + Quadlet
 
-- **Docker Compose:** `docker compose down` (never `-v`), optionally bump the
-  `web` image tag in `compose.yml` to a pinned version, then
-  `docker compose up -d --pull always`.
-- **Podman Quadlet:** `systemctl --user stop blombooru-web.service`, (optionally
-  edit `Image=` in `blombooru-web.container` to a pinned tag),
-  `podman pull ghcr.io/finnynull/blombooru-rs:<tag>`,
-  `systemctl --user daemon-reload`, `systemctl --user start blombooru-web.service`.
-  Never `podman volume rm` the `blombooru-*` volumes.
+```bash
+podman pull ghcr.io/finnynull/blombooru-rs:latest
+systemctl --user restart blombooru-web.service
+```
 
-### Python → Rust (upgrade)
-
-See "Upgrading an existing (Python) Blombooru Docker install" above; the
-Podman equivalent is: stop `blombooru-web.service`, change only `Image=` in
-`blombooru-web.container` to `ghcr.io/finnynull/blombooru-rs:latest`,
-`systemctl --user daemon-reload`, start the service. Same volumes, same
-`.env`, same `settings.json` (including `secret_key` — existing logins and
-API keys keep working). The Rust app detects the existing install and applies
-only additive database migrations.
-
-### Rust → Python (rollback / downgrade)
-
-Rollback is the reverse swap, on the same engine and the same volumes:
-
-- **Docker Compose:** `docker compose down` (never `-v`), change only the
-  `web` image back to the upstream Python image, e.g.
-  `ghcr.io/mrblomblo/blombooru:latest` (pin the exact version tag you ran
-  before if you need a specific build), keep
-  `.env` and all volume lines unchanged, then `docker compose up -d`.
-- **Podman Quadlet:** stop `blombooru-web.service`, change only `Image=` in
-  `blombooru-web.container` to the upstream Python image above,
-  `systemctl --user daemon-reload`, start the service.
-
-Why this is safe: the Rust build only ever makes **additive** database
-changes (new columns/tables/indexes via `IF NOT EXISTS`; no renamed or
-dropped user tables or columns, no new storage format, no new backup
-format), and it keeps its own bookkeeping in a separate additive history
-table that the Python app simply ignores. `settings.json` is merged, never
-round-tripped through a strict schema, and `secret_key` is never
-regenerated for existing installs. Redis (`redisdata`) is cache-only,
-ffmpeg is probed at startup, the AI tagger is disabled by default (external
-or, on the CUDA images, local only when configured), and the shared-tags
-database stays optional — none of them block a rollback boot either. A scripted smoke test that boots the Python app on a copy of a
-Rust-migrated library lives at `scripts/rollback-smoke.sh` in this repo.
-
----
-
-## Optional features
-
-Everything below is **off by default** and the app runs fully without it:
-
-- **Redis cache** — Docker: `docker compose --profile cache up -d`.
-  Podman: `blombooru-redis.container` is already copied with the other units
-  (it has no `[Install]` section, so it never autostarts) —
-  `systemctl --user start blombooru-redis.service`. The Quadlet unit runs
-  Redis without a password on the internal network only, so leave
-  `REDIS_PASSWORD` empty in `.env` for Podman (Docker keeps its password).
-  Then set `REDIS_ENABLED=true` (or toggle in the admin panel) and restart the
-  web service. Redis is cache-only; losing its volume costs nothing.
-- **AI auto-tagging** — disabled until you configure it in the admin panel.
-  No effect on startup either way. Two kinds of tagger, both implemented:
-  - **Local (built-in) ONNX** — model registry/labels (CSV/PixAI/Camie/TXT),
-    WD/EVA02/PixAI preprocessing, threshold/category extraction, multi-frame
-    aggregation, and DB blacklist/alias/implication post-processing. Models
-    download from Hugging Face into `data/models/`; custom models go in
-    `data/custom_models/` plus `data/custom_models.json`. The plain image
-    contains no ONNX Runtime library and boots fine without one (external
-    taggers still work); the CUDA images supply `libonnxruntime` via
-    `LD_LIBRARY_PATH` and run local inference for real.
-  - **External HTTP taggers** — `blombooru_tagger`, `danbooru_autotagger`, and
-    a generic client, with `fallback_to_local` when the external call fails.
-    Background jobs (create/list/get/delete/resume/promote/cancel downloads)
-    and predictions (`predict`, `predict-batch`, `predict-stream`) are
-    available through the admin/API routes.
-  - Device selection: `BLOMBOORU_WD_TAGGER_DEVICE=auto|cuda|cpu`. With `cuda`,
-    a missing CUDA execution provider or no visible NVIDIA GPU
-    (`/dev/nvidia*`) fails loudly (HTTP 500) — it never silently falls back
-    to CPU.
-
-  For local GPU tagging there are two optional CUDA images, same app and
-  volumes — only the GPU runtime differs: `latest-cuda` (recent:
-  `onnxruntime-gpu==1.23.2`, `nvidia-cudnn-cu12==9.24.0.43`) for current
-  drivers, and `legacy-cuda` (`onnxruntime-gpu==1.22.0`,
-  `nvidia-cudnn-cu12==9.10.2.21` instead) for older NVIDIA hardware/drivers.
-  To use one: **Docker** — uncomment the `extends:` block under `web` in
-  `compose.yml` (uses the shipped `hwaccel.yml` GPU reservation; set
-  `BLOMBOORU_TAG=legacy` in `.env` for the legacy image), then
-  `docker compose up -d`. **Podman** — in `blombooru-web.container` change
-  `Image=` to the `:latest-cuda` (or `:legacy-cuda`) tag and uncomment the
-  `#Device=nvidia.com/gpu=all` line (requires the NVIDIA container toolkit /
-  CDI on the host), then `systemctl --user daemon-reload` and restart.
-- **Shared tag database** — separate optional PostgreSQL instance, configured in
-  the admin panel; local tags keep working if it is unreachable.
+For a CUDA install, pull and use `latest-cuda` or `legacy-cuda` instead (and
+keep `Image=` in the web unit matching it).
 
 ## Where your data lives
 
-| Engine | Database | Settings | Media |
-|---|---|---|---|
-| Docker | volume `…_pgdata` | volume `…_data` (`settings.json`) | volume `…_media` |
-| Podman | volume `blombooru-pgdata` | volume `blombooru-data` | volume `blombooru-media` |
+| Data | Docker Compose | Podman + Quadlet |
+|---|---|---|
+| PostgreSQL | volume `…_pgdata` | volume `blombooru-pgdata` |
+| Settings + models | volume `…_data` (`settings.json`) | volume `blombooru-data` |
+| Media files | volume `…_media` | volume `blombooru-media` |
+| Redis (optional) | volume `…_redisdata` | volume `blombooru-redisdata` |
 
-Find the exact paths with `docker volume inspect <name>` /
-`podman volume inspect <name>`. Back up by stopping the stack and copying the
-three volumes (`pgdata` must come from PostgreSQL 17, as in both installs).
+Find the exact volume names/paths with:
 
-### Bind-mount variant (pre-existing host folders — optional, not the default)
+```bash
+docker volume ls
+docker volume inspect <volume-name>
 
-New installs use the named volumes above. If you *already* keep the data as
-plain folders — all four (`pgdata`, `media`, `data`, `redisdata`) under one
-host root of your choosing; the maintainer's own deployment uses
-`/mnt/media/selfhost/blombooru/`, which is an example from that machine, not a
-default — mount those folders instead. Set the root in `.env`:
-
-```ini
-BLOMBOORU_HOST_ROOT=/your/host/root
+podman volume ls
+podman volume inspect <volume-name>
 ```
 
-Container paths stay the same, so an existing Python install's folders are
-reused as-is:
+**Backups:** stop the stack, then copy/archive `pgdata`, `data`, and `media`
+together. `pgdata` must be from PostgreSQL 17.
 
-Docker (`compose.bind.yml`, used as `docker compose -f compose.yml -f compose.bind.yml up -d`):
+> **Never run `docker compose down -v` and never delete the volumes** — that
+> removes your entire library. Use `docker compose down` (without `-v`) to
+> stop the stack.
+
+## Already have a Blombooru library?
+
+There is no data conversion or migration step.
+
+- **Existing Docker Compose install:** stop it with `docker compose down`
+  (never `-v`), change only the `web` image in `compose.yml` to
+  `ghcr.io/finnynull/blombooru-rs:latest`, keep `.env` and all volume lines
+  unchanged, then run `docker compose up -d`.
+- **Existing Podman install:** stop the web service, change only `Image=` in
+  the web unit to `ghcr.io/finnynull/blombooru-rs:latest`, run
+  `systemctl --user daemon-reload`, and start it again.
+
+Your PostgreSQL data, `data/settings.json` (including the existing secret
+key, so existing logins keep working), and media files are reused as-is.
+The Rust app applies only additive database changes; its own migration
+bookkeeping lives in an extra table that Python ignores. Rolling back is the
+reverse image swap on the same engine and volumes.
+
+If your existing install uses **host folders (bind mounts)** instead of named
+volumes, keep mounting those same folders at `/app/media`, `/app/data`, and
+`/var/lib/postgresql/data`. For Podman, use plain bind mounts with
+`SecurityOpt=label=disable`; do **not** use `:Z` on a bind-mounted `pgdata`
+that other containers also use. For Docker, a `compose.override.yml` can
+replace the volumes:
 
 ```yaml
 services:
   web:
     volumes:
-      - ${BLOMBOORU_HOST_ROOT}/media:/app/media
-      - ${BLOMBOORU_HOST_ROOT}/data:/app/data
+      - /your/host/root/media:/app/media
+      - /your/host/root/data:/app/data
   db:
     volumes:
-      - ${BLOMBOORU_HOST_ROOT}/pgdata:/var/lib/postgresql/data
-  redis:
-    volumes:
-      - ${BLOMBOORU_HOST_ROOT}/redisdata:/data
+      - /your/host/root/pgdata:/var/lib/postgresql/data
 ```
-
-Podman/Quadlet: replace the `.volume` references in the `.container` units with
-plain bind mounts and disable SELinux labelling for these containers, e.g. in
-`blombooru-db.container` (same pattern for `data`/`media`/`redisdata`):
-
-```ini
-Volume=/your/host/root/pgdata:/var/lib/postgresql/data
-SecurityOpt=label=disable
-```
-
-> ⚠️ Do **not** use `:Z` on a bind-mounted `pgdata` that another container
-> also mounts (even at a different time): `:Z` relabels the whole tree with
-> that container's private SELinux categories and locks every other container
-> out (`could not open file "global/pg_filenode.map": Permission denied` is
-> the symptom). Plain binds + `label=disable` avoid relabelling entirely —
-> this is the setup the maintainer's own deployment runs. If Postgres refuses
-> to start on ownership, fix it once with
-> `podman unshare chown -R 999:999 <…>/pgdata` (and `1000:1000` for
-> `data`/`media`).
 
 ## Troubleshooting
 
-- **Port already in use** — change `APP_PORT` (Docker) or `PublishPort=`
-  (Podman), then restart.
-- **"password authentication failed" for PostgreSQL** — `POSTGRES_PASSWORD` in
-  `.env` no longer matches the password the existing `pgdata` was initialized
+- **Port already in use** — change `APP_PORT` in `.env` (Docker) or
+  `PublishPort=` in the installed web unit (Podman), then restart.
+- **`password authentication failed` for PostgreSQL** — `POSTGRES_PASSWORD`
+  in `.env` does not match the password the existing `pgdata` was created
   with. Restore the original value; editing `.env` cannot change an existing
-  database's password.
-- **Quadlet units not picked up** — Podman ≥ 4.4 is required; run
-  `systemctl --user daemon-reload` after copying units and check
-  `systemctl --user status` for generator errors.
-- **Containers stop when you log out (Podman)** — run
-  `loginctl enable-linger "$USER"` once.
-- **Logs** — Docker: `docker compose logs -f web`.
-  Podman: `journalctl --user -u blombooru-web -f`.
-- **Video seeking / Range requests** — media file serving honours single
-  `Range` requests (`206 Partial Content`, `Content-Range`, `Accept-Ranges:
-  bytes`, including suffix and open-ended ranges), which is what browser
-  video playback/seeking uses. Multi-range requests are served as the first
-  range only.
-- **Login rate limiting** — built in, per IP: 5 failed logins within the
-  window (anchored at the first failure) bans that IP for 15 minutes (HTTP
-  429); a successful login clears the counter. Failed attempts report the
-  remaining tries in the 401 detail. Behind a reverse proxy, set
-  `BLOMBOORU_TRUSTED_PROXIES` (comma-separated IPs/CIDRs) so `X-Forwarded-For`
-  is honoured only from trusted proxies; without it, the direct peer IP is
-  used. Rate limiting does not replace TLS — put TLS in your reverse proxy
-  if you expose the app beyond your LAN.
+  database password.
+- **Podman services don't start** — ensure Podman ≥ 4.4, run
+  `loginctl enable-linger "$USER"`, and after copying/editing units run
+  `systemctl --user daemon-reload`. Check status/logs with:
 
----
+  ```bash
+  systemctl --user status blombooru-db.service blombooru-web.service
+  journalctl --user -u blombooru-web -f
+  ```
 
-## Appendix — Quadlet units (`quadlet/`)
+  Also make sure the units read `~/blombooru/.env` and that it has the Podman
+  hostnames (`blombooru-db`, `blombooru-redis`).
+- **Logs** — Docker: `docker compose logs -f web`; Podman:
+  `journalctl --user -u blombooru-web -f`.
+- **GPU not used / AI tagger errors** — check that `nvidia-smi` works on the
+  host, NVIDIA Container Toolkit/CDI is configured, the `Device=` line or
+  `hwaccel.yml` is enabled, and you are using `latest-cuda` or `legacy-cuda`.
+  With `BLOMBOORU_WD_TAGGER_DEVICE=cuda`, a missing GPU/runtime fails with an
+  error instead of quietly using the CPU.
+- **Accessing from another machine** — use `http://<server-ip>:8000` and
+  make sure the host firewall allows the port. If exposed beyond your LAN,
+  put TLS in a reverse proxy. When behind a reverse proxy, set
+  `BLOMBOORU_TRUSTED_PROXIES` to the proxy IP(s)/CIDR(s) so login rate
+  limiting sees real client IPs.
+- **Login lockout** — 5 failed logins from one IP within the login window
+  temporarily block that IP for 15 minutes (HTTP 429). A successful login
+  clears the failure count.
 
-`blombooru.network`
+## Images and platforms
 
-```ini
-[Network]
-NetworkName=blombooru
-```
+All images are public on GHCR and built for **`linux/amd64` only** (no arm64):
 
-`blombooru-pgdata.volume` (identical pattern for `-data` and `-media`,
-with `VolumeName=blombooru-data` / `blombooru-media`)
+| Tag | Description |
+|---|---|
+| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; no CUDA/ONNX runtime; external HTTP taggers work |
+| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Standard app + CUDA runtime for local ONNX AI tagging on current NVIDIA setups |
+| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Standard app + older CUDA runtime (ONNX Runtime 1.22 / cuDNN 9.10) for older NVIDIA setups |
 
-```ini
-[Volume]
-VolumeName=blombooru-pgdata
-```
-
-`blombooru-db.container`
-
-```ini
-[Container]
-Image=docker.io/library/postgres:17
-ContainerName=blombooru-db
-Network=blombooru.network
-EnvironmentFile=%h/blombooru/.env
-Volume=blombooru-pgdata.volume:/var/lib/postgresql/data
-
-[Service]
-Restart=always
-
-[Install]
-WantedBy=default.target
-```
-
-`blombooru-web.container`
-
-```ini
-[Container]
-Image=ghcr.io/finnynull/blombooru-rs:latest
-ContainerName=blombooru-web
-Network=blombooru.network
-EnvironmentFile=%h/blombooru/.env
-# Keep the in-container app port fixed at 8000; customize the host side via
-# PublishPort only (APP_PORT in .env is for Docker Compose).
-Environment=UVICORN_PORT=8000
-PublishPort=8000:8000
-Volume=blombooru-data.volume:/app/data
-Volume=blombooru-media.volume:/app/media
-
-[Unit]
-After=blombooru-db.service
-
-[Service]
-Restart=always
-
-[Install]
-WantedBy=default.target
-```
-
-`blombooru-redis.container` (optional cache — copied with the other units but
-not autostarted; no `[Install]` section, internal network only, no password):
-
-```ini
-[Container]
-Image=docker.io/library/redis:7-alpine
-ContainerName=blombooru-redis
-Network=blombooru.network
-EnvironmentFile=%h/blombooru/.env
-Exec=redis-server --save 60 1 --loglevel warning
-Volume=blombooru-redisdata.volume:/data
-
-[Service]
-Restart=always
-```
+The images include ffmpeg for video thumbnails and transcoding, and Linux
+AVIF still decoding. Blombooru-RS is based on
+[Blombooru](https://github.com/mrblomblo/blombooru).

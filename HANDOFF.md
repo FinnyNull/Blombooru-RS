@@ -429,6 +429,10 @@ checks) → `cleanuptest.sh`.
   "failures" in the batch/share e2e were state artifacts, verified correct
   upstream semantics with targeted checks. Design e2e checks to be idempotent.
 - `cargo fmt` must run before clippy checks in scripts (fmt rewrites code).
+- Docker Compose `extends`: keys in the extending service override the parent.
+  `hwaccel.yml` is therefore a reservation-only fragment; the Docker GPU
+  path edits `web.image` to `:latest-cuda`/`:legacy-cuda` and uncomments the
+  `extends:` block (do not rely on a parent `image:` overriding the child).
 - CUDA images: `onnxruntime-gpu` alone is NOT enough; install
   `onnxruntime-gpu[cuda]` (or the runtime/cufft/curand libs) or the EP
   shared library fails to load. Verify actual GPU use (e.g. `nvidia-smi`

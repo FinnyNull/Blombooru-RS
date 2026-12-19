@@ -1,6 +1,8 @@
 services:
   web:
     image: ghcr.io/finnynull/blombooru-rs:latest
+    # GPU (optional): change the image above to :latest-cuda (or
+    # :legacy-cuda), then uncomment:
     # extends:
     #   file: hwaccel.yml
     #   service: cuda
