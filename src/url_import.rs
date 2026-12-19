@@ -2136,6 +2136,7 @@ pub(crate) async fn user_agent_for_url(pool: &PgPool, url_str: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn booru_detection() {
@@ -2191,5 +2192,550 @@ mod tests {
             filename_from_disposition("attachment; filename=\"x y.png\"").as_deref(),
             Some("x y.png")
         );
+    }
+
+    // ---- Property tests (historical invariants) ----
+
+    fn pct_encode_all(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            out.push_str(&format!("%{:02X}", b));
+        }
+        out
+    }
+
+    /// Independent spec of the IPv4 global ranges (RFC 6890-style, matching
+    /// Python `ipaddress.is_global` for the ranges this code blocks).
+    fn expected_v4_global(o: [u8; 4]) -> bool {
+        if o[0] == 0 || o[0] == 127 || o[0] >= 240 {
+            return false;
+        }
+        if o[0] == 10 {
+            return false;
+        }
+        if o[0] == 172 && (16..=31).contains(&o[1]) {
+            return false;
+        }
+        if o[0] == 192 && o[1] == 168 {
+            return false;
+        }
+        if o[0] == 169 && o[1] == 254 {
+            return false;
+        }
+        if o[0] == 100 && (64..=127).contains(&o[1]) {
+            return false;
+        }
+        if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+            return false;
+        }
+        if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+            return false;
+        }
+        if o[0] == 198 && o[1] == 51 && o[2] == 100 {
+            return false;
+        }
+        if o[0] == 203 && o[1] == 0 && o[2] == 113 {
+            return false;
+        }
+        if o[0] >= 224 {
+            return false;
+        }
+        true
+    }
+
+    fn expected_v6_global(seg: [u16; 8]) -> bool {
+        if seg == [0, 0, 0, 0, 0, 0, 0, 1] || seg == [0; 8] {
+            return false; // loopback / unspecified
+        }
+        if (seg[0] & 0xffc0) == 0xfe80 {
+            return false; // link-local fe80::/10
+        }
+        if (seg[0] & 0xfe00) == 0xfc00 {
+            return false; // unique-local fc00::/7
+        }
+        if (seg[0] & 0xff00) == 0xff00 {
+            return false; // multicast
+        }
+        if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+            return false; // documentation
+        }
+        if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff {
+            let v4 = [
+                (seg[6] >> 8) as u8,
+                seg[6] as u8,
+                (seg[7] >> 8) as u8,
+                seg[7] as u8,
+            ];
+            return expected_v4_global(v4);
+        }
+        seg[..5] != [0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn global_ip_boundary_table() {
+        let cases: &[(&str, bool)] = &[
+            ("8.8.8.8", true),
+            ("1.1.1.1", true),
+            ("9.255.255.255", true),
+            ("11.0.0.0", true),
+            ("100.63.255.255", true),
+            ("100.64.0.0", false),
+            ("100.127.255.255", false),
+            ("100.128.0.0", true),
+            ("172.15.255.255", true),
+            ("172.16.0.0", false),
+            ("172.31.255.255", false),
+            ("172.32.0.0", true),
+            ("192.167.255.255", true),
+            ("192.168.0.0", false),
+            ("192.168.255.255", false),
+            ("192.169.0.0", true),
+            ("169.253.0.1", true),
+            ("169.254.0.1", false),
+            ("169.255.0.1", true),
+            ("127.0.0.1", false),
+            ("127.255.255.255", false),
+            ("10.0.0.1", false),
+            ("0.0.0.0", false),
+            ("0.255.255.255", false),
+            ("223.255.255.255", true),
+            ("224.0.0.1", false),
+            ("239.255.255.255", false),
+            ("240.0.0.1", false),
+            ("255.255.255.255", false),
+            ("192.0.0.0", false),
+            ("192.0.0.255", false),
+            ("192.0.1.1", true),
+            ("198.17.0.1", true),
+            ("198.18.0.1", false),
+            ("198.19.0.1", false),
+            ("198.20.0.1", true),
+            ("198.51.99.1", true),
+            ("198.51.100.1", false),
+            ("198.51.101.1", true),
+            ("203.0.112.1", true),
+            ("203.0.113.1", false),
+            ("203.0.114.1", true),
+            ("::1", false),
+            ("::", false),
+            ("fe80::1", false),
+            ("febf::1", false),
+            ("fec0::1", true),
+            ("fe7f::1", true),
+            ("fc00::1", false),
+            ("fdff::1", false),
+            ("fbff::1", true),
+            ("ff02::1", false),
+            ("ff00::1", false),
+            ("2001:db8::1", false),
+            ("2001:db8:ffff::1", false),
+            ("2001:db9::1", true),
+            ("2001:db7::1", true),
+            ("2606:4700:4700::1111", true),
+            ("::ffff:8.8.8.8", true),
+            ("::ffff:192.168.1.1", false),
+            ("::ffff:127.0.0.1", false),
+            ("::ffff:100.64.0.1", false),
+            ("::8.8.8.8", false),
+        ];
+        for (ip_str, expected) in cases {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert_eq!(ip_is_global(&ip), *expected, "{ip_str}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// IPv4 global classification over boundary-focused octets.
+        #[test]
+        fn prop_ipv4_global_boundaries(
+            ai in 0..19usize, bi in 0..21usize, ci in 0..11usize, d in any::<u8>(),
+        ) {
+            let a_pool = [0u8, 1, 9, 10, 11, 100, 127, 128, 169, 172, 191, 192, 198, 203, 223, 224, 239, 240, 255];
+            let b_pool = [0u8, 1, 15, 16, 17, 18, 19, 20, 31, 32, 51, 63, 64, 100, 113, 127, 128, 168, 169, 254, 255];
+            let c_pool = [0u8, 1, 99, 100, 101, 112, 113, 114, 168, 254, 255];
+            let o = [a_pool[ai % a_pool.len()], b_pool[bi % b_pool.len()], c_pool[ci % c_pool.len()], d];
+            assert_eq!(
+                ip_is_global(&IpAddr::V4(std::net::Ipv4Addr::from(o))),
+                expected_v4_global(o)
+            );
+        }
+
+        /// IPv6 global classification over arbitrary segments, and the
+        /// IPv4-mapped equivalence: mapped v6 is judged by its embedded v4.
+        #[test]
+        fn prop_ipv6_global_and_mapped_equivalence(
+            segs in (any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(),
+                     any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>()),
+            v4o in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+        ) {
+            let arr = [segs.0, segs.1, segs.2, segs.3, segs.4, segs.5, segs.6, segs.7];
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(arr));
+            assert_eq!(ip_is_global(&ip), expected_v6_global(arr));
+
+            let mapped = IpAddr::V6(std::net::Ipv6Addr::new(
+                0, 0, 0, 0, 0, 0xffff,
+                ((v4o.0 as u16) << 8) | v4o.1 as u16,
+                ((v4o.2 as u16) << 8) | v4o.3 as u16,
+            ));
+            assert_eq!(
+                ip_is_global(&mapped),
+                expected_v4_global([v4o.0, v4o.1, v4o.2, v4o.3])
+            );
+        }
+
+        /// SSRF validation of IP-literal URLs (no DNS involved): scheme
+        /// gate first, then the global-IP verdict — userinfo and explicit
+        /// ports do not change the classification.
+        #[test]
+        fn prop_ssrf_validate_ip_literals(
+            a in any::<u8>(), b in any::<u8>(), c in any::<u8>(), d in any::<u8>(),
+            v6 in any::<u128>(),
+            use_v6 in any::<bool>(),
+            scheme_idx in 0..2usize,
+            decorate in 0..4u32,
+            port in 1..65535u16,
+        ) {
+            let ip: IpAddr = if use_v6 {
+                IpAddr::V6(std::net::Ipv6Addr::from(v6))
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+            };
+            let scheme = ["http", "https"][scheme_idx % 2];
+            let host = if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() };
+            let url_str = match decorate {
+                0 => format!("{scheme}://{host}/path/file.jpg"),
+                1 => format!("{scheme}://user:pass@{host}/path/file.jpg"),
+                2 => format!("{scheme}://{host}:{port}/path/file.jpg"),
+                _ => format!("{scheme}://user:pass@{host}:{port}/path/file.jpg"),
+            };
+            let url = reqwest::Url::parse(&url_str).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = rt.block_on(ssrf_validate(&url, false));
+            if ip_is_global(&ip) {
+                assert!(result.is_ok(), "{url_str}");
+            } else {
+                let err = result.expect_err("private/reserved IP must be blocked");
+                assert_eq!(err.status, StatusCode::FORBIDDEN);
+                assert_eq!(err.detail, K_SSRF);
+            }
+        }
+
+        /// Non-http(s) schemes are rejected as invalid URLs before any
+        /// host classification, for private and global hosts alike.
+        #[test]
+        fn prop_ssrf_validate_rejects_schemes(
+            scheme_idx in 0..5usize,
+            a in any::<u8>(), b in any::<u8>(), c in any::<u8>(), d in any::<u8>(),
+        ) {
+            let schemes = ["ftp", "file", "ssh", "ws", "gopher"];
+            let scheme = schemes[scheme_idx % schemes.len()];
+            let ip = std::net::Ipv4Addr::new(a, b, c, d);
+            let url_str = if scheme == "file" {
+                "file:///etc/passwd".to_string()
+            } else {
+                format!("{scheme}://{ip}/x")
+            };
+            let url = reqwest::Url::parse(&url_str).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let err = rt.block_on(ssrf_validate(&url, false)).expect_err("bad scheme");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.detail, K_INVALID_URL);
+        }
+
+        /// percent_decode: fully-encoded input roundtrips; strings without
+        /// '%' are identity; a '%' not followed by two hex digits is kept.
+        #[test]
+        fn prop_percent_decode_roundtrip(
+            chars in prop::collection::vec(any::<char>(), 0..32),
+            plain_idxs in prop::collection::vec(0..10usize, 0..24),
+            bad in prop::collection::vec(0..5usize, 0..8),
+        ) {
+            let s: String = chars.into_iter().collect();
+            assert_eq!(percent_decode(&pct_encode_all(&s)), s);
+
+            let alphabet = ['a', 'Z', '0', ' ', '/', '?', '#', 'é', '-', '_'];
+            let plain = from_indices(&alphabet, plain_idxs);
+            assert_eq!(percent_decode(&plain), plain);
+
+            let bad_chars = ['G', 'Z', 'g', '!', ' '];
+            let tail: String = bad.iter().map(|i| bad_chars[*i % bad_chars.len()]).collect();
+            let with_bad = format!("%{}{tail}", if tail.is_empty() { "G".to_string() } else { String::new() });
+            let decoded = percent_decode(&with_bad);
+            assert!(decoded.starts_with('%'));
+        }
+
+        /// Content-Disposition filename*: RFC5987 percent-encoded values
+        /// (including quotes/semicolons/unicode inside the name) roundtrip,
+        /// and filename* beats a plain filename in either order.
+        #[test]
+        fn prop_disposition_star_roundtrip_and_precedence(
+            name_chars in prop::collection::vec(any::<char>(), 0..24),
+            plain_idxs in prop::collection::vec(0..10usize, 0..16),
+            star_first in any::<bool>(),
+        ) {
+            let name: String = name_chars.into_iter().collect();
+            let alphabet = ['a', 'b', ' ', '.', 'é', '%', '=', '"'];
+            let plain_name = from_indices(&alphabet, plain_idxs);
+            // Plain (quoted) names with '"' cannot be represented unescaped;
+            // generate the quoted variant only from quote-free content by
+            // filtering the alphabet value deterministically.
+            let plain_name: String = plain_name.chars().filter(|c| *c != '"').collect();
+
+            let star_part = format!("filename*=UTF-8''{}", pct_encode_all(&name));
+            let header = format!("attachment; {star_part}");
+            let expect_star = if name.is_empty() { None } else { Some(name.clone()) };
+            assert_eq!(filename_from_disposition(&header), expect_star);
+
+            if !plain_name.is_empty() {
+                assert_eq!(
+                    filename_from_disposition(&format!("attachment; filename=\"{plain_name}\"")).as_deref(),
+                    Some(plain_name.as_str())
+                );
+                // filename* wins over filename regardless of order.
+                let star_name = format!("star-{name}");
+                let star_part2 = format!("filename*=UTF-8''{}", pct_encode_all(&star_name));
+                let plain_part = format!("filename=\"{plain_name}\"");
+                let both = if star_first {
+                    format!("attachment; {star_part2}; {plain_part}")
+                } else {
+                    format!("attachment; {plain_part}; {star_part2}")
+                };
+                assert_eq!(filename_from_disposition(&both).as_deref(), Some(star_name.as_str()));
+            }
+        }
+
+        /// Plain (unquoted) disposition filenames and URL-derived filenames.
+        #[test]
+        fn prop_disposition_plain_and_url_filenames(
+            words in prop::collection::vec("[a-z0-9_-]{1,8}", 1..4),
+            name_chars in prop::collection::vec(any::<char>(), 0..20),
+        ) {
+            let plain = words.join(" ");
+            assert_eq!(
+                filename_from_disposition(&format!("attachment; filename={plain}")).as_deref(),
+                Some(plain.as_str())
+            );
+
+            let name: String = name_chars.into_iter().collect();
+            let url = reqwest::Url::parse(&format!(
+                "https://example.com/a/b/{}?download=1",
+                pct_encode_all(&name)
+            ))
+            .unwrap();
+            let expect = if name.is_empty() { None } else { Some(name.clone()) };
+            assert_eq!(filename_from_url(&url), expect);
+
+            let trailing = reqwest::Url::parse("https://example.com/a/b/").unwrap();
+            assert_eq!(filename_from_url(&trailing), None);
+            let root = reqwest::Url::parse("https://example.com/").unwrap();
+            assert_eq!(filename_from_url(&root), None);
+        }
+
+        /// Booru detection templates classify to the right kind+id
+        /// (leading zeros in ids parse to the same integer).
+        #[test]
+        fn prop_booru_detection_templates(
+            id in 0..1_000_000_000u64,
+            template in 0..12usize,
+            zero_pad in any::<bool>(),
+        ) {
+            let id_str = if zero_pad { format!("{:012}", id) } else { id.to_string() };
+            let (url_str, kind) = match template % 12 {
+                0 => (format!("https://danbooru.donmai.us/posts/{id_str}"), BooruKind::Danbooru),
+                1 => (format!("https://h.example/posts/{id_str}/show?x=1"), BooruKind::Danbooru),
+                2 => (format!("https://gelbooru.com/index.php?page=post&s=view&id={id_str}"), BooruKind::Gelbooru),
+                3 => (format!("https://h.example/index.php?id={id_str}&s=view&page=post"), BooruKind::Gelbooru),
+                4 => (format!("https://h.example/images/{id_str}"), BooruKind::Philomena),
+                5 => (format!("https://h.example/post/{id_str}"), BooruKind::Szurubooru),
+                6 => (format!("https://h.example/#/post/{id_str}"), BooruKind::Szurubooru),
+                7 => (format!("https://h.example/post/view/{id_str}"), BooruKind::Shimmie),
+                8 => (format!("https://h.example/index.php/post/view/{id_str}"), BooruKind::Shimmie),
+                9 => (format!("https://h.example/media/{id_str}"), BooruKind::Blombooru),
+                10 => (format!("https://h.example/api/media/{id_str}"), BooruKind::Blombooru),
+                _ => (format!("https://h.example/album/42/media/{id_str}"), BooruKind::Blombooru),
+            };
+            let url = reqwest::Url::parse(&url_str).unwrap();
+            assert_eq!(detect_booru(&url), Some((kind, id as i64)));
+        }
+
+        /// Non-booru shapes never detect: missing/non-numeric ids, wrong
+        /// query params, lookalike prefixes.
+        #[test]
+        fn prop_booru_detection_negatives(
+            id in 0..1_000_000u64,
+            template in 0..10usize,
+        ) {
+            let url_str = match template % 10 {
+                0 => format!("https://h.example/files/{id}.jpg"),
+                1 => format!("https://h.example/users/{id}"),
+                2 => "https://h.example/posts/".to_string(),
+                3 => "https://h.example/posts/abc".to_string(),
+                4 => "https://h.example/media/".to_string(),
+                5 => format!("https://h.example/mediax/{id}"),
+                6 => "https://h.example/images/".to_string(),
+                7 => "https://h.example/post/".to_string(),
+                8 => "https://h.example/index.php?page=post&s=view".to_string(),
+                _ => format!("https://h.example/index.php?page=other&s=view&id={id}"),
+            };
+            let url = reqwest::Url::parse(&url_str).unwrap();
+            assert_eq!(detect_booru(&url), None);
+        }
+
+        /// root_domain strips one www./api. prefix (case-insensitive,
+        /// trimmed); api_base_for special-cases rule34 and keeps the port
+        /// for other hosts.
+        #[test]
+        fn prop_root_domain_and_api_base(
+            domain in "[a-z0-9-]{1,10}\\.[a-z]{2,6}",
+            scheme_idx in 0..2usize,
+            prefix_idx in 0..5usize,
+            port_opt in 0..3u32,
+            pad in any::<bool>(),
+        ) {
+            let prefixes = ["", "www.", "api.", "WWW.", "Api."];
+            let prefix = prefixes[prefix_idx % prefixes.len()];
+            let host = format!("{prefix}{domain}");
+            let shown = if pad { format!("  {host} ") } else { host.clone() };
+            assert_eq!(root_domain(&shown), domain);
+
+            let scheme = ["http", "https"][scheme_idx % 2];
+            let port_str = match port_opt % 3 {
+                0 => String::new(),
+                1 => ":8080".to_string(),
+                _ => ":8443".to_string(),
+            };
+            let url = reqwest::Url::parse(&format!("{scheme}://{host}{port_str}/posts/1")).unwrap();
+            assert_eq!(api_base_for(&url), format!("{scheme}://{}{port_str}", host.to_lowercase()));
+
+            let r34_hosts = ["rule34.xxx", "www.rule34.xxx", "api.rule34.xxx"];
+            let r34_host = r34_hosts[prefix_idx % r34_hosts.len()];
+            let url2 = reqwest::Url::parse(&format!("{scheme}://{r34_host}{port_str}/posts/1")).unwrap();
+            assert_eq!(api_base_for(&url2), format!("{scheme}://api.rule34.xxx"));
+            let _ = domain;
+        }
+
+        /// Extension -> MIME guessing and media classification follow the
+        /// known tables (case-insensitive extension, last-dot wins).
+        #[test]
+        fn prop_mime_and_media_classification(
+            ext_idx in 0..24usize,
+            ct_idx in 0..12usize,
+            upper in any::<bool>(),
+        ) {
+            let exts = [
+                "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tiff", "tif",
+                "heic", "heif", "mp4", "webm", "m4v", "mov", "mkv", "avi",
+                "jxl", "txt", "exe", "", "tar", "svg", "JPG",
+            ];
+            let ext = exts[ext_idx % exts.len()];
+            let shown = if upper { ext.to_uppercase() } else { ext.to_string() };
+            let filename = if shown.is_empty() {
+                "noext".to_string()
+            } else {
+                format!("name.{shown}")
+            };
+            let expect_mime = match ext.to_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "png" => "image/png",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "avif" => "image/avif",
+                "bmp" => "image/bmp",
+                "tif" | "tiff" => "image/tiff",
+                "heic" => "image/heic",
+                "heif" => "image/heif",
+                "mp4" | "m4v" => "video/mp4",
+                "webm" => "video/webm",
+                "mov" => "video/quicktime",
+                "mkv" => "video/x-matroska",
+                "avi" => "video/x-msvideo",
+                _ => "application/octet-stream",
+            };
+            assert_eq!(guess_mime(&filename), expect_mime);
+
+            let cts = [
+                "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif",
+                "video/mp4", "video/webm", "video/quicktime",
+                "text/html", "application/octet-stream", "image/svg+xml", "",
+            ];
+            let ct = cts[ct_idx % cts.len()];
+            let ext_lower = ext.to_lowercase();
+            let expect_media = IMAGE_MIMES.contains(&ct)
+                || VIDEO_MIMES.contains(&ct)
+                || IMAGE_EXTS.contains(&ext_lower.as_str())
+                || VIDEO_EXTS.contains(&ext_lower.as_str());
+            assert_eq!(is_media_content(ct, &filename), expect_media);
+            let expect_video = VIDEO_MIMES.contains(&ct)
+                || VIDEO_EXTS.contains(&ext_lower.as_str());
+            assert_eq!(is_video_content(ct, &filename), expect_video);
+        }
+
+        /// urlencode: unreserved chars pass through, everything else is
+        /// %XX uppercase, and percent_decode inverts it exactly.
+        #[test]
+        fn prop_urlencode_roundtrip(
+            chars in prop::collection::vec(any::<char>(), 0..24),
+        ) {
+            let s: String = chars.into_iter().collect();
+            let enc = urlencode(&s);
+            assert_eq!(percent_decode(&enc), s);
+            for c in s.chars() {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                    assert!(enc.contains(c), "unreserved {c} must pass through");
+                }
+            }
+            for piece in enc.split('%').skip(1) {
+                let hexpart = &piece[..2.min(piece.len())];
+                assert_eq!(hexpart.len(), 2);
+                assert!(hexpart.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+            }
+            assert_eq!(urlencode("abcXYZ019-_.~"), "abcXYZ019-_.~");
+        }
+
+        /// basename_of strips path/query/fragment and percent-decodes the
+        /// last segment.
+        #[test]
+        fn prop_basename_of(
+            name_chars in prop::collection::vec(any::<char>(), 0..20),
+        ) {
+            let name: String = name_chars.into_iter().collect();
+            let s = format!("https://h.example/a/b/{}?q=1#frag", pct_encode_all(&name));
+            assert_eq!(basename_of(&s), name);
+            assert_eq!(basename_of("https://h.example/a/b/"), "");
+        }
+
+        /// Malformed URLs / arbitrary strings never panic any of the
+        /// synchronous URL helpers.
+        #[test]
+        fn prop_malformed_urls_never_panic(
+            chars in prop::collection::vec(any::<char>(), 0..80),
+        ) {
+            let s: String = chars.into_iter().collect();
+            let _ = basename_of(&s);
+            let _ = percent_decode(&s);
+            let _ = filename_from_disposition(&s);
+            let _ = digits_after(&s, "/posts/");
+            if let Ok(url) = reqwest::Url::parse(&s) {
+                let _ = detect_booru(&url);
+                let _ = filename_from_url(&url);
+                let _ = origin_of(&url);
+                let _ = api_base_for(&url);
+                let _ = root_domain(url.host_str().unwrap_or(""));
+            }
+        }
+    }
+
+    fn from_indices(alphabet: &[char], idxs: Vec<usize>) -> String {
+        idxs.into_iter()
+            .map(|i| alphabet[i % alphabet.len()])
+            .collect()
     }
 }

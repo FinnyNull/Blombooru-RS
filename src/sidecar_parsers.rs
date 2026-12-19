@@ -917,18 +917,14 @@ fn replace_named_bare_links(text: &str) -> String {
         };
         let label = &after_q[..q2_rel];
         let after_label = &after_q[q2_rel + 1..];
-        let scheme_len = if after_label.starts_with(":https://") {
-            9
-        } else if after_label.starts_with(":http://") {
-            8
-        } else {
-            0
-        };
-        if label.is_empty() || label.contains('\n') || scheme_len == 0 {
+        let is_link = after_label.starts_with(":https://") || after_label.starts_with(":http://");
+        if label.is_empty() || label.contains('\n') || !is_link {
             out.push_str(&rest[..q1 + 1]);
             rest = &rest[q1 + 1..];
             continue;
         }
+        // `after_label` starts at the colon; `url_start` skips the colon and
+        // contains the full `https://...` URL (upstream regex group 2).
         let url_start = &after_label[1..];
         let url_end = url_start
             .char_indices()
@@ -954,7 +950,10 @@ fn replace_named_bare_links(text: &str) -> String {
             trailing.insert(0, last);
             url.pop();
         }
-        let end = q1 + 1 + q2_rel + 1 + scheme_len + url_end;
+        // Bytes consumed from `rest`: opening quote + label + closing quote +
+        // colon + full URL. (The old formula added the scheme length on top of
+        // the URL length, over-counting and panicking on short trailing text.)
+        let end = q1 + q2_rel + 3 + url_end;
         out.push_str(&rest[..q1]);
         let clean_label = label.replace('[', "\\[").replace(']', "\\]");
         out.push('[');
@@ -4024,5 +4023,2005 @@ mod tests {
         );
         let names2: Vec<&str> = parsed2.tags.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names2.contains(&"webp_xmp_tag"), "{:?}", names2);
+    }
+
+    #[cfg(test)]
+    mod property_tests {
+        use super::super::*;
+        use super::{default_config, make_tiff_le, png_chunk, sib};
+        use proptest::prelude::*;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // ----- shared strategies / helpers -----
+
+        fn uni_char() -> impl Strategy<Value = char> {
+            prop::sample::select(vec![
+                'a', 'B', '1', '_', ' ', ',', '"', '\'', '(', ')', '[', ']', '{', '}', '\n', '<',
+                '>', '&', ';', ':', '=', '*', '-', '.', '/', '\\', 'é', 'ü', 'É', '初', '音', 'ミ',
+                '🦀', '\t', '#',
+            ])
+        }
+
+        fn uni_string(max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(uni_char(), 0..max)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+        }
+
+        fn chars_from(pool: Vec<char>, max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(pool), 0..max)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+        }
+
+        fn safe_tag() -> impl Strategy<Value = String> {
+            (
+                prop::sample::select("abcdefghijklmnopqrstuvwxyz".chars().collect::<Vec<char>>()),
+                prop::collection::vec(
+                    prop::sample::select(
+                        "abcdefghijklmnopqrstuvwxyz0123456789_"
+                            .chars()
+                            .collect::<Vec<char>>(),
+                    ),
+                    0..9usize,
+                ),
+            )
+                .prop_map(|(first, rest)| {
+                    let mut s = String::new();
+                    s.push(first);
+                    s.extend(rest);
+                    s
+                })
+        }
+
+        /// Plain text with no markup/entities/brackets (may be empty).
+        fn plain_text() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop::sample::select(vec![
+                    "hello", "world", "sky", "café", "初音", "naïve", "art",
+                ]),
+                0..4usize,
+            )
+            .prop_map(|w| w.join(" "))
+        }
+
+        fn json_pool() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                Just(json!(true)),
+                Just(json!(false)),
+                Just(json!(0)),
+                Just(json!(42)),
+                Just(json!(7.5)),
+                Just(json!("false")),
+                Just(json!("q")),
+                uni_string(10).prop_map(|s| json!(s)),
+                prop::collection::vec(safe_tag(), 0..3usize).prop_map(|v| json!(v)),
+                Just(json!({})),
+                Just(json!({"name": "x", "category": "artist"})),
+                Just(json!([])),
+                Just(json!(["a", "b"])),
+            ]
+        }
+
+        fn expected_rating(clean: &str) -> &'static str {
+            match clean {
+                "g" | "s" | "general" | "safe" | "sensitive" | "0" | "1" | "2" => "safe",
+                "q" | "questionable" | "3" => "questionable",
+                "e" | "explicit" | "4" | "5" => "explicit",
+                _ => "safe",
+            }
+        }
+
+        fn dt_utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+            Utc.from_utc_datetime(
+                &NaiveDate::from_ymd_opt(y, mo, d)
+                    .unwrap()
+                    .and_hms_opt(h, mi, s)
+                    .unwrap(),
+            )
+        }
+
+        fn assert_sidecar_invariants(p: &ParsedSidecar) {
+            let mut seen = std::collections::HashSet::new();
+            for (name, _) in &p.tags {
+                assert!(!name.is_empty(), "empty tag name in {:?}", p.tags);
+                assert!(
+                    seen.insert(name.to_lowercase()),
+                    "duplicate (case-insensitive) tag in {:?}",
+                    p.tags
+                );
+            }
+            if let Some(r) = &p.rating {
+                assert!(
+                    ["safe", "questionable", "explicit"].contains(&r.as_str()),
+                    "rating {:?}",
+                    r
+                );
+            }
+            if let Some(d) = &p.date {
+                assert!(
+                    parse_candidate_datetime(&json!(d)).is_some(),
+                    "date {:?} does not re-parse",
+                    d
+                );
+            }
+        }
+
+        static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+        fn unique_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let safe: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let dir = std::env::temp_dir().join(format!(
+                "blombooru-sidecar-prop-{}-{}",
+                std::process::id(),
+                n
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(safe);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn parse_with_defaults(path: &Path) -> ParsedSidecar {
+            let (en, pr, fm) = default_config();
+            parse_sidecars_with_config(path, &[], &en, &pr, &fm)
+        }
+
+        fn zlib(data: &[u8]) -> Vec<u8> {
+            use flate2::write::ZlibEncoder;
+            use std::io::Write;
+            let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        }
+
+        fn xmp_packet(
+            tag: &str,
+            rating: Option<&str>,
+            date: Option<&str>,
+            desc: Option<&str>,
+        ) -> String {
+            let mut s = String::from(concat!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+                "<rdf:Description xmlns:dc=\"http://purl.org/dc/elements/1.1/\" ",
+                "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" ",
+                "xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\""
+            ));
+            if let Some(d) = date {
+                s.push_str(&format!(" photoshop:DateCreated=\"{}\"", d));
+            }
+            s.push('>');
+            s.push_str(&format!(
+                "<dc:subject><rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag></dc:subject>",
+                tag
+            ));
+            if let Some(r) = rating {
+                s.push_str(&format!("<xmp:Rating>{}</xmp:Rating>", r));
+            }
+            if let Some(d) = desc {
+                s.push_str(&format!("<dc:description>{}</dc:description>", d));
+            }
+            s.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>");
+            s
+        }
+
+        fn jpeg_with_segments(payloads: &[Vec<u8>]) -> Vec<u8> {
+            let mut bytes: Vec<u8> = vec![0xFF, 0xD8];
+            for p in payloads {
+                bytes.extend_from_slice(&[0xFF, 0xE1]);
+                bytes.extend_from_slice(&((p.len() + 2) as u16).to_be_bytes());
+                bytes.extend_from_slice(p);
+            }
+            bytes.extend_from_slice(&[0xFF, 0xD9]);
+            bytes
+        }
+
+        fn jpeg_app1(payload: &[u8]) -> Vec<u8> {
+            jpeg_with_segments(&[payload.to_vec()])
+        }
+
+        fn webp_file(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+            let mut body: Vec<u8> = Vec::new();
+            for (fourcc, data) in chunks {
+                body.extend_from_slice(*fourcc);
+                body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                body.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    body.push(0);
+                }
+            }
+            let mut bytes: Vec<u8> = Vec::new();
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+            bytes.extend_from_slice(b"WEBP");
+            bytes.extend_from_slice(&body);
+            bytes
+        }
+
+        fn png_text_chunk(kind: u8, key: &str, payload: &str) -> ([u8; 4], Vec<u8>) {
+            let mut data: Vec<u8> = key.bytes().collect();
+            data.push(0);
+            let ctype = match kind {
+                1 => {
+                    data.push(0);
+                    data.extend_from_slice(&zlib(payload.as_bytes()));
+                    *b"zTXt"
+                }
+                2 => {
+                    data.extend_from_slice(&[0, 0, 0, 0]);
+                    data.extend_from_slice(payload.as_bytes());
+                    *b"iTXt"
+                }
+                3 => {
+                    data.extend_from_slice(&[1, 0, 0, 0]);
+                    data.extend_from_slice(&zlib(payload.as_bytes()));
+                    *b"iTXt"
+                }
+                _ => {
+                    data.extend_from_slice(payload.as_bytes());
+                    *b"tEXt"
+                }
+            };
+            (ctype, data)
+        }
+
+        fn png_with_chunks(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+            let mut bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (ctype, data) in chunks {
+                png_chunk(&mut bytes, ctype, data);
+            }
+            png_chunk(&mut bytes, b"IEND", &[]);
+            bytes
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            // ----- html_unescape -----
+
+            #[test]
+            fn html_unescape_no_ampersand_preserved(
+                s in chars_from(
+                    vec!['a', 'Z', '0', ' ', '<', '>', '"', '\'', 'é', '初', '🦀', ';', '#'],
+                    32,
+                )
+            ) {
+                prop_assert_eq!(html_unescape(&s), s.clone());
+            }
+
+            #[test]
+            fn html_unescape_numeric_entities(
+                c in prop::sample::select(vec!['a', '<', '&', '\'', '"', 'é', '©', '—', '€', '初']),
+                hex in prop::bool::ANY,
+            ) {
+                let ent = if hex {
+                    format!("&#x{:x};", c as u32)
+                } else {
+                    format!("&#{};", c as u32)
+                };
+                prop_assert_eq!(
+                    html_unescape(&format!("x{}y", ent)),
+                    format!("x{}y", c)
+                );
+            }
+
+            #[test]
+            fn html_unescape_named_and_unknown(
+                idx in 0usize..8,
+                word in chars_from(
+                    "abcdefghijklmnopqrstuvwxyz".chars().collect::<Vec<char>>(),
+                    8,
+                ),
+            ) {
+                let named: [(&str, char); 8] = [
+                    ("amp", '&'),
+                    ("lt", '<'),
+                    ("gt", '>'),
+                    ("quot", '"'),
+                    ("apos", '\''),
+                    ("copy", '©'),
+                    ("nbsp", '\u{00A0}'),
+                    ("hellip", '…'),
+                ];
+                let (name, ch) = named[idx];
+                prop_assert_eq!(html_unescape(&format!("&{};", name)), ch.to_string());
+                let known: [&str; 30] = [
+                    "amp", "AMP", "lt", "LT", "gt", "GT", "quot", "QUOT", "apos", "nbsp", "copy",
+                    "COPY", "reg", "REG", "trade", "hellip", "mdash", "ndash", "lsquo", "rsquo",
+                    "ldquo", "rdquo", "laquo", "raquo", "middot", "bull", "deg", "times",
+                    "eacute", "egrave",
+                ];
+                prop_assume!(!word.is_empty() && !known.contains(&word.as_str()));
+                prop_assert_eq!(
+                    html_unescape(&format!("&{};", word)),
+                    format!("&{};", word)
+                );
+                prop_assert_eq!(html_unescape(&format!("&{}", word)), format!("&{}", word));
+                prop_assert_eq!(html_unescape("&;"), "&;".to_string());
+            }
+
+            #[test]
+            fn html_unescape_arbitrary_no_panic(s in uni_string(64)) {
+                let out = html_unescape(&s);
+                if !s.contains('&') {
+                    prop_assert_eq!(out, s);
+                }
+            }
+
+            // ----- DText -----
+
+            #[test]
+            fn dtext_arbitrary_no_panic_trimmed(s in uni_string(80)) {
+                let out = dtext_to_plain(&s);
+                prop_assert_eq!(out.trim(), out.as_str());
+                prop_assert!(!out.contains('\r'), "{:?}", out);
+            }
+
+            #[test]
+            fn dtext_structured_conversions(
+                t in plain_text(),
+                slug in safe_tag(),
+                level in 1usize..7,
+                mode in 0usize..9,
+            ) {
+                prop_assume!(!t.is_empty());
+                let (input, expected) = match mode {
+                    0 => (format!("[b]{}[/b]", t), format!("**{}**", t)),
+                    1 => (format!("[i]{}[/i]", t), format!("*{}*", t)),
+                    2 => (format!("[s]{}[/s]", t), format!("~~{}~~", t)),
+                    3 => (
+                        format!("[code]{}[/code]", t),
+                        format!("```\n{}\n```", t),
+                    ),
+                    4 => (
+                        format!("h{}. {}", level, t),
+                        format!("{} {}", "#".repeat(level), t),
+                    ),
+                    5 => (
+                        format!("\"{}\":[https://example.com/{}]", t, slug),
+                        format!("[{}](https://example.com/{})", t, slug),
+                    ),
+                    6 => (format!("[[{}|{}]]", slug, t), t.clone()),
+                    7 => (
+                        format!("[section=Details]{}[/section]", t),
+                        t.clone(),
+                    ),
+                    // Regression: bare named link used to over-count the URL
+                    // scheme and panic slicing short trailing text.
+                    _ => (
+                        format!("\"{}\":https://example.com/{} tail", t, slug),
+                        format!("[{}](https://example.com/{}) tail", t, slug),
+                    ),
+                };
+                prop_assert_eq!(dtext_to_plain(&input), expected, "mode {} input {:?}", mode, input);
+            }
+
+            #[test]
+            fn dtext_non_ascii_around_tags(
+                pre in prop::sample::select(vec!["é", "日本語", "café ☕", "Ω≈ç", ""]),
+                post in prop::sample::select(vec!["é", "日本語", "café ☕", "Ω≈ç", "Ωx"]),
+                t in plain_text(),
+                mode in 0usize..3,
+            ) {
+                prop_assume!(!t.is_empty());
+                let input = match mode {
+                    0 => format!("{}[b]{}[/b]{}", pre, t, post),
+                    1 => format!("{}[code]{}[/code]{}", pre, t, post),
+                    _ => format!("{}[i]{}[/i]{} &amp; fin", pre, t, post),
+                };
+                let out = dtext_to_plain(&input);
+                prop_assert!(out.contains(&format!("**{}**", t)) || out.contains(&format!("*{}*", t))
+                    || out.contains(&format!("```\n{}\n```", t)), "mode {} out {:?}", mode, out);
+                if !pre.is_empty() {
+                    // prefix may be trimmed at the very start only if it is at offset 0;
+                    // content itself must survive verbatim somewhere.
+                    prop_assert!(out.contains(pre), "prefix lost: {:?}", out);
+                }
+                prop_assert!(out.contains(t.as_str()), "{:?}", out);
+            }
+
+            #[test]
+            fn dtext_unicode_bracket_fragments_preserved(
+                frag in prop::sample::select(vec!["日本語", "é", "naïve", "Ω≈ç"]),
+                word in safe_tag(),
+            ) {
+                let input = format!("{} [{}] {} [b]{}[/b]", frag, frag, word, word);
+                let out = dtext_to_plain(&input);
+                prop_assert!(out.contains(frag), "{:?}", out);
+                prop_assert!(out.contains(&format!("**{}**", word)), "{:?}", out);
+                prop_assert!(!out.contains("[b]"), "{:?}", out);
+            }
+
+            #[test]
+            fn artist_commentary_property(
+                title in plain_text(),
+                translated in plain_text(),
+                original in plain_text(),
+                mode in 0usize..5,
+                blank_idx in 0usize..3,
+            ) {
+                let blank = |i: usize| -> Value {
+                    match i % 3 {
+                        0 => Value::Null,
+                        1 => json!(""),
+                        _ => json!(" "),
+                    }
+                };
+                let (t_v, tr_v, or_v, expected): (Value, Value, Value, Option<String>) = match mode {
+                    0 => (
+                        blank(blank_idx),
+                        blank(blank_idx + 1),
+                        blank(blank_idx + 2),
+                        None,
+                    ),
+                    1 => (
+                        json!(title),
+                        blank(blank_idx),
+                        blank(blank_idx + 1),
+                        Some(format!("**{}**", title)),
+                    ),
+                    2 => (blank(blank_idx), json!(translated), json!(translated), Some(translated.clone())),
+                    3 => (
+                        blank(blank_idx),
+                        json!(translated),
+                        json!(original),
+                        Some(format!("{}\n\n---\n\n{}", translated, original)),
+                    ),
+                    _ => (
+                        json!(title),
+                        json!(translated),
+                        blank(blank_idx),
+                        Some(format!("**{}**\n\n{}", title, translated)),
+                    ),
+                };
+                if mode == 1 || mode == 4 {
+                    prop_assume!(!title.is_empty());
+                }
+                if mode == 2 {
+                    prop_assume!(!translated.is_empty());
+                }
+                if mode == 3 {
+                    prop_assume!(!translated.is_empty() && !original.is_empty() && translated != original);
+                }
+                if mode == 4 {
+                    prop_assume!(!translated.is_empty());
+                }
+                prop_assert_eq!(
+                    build_artist_commentary(Some(&t_v), Some(&tr_v), Some(&or_v)),
+                    expected,
+                    "mode {}",
+                    mode
+                );
+            }
+
+            // ----- dates -----
+
+            #[test]
+            fn date_valid_formats(
+                y in 1971i32..2026, mo in 1u32..13, d in 1u32..29,
+                h in 0u32..24, mi in 0u32..60, s in 0u32..60, fmt in 0usize..6,
+            ) {
+                let (input, expected) = match fmt {
+                    0 => (
+                        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s),
+                        dt_utc(y, mo, d, h, mi, s),
+                    ),
+                    1 => (
+                        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s),
+                        dt_utc(y, mo, d, h, mi, s),
+                    ),
+                    2 => (
+                        format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s),
+                        dt_utc(y, mo, d, h, mi, s),
+                    ),
+                    3 => (
+                        format!("{:04}-{:02}-{:02}", y, mo, d),
+                        dt_utc(y, mo, d, 0, 0, 0),
+                    ),
+                    4 => (
+                        format!("{:04}{:02}{:02}{:02}{:02}{:02}", y, mo, d, h, mi, s),
+                        dt_utc(y, mo, d, h, mi, s),
+                    ),
+                    _ => (
+                        format!("{:04}{:02}{:02}", y, mo, d),
+                        dt_utc(y, mo, d, 0, 0, 0),
+                    ),
+                };
+                prop_assert_eq!(
+                    parse_candidate_datetime(&json!(input)),
+                    Some(expected),
+                    "input {:?}",
+                    input
+                );
+                prop_assert_eq!(parse_explicit_datetime_str(&input), Some(expected));
+            }
+
+            #[test]
+            fn date_numeric_8_14_and_epoch(
+                y in 1971i32..2026, mo in 1u32..13, d in 1u32..29,
+                h in 0u32..24, mi in 0u32..60, s in 0u32..60,
+                secs in 1_000_000_000i64..1767139200,
+                use_ms in prop::bool::ANY,
+            ) {
+                let d14: i64 = format!("{:04}{:02}{:02}{:02}{:02}{:02}", y, mo, d, h, mi, s)
+                    .parse()
+                    .unwrap();
+                prop_assert_eq!(
+                    parse_candidate_datetime(&json!(d14)),
+                    Some(dt_utc(y, mo, d, h, mi, s))
+                );
+                let d8: i64 = format!("{:04}{:02}{:02}", y, mo, d).parse().unwrap();
+                prop_assert_eq!(
+                    parse_candidate_datetime(&json!(d8)),
+                    Some(dt_utc(y, mo, d, 0, 0, 0))
+                );
+                let expected = DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+                let val = if use_ms { secs * 1000 } else { secs };
+                prop_assert_eq!(parse_candidate_datetime(&json!(val)), Some(expected));
+                prop_assert_eq!(
+                    parse_candidate_datetime(&json!(val.to_string())),
+                    Some(expected)
+                );
+            }
+
+            #[test]
+            fn date_offsets_formats(
+                y in 1971i32..2026, mo in 1u32..13, d in 1u32..29,
+                h in 0u32..24, mi in 0u32..60, s in 0u32..60,
+                neg in prop::bool::ANY,
+                ah in 0i32..15, am in prop::sample::select(vec![0i32, 15, 30, 45]),
+                fmt in 0usize..4,
+            ) {
+                prop_assume!(ah < 14 || am == 0);
+                prop_assume!(fmt != 2 || am == 0);
+                let sign = if neg { '-' } else { '+' };
+                let suffix = match fmt {
+                    0 => format!("{}{:02}:{:02}", sign, ah, am),
+                    1 => format!("{}{:02}{:02}", sign, ah, am),
+                    2 => format!("{}{:02}", sign, ah),
+                    _ => format!(" {}{:02}:{:02}", sign, ah, am),
+                };
+                let mins = if fmt == 2 { ah * 60 } else { ah * 60 + am };
+                let signed = if neg { -mins } else { mins };
+                let naive = NaiveDate::from_ymd_opt(y, mo, d)
+                    .unwrap()
+                    .and_hms_opt(h, mi, s)
+                    .unwrap();
+                let expected =
+                    Utc.from_utc_datetime(&(naive - chrono::Duration::minutes(signed as i64)));
+                let dt_sep = if fmt == 3 { " " } else { "T" };
+                let input = format!(
+                    "{:04}-{:02}-{:02}{}{:02}:{:02}:{:02}{}",
+                    y, mo, d, dt_sep, h, mi, s, suffix
+                );
+                prop_assert_eq!(
+                    parse_candidate_datetime(&json!(input)),
+                    Some(expected),
+                    "input {:?}",
+                    input
+                );
+                prop_assert_eq!(
+                    parse_timezone_offset_minutes(suffix.trim()),
+                    Some(signed),
+                    "suffix {:?}",
+                    suffix
+                );
+            }
+
+            #[test]
+            fn date_bounds_candidate_vs_explicit(
+                y in prop_oneof![1900i32..1970, 2099i32..2201],
+                mo in 1u32..13, d in 1u32..29,
+            ) {
+                let input = format!("{:04}-{:02}-{:02}T10:14:22Z", y, mo, d);
+                prop_assert!(parse_candidate_datetime(&json!(input)).is_none(), "{:?}", input);
+                let explicit = parse_explicit_datetime_str(&input);
+                prop_assert!(explicit.is_some(), "{:?}", input);
+                prop_assert_eq!(explicit.unwrap().year(), y);
+            }
+
+            #[test]
+            fn date_zero_strings_rejected(idx in 0usize..9) {
+                let pool = [
+                    "0", "0000", "0000:00:00", "0000-00-00", "0000:00:00 00:00:00",
+                    "0000-00-00 00:00:00", "0000:00:00T00:00:00", "0000-00-00T00:00:00Z", "  ",
+                ];
+                let s = pool[idx];
+                prop_assert!(parse_candidate_datetime(&json!(s)).is_none(), "{:?}", s);
+                prop_assert!(parse_explicit_datetime_str(s).is_none(), "{:?}", s);
+                prop_assert!(parse_booru_date(&json!(s)).is_none(), "{:?}", s);
+                prop_assert!(parse_exif_tag_date_with_offset(s, None).is_none(), "{:?}", s);
+                // Epoch-midnight: candidate bounds reject, explicit preserves.
+                prop_assert!(parse_candidate_datetime(&json!("1970-01-01T00:00:00Z")).is_none());
+                prop_assert!(parse_explicit_datetime_str("1970-01-01T00:00:00Z").is_some());
+            }
+
+            #[test]
+            fn timezone_offset_valid_invariant(
+                neg in prop::bool::ANY,
+                ah in 0i32..15, am in 0i32..60, fmt in 0usize..4,
+            ) {
+                prop_assume!(ah < 14 || am == 0);
+                prop_assume!(fmt < 2 || am == 0);
+                let sign = if neg { '-' } else { '+' };
+                let (input, mins) = match fmt {
+                    0 => (format!("{}{:02}:{:02}", sign, ah, am), ah * 60 + am),
+                    1 => (format!("{}{:02}{:02}", sign, ah, am), ah * 60 + am),
+                    2 => (format!("{}{:02}", sign, ah), ah * 60),
+                    _ => (format!("{}{}", sign, ah), ah * 60),
+                };
+                let expected = if neg { -mins } else { mins };
+                prop_assert_eq!(
+                    parse_timezone_offset_minutes(&input),
+                    Some(expected),
+                    "{:?}",
+                    input
+                );
+            }
+
+            #[test]
+            fn timezone_offset_out_of_range(
+                neg in prop::bool::ANY,
+                ah in 14i32..100, am in 0i32..60, colon in prop::bool::ANY,
+            ) {
+                prop_assume!(ah > 14 || am > 0);
+                let sign = if neg { '-' } else { '+' };
+                let input = if colon {
+                    format!("{}{:02}:{:02}", sign, ah, am)
+                } else {
+                    format!("{}{:02}{:02}", sign, ah, am)
+                };
+                prop_assert_eq!(parse_timezone_offset_minutes(&input), None, "{:?}", input);
+            }
+
+            #[test]
+            fn timezone_offset_arbitrary_bounded(s in uni_string(12)) {
+                // Offset strings are sign-prefixed ASCII in practice; exclude a leading
+                // '-' here (structured tests cover signed forms exhaustively).
+                prop_assume!(!s.starts_with('-'));
+                if let Some(m) = parse_timezone_offset_minutes(&s) {
+                    prop_assert!(m.abs() <= 14 * 60, "{:?} -> {}", s, m);
+                }
+            }
+
+            #[test]
+            fn date_arbitrary_strings_no_panic(s in uni_string(40)) {
+                prop_assume!(!s.starts_with('-'));
+                let _ = parse_candidate_datetime(&json!(s.clone()));
+                let _ = parse_explicit_datetime_str(&s);
+                let _ = parse_booru_date(&json!(s.clone()));
+                let _ = parse_exif_tag_date_with_offset(&s, Some("+02:00"));
+                let _ = parse_exif_tag_date_with_offset(&s, Some(&s));
+                let _ = normalize_offset_suffix(&s);
+                if let Some(dt) = parse_candidate_datetime(&json!(s)) {
+                    prop_assert!(dt.year() >= 1970, "{:?}", dt);
+                }
+            }
+
+            #[test]
+            fn exif_date_earliest_digitized_offsets(
+                y1 in 1971i32..2026, mo1 in 1u32..13, d1 in 1u32..29, h1 in 0u32..24, mi1 in 0u32..60, s1 in 0u32..60,
+                y2 in 1971i32..2026, mo2 in 1u32..13, d2 in 1u32..29, h2 in 0u32..24, mi2 in 0u32..60, s2 in 0u32..60,
+                y3 in 1971i32..2026, mo3 in 1u32..13, d3 in 1u32..29, h3 in 0u32..24, mi3 in 0u32..60, s3 in 0u32..60,
+                oi1 in 0usize..4, oi2 in 0usize..4, oi3 in 0usize..4, oi_shared in 0usize..4,
+            ) {
+                // Pool: None / +01:00 / -05:30 / malformed(+99:00 sentinel).
+                let pool: [Option<i32>; 4] = [None, Some(60), Some(-330), Some(i32::MAX)];
+                let off_str = |o: Option<i32>| -> Option<String> {
+                    o.map(|m| match m {
+                        60 => "+01:00".to_string(),
+                        -330 => "-05:30".to_string(),
+                        _ => "+99:00".to_string(),
+                    })
+                };
+                let eff_mins = |specific: Option<i32>, shared: Option<i32>| -> i32 {
+                    match specific.or(shared) {
+                        Some(i32::MAX) | None => 0,
+                        Some(m) => m,
+                    }
+                };
+                let naive = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
+                    NaiveDate::from_ymd_opt(y, mo, d).unwrap().and_hms_opt(h, mi, s).unwrap()
+                };
+                let colon = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
+                    format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s)
+                };
+                let shared = pool[oi_shared];
+                let (o1, o2, _o3) = (pool[oi1], pool[oi2], pool[oi3]);
+                let mut tags: HashMap<u16, String> = HashMap::new();
+                tags.insert(0x9003, colon(y1, mo1, d1, h1, mi1, s1));
+                tags.insert(0x9004, colon(y2, mo2, d2, h2, mi2, s2));
+                tags.insert(0x0132, colon(y3, mo3, d3, h3, mi3, s3));
+                tags.insert(0x1234, "2020:01:01 00:00:00".to_string());
+                if let Some(os) = off_str(o1).or_else(|| off_str(shared)) {
+                    tags.insert(0x9011, os);
+                }
+                if let Some(os) = off_str(o2).or_else(|| off_str(shared)) {
+                    tags.insert(0x9012, os);
+                }
+                if let Some(os) = off_str(shared) {
+                    tags.insert(0x9010, os);
+                }
+                // NOTE: 0x9003 uses 0x9011 else shared; 0x9004 uses 0x9012 else shared;
+                // 0x0132 uses shared only. eff_mins mirrors that when o1/o2 are the
+                // *specific* choices above (inserted values already resolved).
+                let exp = |n, specific: Option<i32>, shared: Option<i32>| {
+                    Utc.from_utc_datetime(&(n - chrono::Duration::minutes(eff_mins(specific, shared) as i64)))
+                };
+                let cands = [
+                    exp(naive(y1, mo1, d1, h1, mi1, s1), o1, shared),
+                    exp(naive(y2, mo2, d2, h2, mi2, s2), o2, shared),
+                    exp(naive(y3, mo3, d3, h3, mi3, s3), None, shared),
+                ];
+                let expected = cands.into_iter().min();
+                prop_assert_eq!(exif_date_from_tags(&tags), expected, "tags {:?}", tags);
+            }
+
+            #[test]
+            fn xmp_earliest_and_created_only_dates(
+                y1 in 1971i32..2026, mo1 in 1u32..13, d1 in 1u32..29, h1 in 0u32..24, mi1 in 0u32..60, s1 in 0u32..60,
+                y2 in 1971i32..2026, mo2 in 1u32..13, d2 in 1u32..29, h2 in 0u32..24, mi2 in 0u32..60, s2 in 0u32..60,
+                elem_mode in prop::bool::ANY,
+            ) {
+                let created_s = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y1, mo1, d1, h1, mi1, s1);
+                let modified_s = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y2, mo2, d2, h2, mi2, s2);
+                let packet = if elem_mode {
+                    format!(
+                        "<x:xmpmeta><rdf:RDF><rdf:Description><xmp:CreateDate>{}</xmp:CreateDate><xmp:ModifyDate>{}</xmp:ModifyDate></rdf:Description></rdf:RDF></x:xmpmeta>",
+                        created_s, modified_s
+                    )
+                } else {
+                    format!(
+                        "<x:xmpmeta><rdf:RDF><rdf:Description photoshop:DateCreated=\"{}\" xmp:ModifyDate=\"{}\"/></rdf:RDF></x:xmpmeta>",
+                        created_s, modified_s
+                    )
+                };
+                let created = dt_utc(y1, mo1, d1, h1, mi1, s1);
+                let modified = dt_utc(y2, mo2, d2, h2, mi2, s2);
+                prop_assert_eq!(
+                    xmp_earliest_date_from_text(&packet),
+                    Some(created.min(modified)),
+                    "{:?}",
+                    packet
+                );
+                prop_assert_eq!(
+                    parse_xmp_content(&packet).date,
+                    Some(created.to_rfc3339()),
+                    "{:?}",
+                    packet
+                );
+            }
+
+            // ----- rating mapping -----
+
+            #[test]
+            fn rating_map_direct(
+                raw in prop::sample::select(vec![
+                    "g", "s", "general", "safe", "sensitive", "0", "1", "2",
+                    "q", "questionable", "3", "e", "explicit", "4", "5",
+                    "bogus", "false", "",
+                ]),
+            ) {
+                prop_assert_eq!(gallery_rating_map(raw), expected_rating(raw));
+            }
+
+            #[test]
+            fn gallery_rating_value_semantics(idx in 0usize..10) {
+                let mut data = Map::new();
+                data.insert("category".to_string(), json!("danbooru"));
+                let (expected, present): (Option<String>, bool) = match idx {
+                    0 => (None, false),
+                    1 => (None, true), // null inserted below
+                    2 => (Some("safe".into()), true),   // "" -> mapped (empty cleans to safe)
+                    3 => (Some("questionable".into()), true), // "q"
+                    4 => (Some("explicit".into()), true),     // "e"
+                    5 => (Some("safe".into()), true),         // "bogus" default
+                    6 => (Some("safe".into()), true),         // 0
+                    7 => (Some("questionable".into()), true), // 3
+                    8 => (Some("safe".into()), true),         // false -> "False" -> safe
+                    _ => (Some("safe".into()), true),         // "  G " trimmed/lowered
+                };
+                if present {
+                    let v = match idx {
+                        1 => Value::Null,
+                        2 => json!(""),
+                        3 => json!("q"),
+                        4 => json!("e"),
+                        5 => json!("bogus"),
+                        6 => json!(0),
+                        7 => json!(3),
+                        8 => json!(false),
+                        _ => json!("  G "),
+                    };
+                    data.insert("rating".to_string(), v);
+                }
+                prop_assert_eq!(gallery_dl_parse(&data).rating, expected, "idx {}", idx);
+            }
+
+            // ----- XMP content -----
+
+            #[test]
+            fn xmp_subject_creator_categories(
+                subjects in prop::collection::vec(safe_tag(), 0..4usize),
+                creators in prop::collection::vec(safe_tag(), 0..4usize),
+            ) {
+                let lis = |tags: &[String]| -> String {
+                    tags.iter()
+                        .map(|p| format!("<rdf:li>{}</rdf:li>", p))
+                        .collect()
+                };
+                // Inject an uppercase duplicate of the first subject tag into creators
+                // to exercise dedup + category upgrade to artist.
+                let mut creator_phrases = creators.clone();
+                if let Some(first) = subjects.first() {
+                    creator_phrases.push(first.to_uppercase());
+                }
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF><rdf:Description><dc:subject><rdf:Bag>{}</rdf:Bag></dc:subject><dc:creator><rdf:Seq>{}</rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>",
+                    lis(&subjects),
+                    lis(&creator_phrases)
+                );
+                // Expected: first-seen order, subject=general then creator=artist,
+                // duplicate (lowercased) upgrades category to artist, names normalised
+                // with underscores and original (lowercase) spelling.
+                let mut expected: Vec<(String, String)> = Vec::new();
+                let apply = |phrases: &[String], cat: &str,
+                                 expected: &mut Vec<(String, String)>| {
+                    for p in phrases {
+                        let norm = p.clone();
+                        let low = norm.to_lowercase();
+                        if let Some(e) = expected.iter_mut().find(|e| e.0.to_lowercase() == low) {
+                            if cat != "general" {
+                                e.1 = cat.to_string();
+                            }
+                        } else {
+                            expected.push((norm, cat.to_string()));
+                        }
+                    }
+                };
+                apply(&subjects, "general", &mut expected);
+                apply(&creator_phrases, "artist", &mut expected);
+
+                let parsed = parse_xmp_content(&xml);
+                let got: Vec<(String, String)> = parsed
+                    .tags
+                    .iter()
+                    .map(|(n, c)| (n.clone(), c.clone().unwrap_or_default()))
+                    .collect();
+                prop_assert_eq!(got, expected, "xml {:?}", xml);
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn xmp_keyword_separators(
+                tags in prop::collection::vec(safe_tag(), 1..5usize),
+                sep in prop::sample::select(vec![";", ",", "\n", " "]),
+            ) {
+                let joined = tags.join(sep);
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF><rdf:Description><pdf:Keywords>{}</pdf:Keywords></rdf:Description></rdf:RDF></x:xmpmeta>",
+                    joined
+                );
+                let parsed = parse_xmp_content(&xml);
+                let names: Vec<String> = parsed.tags.iter().map(|(n, _)| n.clone()).collect();
+                for t in &tags {
+                    prop_assert!(names.contains(t), "tag {} missing in {:?} (sep {:?})", t, names, sep);
+                }
+                assert_sidecar_invariants(&parsed);
+
+                // Multi-word parts split on ';' collapse whitespace to underscores.
+                if tags.len() >= 2 {
+                    let mid = tags.len() / 2;
+                    let p1 = tags[..mid].join(" ");
+                    let p2 = tags[mid..].join(" ");
+                    let xml2 = format!(
+                        "<x:xmpmeta><rdf:RDF><rdf:Description><pdf:Keywords>{};{}</pdf:Keywords></rdf:Description></rdf:RDF></x:xmpmeta>",
+                        p1, p2
+                    );
+                    let parsed2 = parse_xmp_content(&xml2);
+                    let names2: Vec<String> =
+                        parsed2.tags.iter().map(|(n, _)| n.clone()).collect();
+                    prop_assert!(
+                        names2.contains(&p1.replace(' ', "_")),
+                        "phrase {:?} -> {:?}",
+                        p1,
+                        names2
+                    );
+                    prop_assert!(
+                        names2.contains(&p2.replace(' ', "_")),
+                        "phrase {:?} -> {:?}",
+                        p2,
+                        names2
+                    );
+                }
+            }
+
+            #[test]
+            fn xmp_character_copyright_categories(
+                chars in prop::collection::vec(safe_tag(), 0..3usize),
+                series in safe_tag(),
+            ) {
+                let char_lis: String = chars
+                    .iter()
+                    .map(|c| format!("<rdf:li>{}</rdf:li>", c))
+                    .collect();
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF><rdf:Description><dc:character><rdf:Seq>{}</rdf:Seq></dc:character><dc:series>{}</dc:series></rdf:Description></rdf:RDF></x:xmpmeta>",
+                    char_lis, series
+                );
+                let parsed = parse_xmp_content(&xml);
+                let map: HashMap<_, _> = parsed.tags.iter().cloned().collect();
+                for c in &chars {
+                    prop_assert_eq!(
+                        map.get(c).and_then(|v| v.as_deref()),
+                        Some("character"),
+                        "{:?}",
+                        parsed.tags
+                    );
+                }
+                if !chars.contains(&series) {
+                    prop_assert_eq!(
+                        map.get(&series).and_then(|v| v.as_deref()),
+                        Some("copyright"),
+                        "{:?}",
+                        parsed.tags
+                    );
+                }
+            }
+
+            #[test]
+            fn xmp_empty_attrs_do_not_block_elements(
+                tag in safe_tag(),
+                desc in plain_text(),
+                rating_raw in prop::sample::select(vec!["1", "3", "e", "bogus"]),
+            ) {
+                prop_assume!(!desc.is_empty());
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description dc:subject=\"\" xmp:Rating=\"\" dc:description=\"\">\
+                     <dc:subject><rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag></dc:subject>\
+                     <xmp:Rating>{}</xmp:Rating><dc:description>{}</dc:description>\
+                     </rdf:Description></rdf:RDF></x:xmpmeta>",
+                    tag, rating_raw, desc
+                );
+                let parsed = parse_xmp_content(&xml);
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                prop_assert!(names.contains(&tag.as_str()), "{:?}", parsed.tags);
+                prop_assert_eq!(
+                    parsed.rating.as_deref(),
+                    Some(expected_rating(rating_raw)),
+                    "{:?}",
+                    xml
+                );
+                prop_assert_eq!(parsed.description.as_deref(), Some(desc.as_str()));
+            }
+
+            #[test]
+            fn xmp_rating_attr_empty_is_none(tag in safe_tag()) {
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating=\"\"><dc:subject>{}</dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>",
+                    tag
+                );
+                let parsed = parse_xmp_content(&xml);
+                prop_assert!(parsed.rating.is_none(), "{:?}", parsed.rating);
+            }
+
+            #[test]
+            fn xmp_arbitrary_no_panic_categories(s in uni_string(96)) {
+                let parsed = parse_xmp_content(&s);
+                assert_sidecar_invariants(&parsed);
+                for (_, cat) in &parsed.tags {
+                    let c = cat.as_deref().unwrap_or("");
+                    prop_assert!(
+                        ["general", "artist", "character", "copyright"].contains(&c),
+                        "category {:?} in {:?}",
+                        c,
+                        parsed.tags
+                    );
+                }
+            }
+
+            #[test]
+            fn xmp_truncated_structured_no_panic(
+                tag in safe_tag(),
+                cut in 0usize..220,
+            ) {
+                let xml = xmp_packet(&tag, Some("3"), Some("2024-01-02T03:04:05Z"), Some("desc text"));
+                let bytes = xml.as_bytes();
+                let truncated = String::from_utf8_lossy(&bytes[..cut.min(bytes.len())]).into_owned();
+                let parsed = parse_xmp_content(&truncated);
+                assert_sidecar_invariants(&parsed);
+            }
+
+            // ----- Gallery-dl -----
+
+            #[test]
+            fn gallery_categorized_tags_property(
+                g in prop::collection::vec(safe_tag(), 0..3usize),
+                a in prop::collection::vec(safe_tag(), 0..3usize),
+                c in prop::collection::vec(safe_tag(), 0..3usize),
+                cp in prop::collection::vec(safe_tag(), 0..3usize),
+                m in prop::collection::vec(safe_tag(), 0..3usize),
+                fallback in prop::collection::vec(safe_tag(), 0..3usize),
+            ) {
+                let mut data = Map::new();
+                data.insert("tags_general".into(), json!(g));
+                data.insert("tags_artist".into(), json!(a));
+                data.insert("tags_character".into(), json!(c));
+                data.insert("tags_copyright".into(), json!(cp));
+                data.insert("tags_meta".into(), json!(m));
+                data.insert("tag_string".into(), json!(fallback.join(" ")));
+
+                let mut expected: Vec<(String, Option<String>)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let any_categorized = [&g, &a, &c, &cp, &m].iter().any(|v| !v.is_empty());
+                if any_categorized {
+                    for (list, cat) in [
+                        (&g, "general"),
+                        (&a, "artist"),
+                        (&c, "character"),
+                        (&cp, "copyright"),
+                        (&m, "meta"),
+                    ] {
+                        for t in list {
+                            if seen.insert(t.to_lowercase()) {
+                                expected.push((t.clone(), Some(cat.to_string())));
+                            }
+                        }
+                    }
+                } else {
+                    for t in &fallback {
+                        if seen.insert(t.to_lowercase()) {
+                            expected.push((t.clone(), Some("general".to_string())));
+                        }
+                    }
+                }
+                let parsed = gallery_dl_parse(&data);
+                prop_assert_eq!(&parsed.tags, &expected, "data {:?}", data);
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn gallery_categorized_truthiness_fallback(idx in 0usize..7) {
+                let mut data = Map::new();
+                let val = match idx {
+                    0 => Value::Null,
+                    1 => json!(false),
+                    2 => json!(0),
+                    3 => json!(""),
+                    4 => json!([]),
+                    5 => json!("one_tag"),
+                    _ => json!(["a_tag", "b_tag"]),
+                };
+                data.insert("tags_general".into(), val);
+                data.insert("tag_string".into(), json!("fallback_tag"));
+                let parsed = gallery_dl_parse(&data);
+                let names: Vec<String> = parsed.tags.iter().map(|(n, _)| n.clone()).collect();
+                match idx {
+                    0..=4 => prop_assert_eq!(names, vec!["fallback_tag".to_string()], "idx {}", idx),
+                    5 => prop_assert!(names.contains(&"one_tag".to_string()), "{:?}", names),
+                    _ => prop_assert!(
+                        names.contains(&"a_tag".to_string()) && names.contains(&"b_tag".to_string()),
+                        "{:?}",
+                        names
+                    ),
+                }
+            }
+
+            #[test]
+            fn gallery_source_precedence_and_reconstruction(idx in 0usize..6, id in 1i64..1_000_000_000) {
+                let mut data = Map::new();
+                match idx {
+                    0 => {
+                        data.insert("source".into(), json!("https://example.com/a?x=1&amp;y=2"));
+                    }
+                    1 => {
+                        data.insert("source".into(), json!(""));
+                        data.insert("post_url".into(), json!("https://example.com/b?x=1&amp;y=2"));
+                    }
+                    2 => {
+                        data.insert("category".into(), json!("danbooru"));
+                        data.insert("id".into(), json!(id));
+                    }
+                    3 => {
+                        data.insert("category".into(), json!("gelbooru"));
+                        data.insert("id".into(), json!(id));
+                    }
+                    4 => {
+                        data.insert("category".into(), json!("pixiv"));
+                        data.insert("id".into(), json!(id));
+                    }
+                    _ => {
+                        data.insert("subcategory".into(), json!("gelbooru"));
+                        data.insert("id".into(), json!(id));
+                    }
+                }
+                let expected: Option<String> = match idx {
+                    0 => Some("https://example.com/a?x=1&y=2".into()),
+                    1 => Some("https://example.com/b?x=1&y=2".into()),
+                    2 => Some(format!("https://danbooru.donmai.us/posts/{}", id)),
+                    3 => Some(format!(
+                        "https://gelbooru.com/index.php?page=post&s=view&id={}",
+                        id
+                    )),
+                    _ => None,
+                };
+                prop_assert_eq!(gallery_dl_parse_source(&data), expected, "idx {}", idx);
+            }
+
+            #[test]
+            fn gallery_description_danbooru_style_vs_plain(
+                danbooru_style in prop::bool::ANY,
+                word in safe_tag(),
+            ) {
+                let mut data = Map::new();
+                data.insert("category".into(), json!(if danbooru_style { "danbooru" } else { "pixiv" }));
+                if danbooru_style {
+                    data.insert("tags_general".into(), json!(["scenery"]));
+                }
+                data.insert(
+                    "caption".into(),
+                    json!(format!("[b]{}[/b] &amp; more", word)),
+                );
+                let desc = gallery_dl_parse_description(&data);
+                if danbooru_style {
+                    let expected = format!("**{}** & more", word);
+                    prop_assert_eq!(
+                        desc.as_deref(),
+                        Some(expected.as_str()),
+                        "{:?}",
+                        data
+                    );
+                } else {
+                    let expected = format!("[b]{}[/b] & more", word);
+                    prop_assert_eq!(
+                        desc.as_deref(),
+                        Some(expected.as_str()),
+                        "{:?}",
+                        data
+                    );
+                }
+            }
+
+            #[test]
+            fn gallery_detection_rejects_lolisnatcher_keys(idx in 0usize..9) {
+                let key = LISNATCHER_KEYS[idx];
+                let mut data = Map::new();
+                data.insert("category".into(), json!("danbooru"));
+                data.insert(key.to_string(), json!(null));
+                prop_assert!(!is_gallery_dl_json(&data), "key {} data {:?}", key, data);
+                prop_assert!(is_lolisnatcher_json(&data), "key {} data {:?}", key, data);
+
+                // md5+post_url legacy shape: rejected from gallery, accepted as lolisnatcher;
+                // adding a gallery-typical key flips gallery detection back on.
+                let mut legacy = Map::new();
+                legacy.insert("md5".into(), json!("0123456789abcdef0123456789abcdef"));
+                legacy.insert("post_url".into(), json!("https://example.com/p/1"));
+                prop_assert!(!is_gallery_dl_json(&legacy));
+                prop_assert!(is_lolisnatcher_json(&legacy));
+                legacy.insert("category".into(), json!("danbooru"));
+                prop_assert!(is_gallery_dl_json(&legacy));
+            }
+
+            #[test]
+            fn gallery_dl_arbitrary_map_invariants(
+                entries in prop::collection::vec(
+                    (
+                        prop::sample::select(vec![
+                            "category", "tags", "tag_string", "tags_general", "rating",
+                            "source", "post_url", "description", "date", "id", "pool",
+                        ]),
+                        json_pool(),
+                    ),
+                    0..6usize,
+                )
+            ) {
+                let mut data = Map::new();
+                for (k, v) in &entries {
+                    data.insert(k.to_string(), v.clone());
+                }
+                let parsed = gallery_dl_parse(&data);
+                assert_sidecar_invariants(&parsed);
+                for (name, cat) in &parsed.tags {
+                    prop_assert!(!name.is_empty());
+                    prop_assert!(cat.is_some(), "gallery tag without category {:?}", parsed.tags);
+                }
+                if is_gallery_dl_json(&data) {
+                    for k in LISNATCHER_KEYS {
+                        prop_assert!(!data.contains_key(*k), "gallery map has loli key {}", k);
+                    }
+                }
+            }
+
+            #[test]
+            fn gallery_date_precedence(idx in 0usize..4) {
+                let mut data = Map::new();
+                match idx {
+                    0 => {
+                        data.insert("date".into(), json!("2024-05-18T10:14:22Z"));
+                        data.insert("created_at".into(), json!("2020-01-01T00:00:00Z"));
+                    }
+                    1 => {
+                        data.insert("date".into(), json!("not-a-date"));
+                        data.insert("created_at".into(), json!("2020-01-01T00:00:00Z"));
+                    }
+                    2 => {
+                        data.insert("date".into(), json!(""));
+                        data.insert("created_at".into(), Value::Null);
+                        data.insert("upload_date".into(), json!("2021-06-15T08:30:00Z"));
+                    }
+                    _ => {
+                        data.insert("date".into(), json!("junk"));
+                        data.insert("created_at".into(), Value::Null);
+                    }
+                }
+                let expected: Option<String> = match idx {
+                    0 => Some("2024-05-18T10:14:22+00:00".into()),
+                    1 => Some("2020-01-01T00:00:00+00:00".into()),
+                    2 => Some("2021-06-15T08:30:00+00:00".into()),
+                    _ => None,
+                };
+                prop_assert_eq!(gallery_dl_parse(&data).date, expected, "idx {}", idx);
+            }
+
+            // ----- LoliSnatcher -----
+
+            #[test]
+            fn lolisnatcher_tag_objects_categories(
+                items in prop::collection::vec(
+                    (safe_tag(), prop::sample::select(vec![
+                        "none", "null", "", "artist", "character", "copyright", "general",
+                        "meta", "bogus", "ARTIST", " Character ",
+                    ]), prop::bool::ANY),
+                    0..5usize,
+                ),
+            ) {
+                let types_pool = [
+                    "none", "null", "", "artist", "character", "copyright", "general", "meta",
+                    "bogus", "ARTIST", " Character ",
+                ];
+                let _ = types_pool;
+                let mut arr: Vec<Value> = Vec::new();
+                let mut expected: Vec<(String, Option<String>)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for (name, tcat, use_name_key) in &items {
+                    let clean = tcat.trim().to_lowercase();
+                    let cat = if matches!(clean.as_str(), "none" | "null" | "")
+                        || !["artist", "character", "copyright", "general", "meta"]
+                            .contains(&clean.as_str())
+                    {
+                        "general".to_string()
+                    } else {
+                        clean
+                    };
+                    let mut obj = Map::new();
+                    if *use_name_key {
+                        obj.insert("fullString".into(), json!(""));
+                        obj.insert("name".into(), json!(name));
+                    } else {
+                        obj.insert("fullString".into(), json!(name));
+                    }
+                    obj.insert("tagType".into(), json!(tcat));
+                    arr.push(Value::Object(obj));
+                    if seen.insert(name.to_lowercase()) {
+                        expected.push((name.clone(), Some(cat)));
+                    }
+                }
+                let mut data = Map::new();
+                data.insert("tags".into(), Value::Array(arr));
+                let parsed = lolisnatcher_parse(&data);
+                prop_assert_eq!(&parsed.tags, &expected, "data {:?}", data);
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn lolisnatcher_string_tags_modes(
+                tags in prop::collection::vec(safe_tag(), 0..4usize),
+                mode in 0usize..2,
+            ) {
+                let mut data = Map::new();
+                let mut expected: Vec<(String, Option<String>)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                if mode == 0 {
+                    let arr: Vec<Value> = tags
+                        .iter()
+                        .map(|t| json!(format!("{}&amp;x", t)))
+                        .collect();
+                    data.insert("tagsList".into(), Value::Array(arr));
+                    for t in &tags {
+                        let n = format!("{}&x", t);
+                        if seen.insert(n.to_lowercase()) {
+                            expected.push((n, Some("general".to_string())));
+                        }
+                    }
+                } else {
+                    data.insert("tags".into(), json!(tags.join(" ")));
+                    for t in &tags {
+                        if seen.insert(t.to_lowercase()) {
+                            expected.push((t.clone(), Some("general".to_string())));
+                        }
+                    }
+                }
+                let parsed = lolisnatcher_parse(&data);
+                prop_assert_eq!(&parsed.tags, &expected, "mode {} data {:?}", mode, data);
+            }
+
+            #[test]
+            fn lolisnatcher_rating_and_safebooru_fallback(
+                rating_idx in 0usize..8,
+                url_idx in 0usize..4,
+            ) {
+                let mut data = Map::new();
+                let post_urls = [
+                    "https://safebooru.example.com/p/1",
+                    "https://SAFEBOORU.example.com/p/1",
+                    "https://danbooru.example.com/p/1",
+                    "",
+                ];
+                data.insert("postURL".into(), json!(post_urls[url_idx]));
+                let (rating_value, rating_present): (Value, bool) = match rating_idx {
+                    0 => (Value::Null, false),
+                    1 => (Value::Null, true),
+                    2 => (json!(""), true),
+                    3 => (json!("q"), true),
+                    4 => (json!("e"), true),
+                    5 => (json!("bogus"), true),
+                    6 => (json!(0), true),
+                    _ => (json!(false), true),
+                };
+                if rating_present {
+                    data.insert("rating".into(), rating_value);
+                }
+                let mapped: Option<String> = match rating_idx {
+                    3 => Some("questionable".into()),
+                    4 => Some("explicit".into()),
+                    5..=7 => Some("safe".into()),
+                    _ => None,
+                };
+                let expected = mapped.or_else(|| {
+                    if post_urls[url_idx].to_lowercase().contains("safebooru") {
+                        Some("safe".to_string())
+                    } else {
+                        None
+                    }
+                });
+                prop_assert_eq!(
+                    lolisnatcher_parse(&data).rating,
+                    expected,
+                    "rating_idx {} url {:?}",
+                    rating_idx,
+                    post_urls[url_idx]
+                );
+            }
+
+            #[test]
+            fn lolisnatcher_source_precedence(idx in 0usize..5, word in safe_tag()) {
+                let mut data = Map::new();
+                let first = format!("https://example.com/{}/first", word);
+                let second = format!("https://example.com/{}/second", word);
+                let expected: Option<String> = match idx {
+                    0 => {
+                        data.insert("postURL".into(), json!(first.clone()));
+                        data.insert("source".into(), json!(second.clone()));
+                        Some(first.clone())
+                    }
+                    1 => {
+                        data.insert("post_url".into(), json!(first.clone()));
+                        data.insert("source".into(), json!(second.clone()));
+                        Some(first.clone())
+                    }
+                    2 => {
+                        data.insert("postURL".into(), json!([first.clone(), second.clone()]));
+                        Some(first.clone())
+                    }
+                    3 => {
+                        data.insert("postURL".into(), json!(""));
+                        data.insert("source".into(), json!([]));
+                        None
+                    }
+                    _ => {
+                        data.insert("postURL".into(), json!([123, second.clone()]));
+                        None
+                    }
+                };
+                prop_assert_eq!(lolisnatcher_parse(&data).source, expected, "idx {}", idx);
+            }
+
+            #[test]
+            fn lolisnatcher_date_precedence(idx in 0usize..4) {
+                let mut data = Map::new();
+                match idx {
+                    0 => {
+                        data.insert("postDate".into(), json!("2024-05-18T10:14:22Z"));
+                        data.insert("created_at".into(), json!("2020-01-01T00:00:00Z"));
+                    }
+                    1 => {
+                        // Present-but-invalid postDate is selected first and blocks
+                        // the created_at fallback (upstream selection semantics).
+                        data.insert("postDate".into(), json!("not-a-date"));
+                        data.insert("created_at".into(), json!("2020-01-01T00:00:00Z"));
+                    }
+                    2 => {
+                        data.insert("postDate".into(), Value::Null);
+                        data.insert("created_at".into(), json!("2021-06-15T08:30:00Z"));
+                    }
+                    _ => {
+                        data.insert("postDate".into(), json!("junk"));
+                    }
+                }
+                let expected: Option<String> = match idx {
+                    0 => Some("2024-05-18T10:14:22+00:00".into()),
+                    1 => None,
+                    2 => Some("2021-06-15T08:30:00+00:00".into()),
+                    _ => None,
+                };
+                prop_assert_eq!(lolisnatcher_parse(&data).date, expected, "idx {}", idx);
+            }
+
+            #[test]
+            fn lolisnatcher_detection_keys(idx in 0usize..12) {
+                let keys = [
+                    "isSnatched", "postURL", "isFavourite", "sampleURL", "thumbnailURL",
+                    "fileURL", "md5String", "booru", "tagsList", "md5",
+                ];
+                let mut data = Map::new();
+                if idx < 10 {
+                    let k = keys[idx];
+                    if k == "md5" {
+                        data.insert("md5".into(), json!("abc"));
+                        data.insert("post_url".into(), json!("https://example.com/p"));
+                    } else {
+                        data.insert(k.to_string(), json!(null));
+                    }
+                } else {
+                    data.insert("category".into(), json!("danbooru"));
+                }
+                let got = is_lolisnatcher_json(&data);
+                prop_assert_eq!(got, idx < 10, "idx {} data {:?}", idx, data);
+            }
+
+            // ----- factory / sidecar selection -----
+
+            #[test]
+            fn factory_config_invariants(
+                enabled in prop::collection::vec(
+                    prop::sample::select(vec![
+                        "GalleryDlParser", "LoliSnatcherParser", "ExifXmpParser",
+                        "gallery-dl", "lolisnatcher", "bogus", "",
+                    ]),
+                    0..5usize,
+                ),
+                priority in prop::collection::vec(
+                    prop::sample::select(vec![
+                        "GalleryDlParser", "LoliSnatcherParser", "ExifXmpParser",
+                        "gallery-dl", "bogus", "",
+                    ]),
+                    0..5usize,
+                ),
+            ) {
+                let enabled: Vec<String> = enabled.iter().map(|s| s.to_string()).collect();
+                let priority: Vec<String> = priority.iter().map(|s| s.to_string()).collect();
+                let result = get_configured_parsers(&enabled, &priority);
+                prop_assert!(result.len() <= 3, "{:?}", result);
+                for w in result.windows(2) {
+                    prop_assert_ne!(w[0], w[1], "adjacent duplicate in {:?}", result);
+                }
+                let enabled_kinds: Vec<ParserKind> = enabled
+                    .iter()
+                    .filter_map(|n| ParserKind::from_key(n))
+                    .collect();
+                if enabled_kinds.is_empty() {
+                    prop_assert_eq!(
+                        result,
+                        vec![
+                            ParserKind::GalleryDl,
+                            ParserKind::LoliSnatcher,
+                            ParserKind::ExifXmp,
+                        ],
+                        "enabled {:?} priority {:?}",
+                        enabled,
+                        priority
+                    );
+                } else {
+                    for k in &result {
+                        prop_assert!(
+                            enabled_kinds.contains(k),
+                            "kind {:?} not in enabled {:?} (result {:?})",
+                            k,
+                            enabled,
+                            result
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn factory_priority_property(
+                tag_g in safe_tag(),
+                tag_x in safe_tag(),
+                swap in prop::bool::ANY,
+                disable_gallery in prop::bool::ANY,
+            ) {
+                let media = Path::new("sample.png");
+                let gdl = sib(
+                    "sample.png.json",
+                    json!({"category": "danbooru", "tags_general": [tag_g]}),
+                );
+                let xml = xmp_packet(&tag_x, None, None, None);
+                let xmp_sib = ("sample.xmp".to_string(), xml.as_bytes().to_vec());
+                let siblings = vec![gdl, xmp_sib];
+                let field_map = default_config().2;
+                let enabled: Vec<String> = if disable_gallery {
+                    vec!["ExifXmpParser".to_string()]
+                } else {
+                    vec!["GalleryDlParser".to_string(), "ExifXmpParser".to_string()]
+                };
+                let priority: Vec<String> = if swap {
+                    vec!["ExifXmpParser".to_string(), "GalleryDlParser".to_string()]
+                } else {
+                    vec!["GalleryDlParser".to_string(), "ExifXmpParser".to_string()]
+                };
+                let parsed = parse_sidecars_with_config(media, &siblings, &enabled, &priority, &field_map);
+                let expect_gallery = !disable_gallery && !swap;
+                prop_assert_eq!(
+                    parsed.parser_name.as_deref(),
+                    Some(if expect_gallery { "gallery-dl" } else { "EXIF/XMP" }),
+                    "swap {} disable {}",
+                    swap,
+                    disable_gallery
+                );
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                if expect_gallery {
+                    prop_assert!(names.contains(&tag_g.as_str()), "{:?}", names);
+                } else {
+                    prop_assert!(names.contains(&tag_x.as_str()), "{:?}", names);
+                }
+            }
+
+            #[test]
+            fn exact_sidecar_beats_stem_property(
+                n in 1i64..1_000_000,
+                upper in prop::bool::ANY,
+            ) {
+                let stem = format!("art{}", n);
+                let media_name = format!("{}.png", stem);
+                let media = Path::new(&media_name);
+                let stem_json = sib(
+                    &format!("{}.json", stem),
+                    json!({"category": "danbooru", "description": format!("stemdesc{}", n)}),
+                );
+                let exact_name = if upper {
+                    format!("{}.PNG.JSON", stem.to_uppercase())
+                } else {
+                    format!("{}.png.json", stem)
+                };
+                let exact_json = sib(
+                    &exact_name,
+                    json!({"category": "danbooru", "description": format!("exactdesc{}", n)}),
+                );
+                let (en, pr, fm) = default_config();
+                let parsed = parse_sidecars_with_config(
+                    media,
+                    &[stem_json, exact_json],
+                    &en,
+                    &pr,
+                    &fm,
+                );
+                let expected_desc = format!("exactdesc{}", n);
+                prop_assert_eq!(
+                    parsed.description.as_deref(),
+                    Some(expected_desc.as_str()),
+                    "upper {}",
+                    upper
+                );
+            }
+
+            #[test]
+            fn malformed_sibling_json_no_parser(cut in 0usize..120, word in safe_tag()) {
+                let template = format!(
+                    "{{\"category\":\"danbooru\",\"tags_general\":[\"{}\"],\"description\":\"desc {}\"}}",
+                    word, word
+                );
+                prop_assume!(cut < template.len());
+                let truncated = template.as_bytes()[..cut].to_vec();
+                let siblings = vec![("sample.jpg.json".to_string(), truncated)];
+                let (en, pr, fm) = default_config();
+                let parsed = parse_sidecars_with_config(
+                    Path::new("sample.jpg"),
+                    &siblings,
+                    &en,
+                    &pr,
+                    &fm,
+                );
+                prop_assert!(parsed.parser_name.is_none(), "{:?}", parsed.parser_name);
+                prop_assert!(parsed.tags.is_empty());
+            }
+
+            #[test]
+            fn non_object_sibling_json_no_parser(idx in 0usize..5) {
+                let v = [json!([]), json!(123), json!("str"), Value::Null, json!(true)][idx].clone();
+                let siblings = vec![("sample.jpg.json".to_string(), serde_json::to_vec(&v).unwrap())];
+                let (en, pr, fm) = default_config();
+                let parsed = parse_sidecars_with_config(
+                    Path::new("sample.jpg"),
+                    &siblings,
+                    &en,
+                    &pr,
+                    &fm,
+                );
+                prop_assert!(parsed.parser_name.is_none(), "idx {} -> {:?}", idx, parsed.parser_name);
+            }
+
+            #[test]
+            fn arbitrary_sibling_bytes_invariants(
+                bytes in prop::collection::vec(0u8..=255, 0..192usize),
+                xmp_mode in prop::bool::ANY,
+            ) {
+                let (name, media) = if xmp_mode {
+                    ("sample.xmp".to_string(), "sample.jpg")
+                } else {
+                    ("sample.jpg.json".to_string(), "sample.jpg")
+                };
+                let siblings = vec![(name, bytes)];
+                let (en, pr, fm) = default_config();
+                let parsed = parse_sidecars_with_config(Path::new(media), &siblings, &en, &pr, &fm);
+                assert_sidecar_invariants(&parsed);
+                if let Some(pn) = &parsed.parser_name {
+                    prop_assert!(
+                        ["gallery-dl", "LoliSnatcher", "EXIF/XMP"].contains(&pn.as_str()),
+                        "{:?}",
+                        pn
+                    );
+                }
+            }
+
+            // ----- embedded containers -----
+
+            #[test]
+            fn embedded_png_text_kinds(
+                tag in safe_tag(),
+                desc in plain_text(),
+                rating_raw in prop::sample::select(vec!["safe", "q", "explicit", "bogus", "3", "4"]),
+                kind in 0u8..4,
+            ) {
+                prop_assume!(!desc.is_empty());
+                let payload = json!({
+                    "tags": [tag],
+                    "rating": rating_raw,
+                    "description": desc,
+                    "created_at": "2024-05-18T10:14:22Z"
+                })
+                .to_string();
+                let chunk = png_text_chunk(kind, "metadata", &payload);
+                let bytes = png_with_chunks(&[chunk]);
+                let path = unique_tmp("prop_png_text.png", &bytes);
+                let parsed = parse_with_defaults(&path);
+                prop_assert_eq!(parsed.parser_name.as_deref(), Some("EXIF/XMP"), "kind {}", kind);
+                let expected_tags = vec![(tag.clone(), Some("general".to_string()))];
+                prop_assert_eq!(
+                    &parsed.tags,
+                    &expected_tags,
+                    "kind {} payload {:?}",
+                    kind,
+                    payload
+                );
+                prop_assert_eq!(parsed.rating.as_deref(), Some(expected_rating(rating_raw)));
+                prop_assert_eq!(parsed.description.as_deref(), Some(desc.as_str()));
+                prop_assert_eq!(
+                    parsed.date.as_deref(),
+                    Some("2024-05-18T10:14:22+00:00")
+                );
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn embedded_png_xmp_chunk_property(
+                tag in safe_tag(),
+                desc in plain_text(),
+                rating_raw in prop::sample::select(vec!["2", "3", "5"]),
+            ) {
+                prop_assume!(!desc.is_empty());
+                let xml = xmp_packet(&tag, Some(rating_raw), None, Some(&desc));
+                let mut data: Vec<u8> = b"XML:com.adobe.xmp".to_vec();
+                data.push(0);
+                data.extend_from_slice(xml.as_bytes());
+                let bytes = png_with_chunks(&[(*b"tEXt", data)]);
+                let path = unique_tmp("prop_png_xmp.png", &bytes);
+                let parsed = parse_with_defaults(&path);
+                prop_assert_eq!(parsed.parser_name.as_deref(), Some("EXIF/XMP"));
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                prop_assert!(names.contains(&tag.as_str()), "{:?}", names);
+                prop_assert_eq!(parsed.rating.as_deref(), Some(expected_rating(rating_raw)));
+                prop_assert_eq!(parsed.description.as_deref(), Some(desc.as_str()));
+            }
+
+            #[test]
+            fn embedded_jpeg_xmp_app1_property(
+                tag in safe_tag(),
+                rating_raw in prop::sample::select(vec!["1", "3", "4", "bogus"]),
+                y in 1971i32..2026, mo in 1u32..13, d in 1u32..29,
+                h in 0u32..24, mi in 0u32..60, s in 0u32..60,
+            ) {
+                let date_str = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s);
+                let xml = xmp_packet(&tag, Some(rating_raw), Some(&date_str), None);
+                let mut seg: Vec<u8> = Vec::new();
+                seg.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                seg.extend_from_slice(xml.as_bytes());
+                let bytes = jpeg_app1(&seg);
+                let path = unique_tmp("prop_jpeg_xmp.jpg", &bytes);
+                let parsed = parse_with_defaults(&path);
+                prop_assert_eq!(parsed.parser_name.as_deref(), Some("EXIF/XMP"));
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                prop_assert!(names.contains(&tag.as_str()), "{:?}", names);
+                prop_assert_eq!(parsed.rating.as_deref(), Some(expected_rating(rating_raw)));
+                let expected_date = dt_utc(y, mo, d, h, mi, s).to_rfc3339();
+                prop_assert_eq!(parsed.date.as_deref(), Some(expected_date.as_str()));
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn embedded_jpeg_extended_xmp_property(
+                tag in safe_tag(),
+                guid_num in 0u64..1_000_000_000,
+                split in 1usize..200,
+                reverse in prop::bool::ANY,
+                mismatch in prop::bool::ANY,
+            ) {
+                let ext_xml = xmp_packet(&tag, None, None, None);
+                prop_assume!(split < ext_xml.len());
+                let guid = format!("{:032x}", guid_num);
+                let ext_guid = if mismatch {
+                    format!("{:032x}", guid_num + 1)
+                } else {
+                    guid.clone()
+                };
+                let main_xml = format!(
+                    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF><rdf:Description xmpNote:HasExtendedXMP=\"{}\"/></rdf:RDF></x:xmpmeta>",
+                    guid
+                );
+                let mut main_seg: Vec<u8> = Vec::new();
+                main_seg.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                main_seg.extend_from_slice(main_xml.as_bytes());
+                let ext_seg = |offset: u32, chunk: &[u8]| -> Vec<u8> {
+                    let mut p: Vec<u8> = Vec::new();
+                    p.extend_from_slice(b"http://ns.adobe.com/xmp/extension/\0");
+                    p.extend_from_slice(ext_guid.as_bytes());
+                    p.extend_from_slice(&(ext_xml.len() as u32).to_be_bytes());
+                    p.extend_from_slice(&offset.to_be_bytes());
+                    p.extend_from_slice(chunk);
+                    p
+                };
+                let c1 = ext_seg(0, &ext_xml.as_bytes()[..split]);
+                let c2 = ext_seg(split as u32, &ext_xml.as_bytes()[split..]);
+                let payloads: Vec<Vec<u8>> = if reverse {
+                    vec![main_seg, c2, c1]
+                } else {
+                    vec![main_seg, c1, c2]
+                };
+                let bytes = jpeg_with_segments(&payloads);
+                let path = unique_tmp("prop_jpeg_ext.jpg", &bytes);
+                let parsed = parse_with_defaults(&path);
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                if mismatch {
+                    prop_assert!(
+                        !names.contains(&tag.as_str()),
+                        "mismatched GUID ext leaked: {:?}",
+                        names
+                    );
+                } else {
+                    prop_assert!(
+                        names.contains(&tag.as_str()),
+                        "reverse {} -> {:?}",
+                        reverse,
+                        names
+                    );
+                }
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn embedded_exif_containers_and_usercomment_encodings(
+                tag in safe_tag(),
+                desc in plain_text(),
+                encoding in 0usize..4,
+                container in 0usize..4,
+                with_date in prop::bool::ANY,
+            ) {
+                prop_assume!(!desc.is_empty());
+                let payload = json!({"tags": [tag], "description": desc}).to_string();
+                let mut uc: Vec<u8> = Vec::new();
+                match encoding {
+                    0 => uc.extend_from_slice(payload.as_bytes()),
+                    1 => {
+                        uc.extend_from_slice(b"ASCII\0\0\0");
+                        uc.extend_from_slice(payload.as_bytes());
+                    }
+                    2 => {
+                        uc.extend_from_slice(b"UNICODE\0");
+                        uc.extend_from_slice(&[0xFF, 0xFE]);
+                        for u in payload.encode_utf16() {
+                            uc.extend_from_slice(&u.to_le_bytes());
+                        }
+                    }
+                    _ => {
+                        uc.extend_from_slice(payload.as_bytes());
+                        uc.extend_from_slice(&[0, 0, 0]);
+                    }
+                }
+                let date_bytes: Vec<u8> = b"2024:05:18 10:14:22".to_vec();
+                let off_bytes: Vec<u8> = b"+02:00".to_vec();
+                let mut owned: Vec<(u16, u16, Vec<u8>)> = vec![(0x9286, 7, uc)];
+                if with_date {
+                    owned.push((0x0132, 2, date_bytes));
+                    owned.push((0x9010, 2, off_bytes));
+                }
+                let entries: Vec<(u16, u16, &[u8])> = owned
+                    .iter()
+                    .map(|(t, ty, d)| (*t, *ty, d.as_slice()))
+                    .collect();
+                let tiff = make_tiff_le(&entries);
+                let (bytes, fname): (Vec<u8>, &str) = match container {
+                    0 => (
+                        png_with_chunks(&[(*b"eXIf", tiff.clone())]),
+                        "prop_exif.png",
+                    ),
+                    1 => (tiff.clone(), "prop_exif.tiff"),
+                    2 => (
+                        webp_file(&[(b"EXIF", &tiff)]),
+                        "prop_exif.webp",
+                    ),
+                    _ => {
+                        let mut p: Vec<u8> = Vec::new();
+                        p.extend_from_slice(b"Exif\0\0");
+                        p.extend_from_slice(&tiff);
+                        (jpeg_app1(&p), "prop_exif.jpg")
+                    }
+                };
+                let path = unique_tmp(fname, &bytes);
+                let parsed = parse_with_defaults(&path);
+                prop_assert_eq!(
+                    parsed.parser_name.as_deref(),
+                    Some("EXIF/XMP"),
+                    "container {} encoding {} tags {:?}",
+                    container,
+                    encoding,
+                    parsed.tags
+                );
+                let expected_tags = vec![(tag.clone(), Some("general".to_string()))];
+                prop_assert_eq!(
+                    &parsed.tags,
+                    &expected_tags,
+                    "container {} encoding {}",
+                    container,
+                    encoding
+                );
+                prop_assert_eq!(parsed.description.as_deref(), Some(desc.as_str()));
+                if with_date {
+                    prop_assert_eq!(
+                        parsed.date.as_deref(),
+                        Some("2024-05-18T08:14:22+00:00"),
+                        "container {} encoding {}",
+                        container,
+                        encoding
+                    );
+                }
+                assert_sidecar_invariants(&parsed);
+            }
+
+            #[test]
+            fn embedded_webp_xmp_property(tag in safe_tag()) {
+                let xml = xmp_packet(&tag, Some("3"), None, Some("webp desc"));
+                let bytes = webp_file(&[(b"XMP ", xml.as_bytes())]);
+                let path = unique_tmp("prop_webp_xmp.webp", &bytes);
+                let parsed = parse_with_defaults(&path);
+                prop_assert_eq!(parsed.parser_name.as_deref(), Some("EXIF/XMP"));
+                let names: Vec<&str> = parsed.tags.iter().map(|(n, _)| n.as_str()).collect();
+                prop_assert!(names.contains(&tag.as_str()), "{:?}", names);
+                prop_assert_eq!(parsed.rating.as_deref(), Some("questionable"));
+                prop_assert_eq!(parsed.description.as_deref(), Some("webp desc"));
+            }
+
+            #[test]
+            fn embedded_truncated_containers_no_panic(
+                tag in safe_tag(),
+                container in 0usize..4,
+                cut in 0usize..400,
+            ) {
+                let payload = json!({"tags": [tag], "description": "d"}).to_string();
+                let tiff = make_tiff_le(&[(0x9286, 7, payload.as_bytes())]);
+                let (full, fname): (Vec<u8>, &str) = match container {
+                    0 => (
+                        png_with_chunks(&[png_text_chunk(0, "metadata", &payload)]),
+                        "prop_trunc.png",
+                    ),
+                    1 => {
+                        let xml = xmp_packet(&tag, None, None, None);
+                        let mut seg: Vec<u8> = Vec::new();
+                        seg.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                        seg.extend_from_slice(xml.as_bytes());
+                        (jpeg_app1(&seg), "prop_trunc.jpg")
+                    }
+                    2 => (webp_file(&[(b"EXIF", &tiff)]), "prop_trunc.webp"),
+                    _ => (tiff.clone(), "prop_trunc.tiff"),
+                };
+                let truncated = &full[..cut.min(full.len())];
+                let path = unique_tmp(fname, truncated);
+                let parsed = parse_with_defaults(&path);
+                assert_sidecar_invariants(&parsed);
+                prop_assert!(
+                    parsed.parser_name.is_none()
+                        || parsed.parser_name.as_deref() == Some("EXIF/XMP"),
+                    "{:?}",
+                    parsed.parser_name
+                );
+            }
+
+            #[test]
+            fn embedded_arbitrary_bytes_containers_no_panic(
+                bytes in prop::collection::vec(0u8..=255, 0..256usize),
+                ext_idx in 0usize..4,
+            ) {
+                let fname = ["x.png", "x.jpg", "x.webp", "x.tiff"][ext_idx];
+                let path = unique_tmp(fname, &bytes);
+                let parsed = parse_with_defaults(&path);
+                assert_sidecar_invariants(&parsed);
+                prop_assert!(
+                    parsed.parser_name.is_none()
+                        || parsed.parser_name.as_deref() == Some("EXIF/XMP"),
+                    "{:?}",
+                    parsed.parser_name
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression_property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Regression: bare named links over-counted the URL scheme when
+        /// advancing the input, panicking on short trailing text. Every
+        /// valid `"label":https://...` link must convert without panic and
+        /// preserve trailing text/punctuation.
+        #[test]
+        fn bare_named_links_never_panic_and_match_expected(
+            label in "[A-Za-z0-9 _-]{1,24}",
+            tail in "[A-Za-z0-9 .,;!?]{0,24}",
+        ) {
+            let input = format!("\"{}\":https://example.com/user{}", label, if tail.is_empty() { String::new() } else { format!(" {tail}") });
+            let expected = format!(
+                "[{}](https://example.com/user){}",
+                label,
+                if tail.is_empty() { String::new() } else { format!(" {tail}") }
+            );
+            prop_assert_eq!(dtext_to_plain(&input), expected.trim());
+        }
+
+        #[test]
+        fn bare_named_links_arbitrary_text_no_panic(
+            pre in "[A-Za-z0-9 ]{0,16}",
+            mid in "[A-Za-z0-9 _-]{1,16}",
+            post in "[A-Za-z0-9 .,;!?/:-]{0,24}",
+        ) {
+            let input = format!("{pre}\"{mid}\":http://example.com/{post}tail");
+            let _ = dtext_to_plain(&input);
+            let input2 = format!("\"{mid}\":https://example.com/{post}");
+            let _ = dtext_to_plain(&input2);
+        }
     }
 }

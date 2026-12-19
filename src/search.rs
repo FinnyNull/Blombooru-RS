@@ -681,6 +681,7 @@ pub fn media_order_clause(sort_base: &str, ascending: bool, seed: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn tokenize_basic_and_quoted() {
@@ -730,5 +731,575 @@ mod tests {
         assert_eq!(parse_rating_filter("s,q"), vec!["safe", "questionable"]);
         assert_eq!(parse_rating_filter("safe"), vec!["safe"]);
         assert!(parse_rating_filter("bogus").is_empty());
+    }
+
+    // ---- Property tests (historical invariants) ----
+
+    fn from_alphabet(alphabet: &[char], idxs: Vec<usize>) -> String {
+        idxs.into_iter()
+            .map(|i| alphabet[i % alphabet.len()])
+            .collect()
+    }
+
+    fn expected_relative_days(unit: &str) -> Option<i64> {
+        // (multiplier per unit count, via chrono::Duration equality below)
+        match unit {
+            "s" | "sec" | "secs" => Some(1),
+            "mi" | "min" | "mins" => Some(60),
+            "h" | "hour" | "hours" => Some(3600),
+            "d" | "day" | "days" => Some(86400),
+            "w" | "week" | "weeks" => Some(604800),
+            "mo" => Some(30 * 86400),
+            "y" | "yr" | "yrs" | "year" | "years" => Some(365 * 86400),
+            _ => None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Tokenizer/parser never panic on arbitrary Unicode input, and
+        /// parse_query routing is consistent with the tokens: plain tokens
+        /// land (lowercased) in tags, known-key tokens in meta, order/sort
+        /// goes to `order` (last non-negated wins).
+        #[test]
+        fn prop_tokenize_never_panics_and_routes(
+            chars in prop::collection::vec(any::<char>(), 0..64),
+        ) {
+            let input: String = chars.into_iter().collect();
+            let toks = tokenize(&input);
+            let parsed = parse_query(&input);
+            // No token is ever an empty bare value without a key.
+            for t in &toks {
+                assert!(!(t.value.is_empty() && t.key.is_none()));
+            }
+            let expect_tags: Vec<Token> = toks.iter()
+                .filter(|t| t.key.is_none())
+                .map(|t| Token { value: t.value.to_lowercase(), ..t.clone() })
+                .collect();
+            assert_eq!(parsed.tags, expect_tags);
+            let expect_meta: Vec<Token> = toks.iter()
+                .filter(|t| matches!(&t.key, Some(k) if k != "order" && k != "sort"))
+                .cloned()
+                .collect();
+            assert_eq!(parsed.meta, expect_meta);
+            let mut expect_order = None;
+            for t in &toks {
+                if matches!(t.key.as_deref(), Some("order") | Some("sort")) && !t.negated {
+                    expect_order = Some(parse_order_value(&t.value));
+                }
+            }
+            assert_eq!(parsed.order, expect_order);
+            for t in &parsed.meta {
+                assert!(is_known_key(t.key.as_ref().unwrap()));
+            }
+        }
+
+        /// Empty and whitespace-only queries tokenize to nothing.
+        #[test]
+        fn prop_empty_and_whitespace_queries(
+            ws in prop::collection::vec(prop_oneof![Just(' '), Just('\t'), Just('\n'), Just('\r')], 0..16),
+        ) {
+            let s: String = ws.into_iter().collect();
+            assert!(tokenize(&s).is_empty());
+            assert!(tokenize("").is_empty());
+        }
+
+        /// Bare-token roundtrip: values without whitespace/quotes/colons
+        /// (and not starting with '-') tokenize to exactly one plain tag,
+        /// negated when prefixed with '-'.
+        #[test]
+        fn prop_bare_token_roundtrip(
+            idxs in prop::collection::vec(0..12usize, 1..20),
+            negated in any::<bool>(),
+        ) {
+            let alphabet = ['a', 'B', 'z', '0', '_', '.', '/', '-', 'é', '漢', 'x', '9'];
+            let value = from_alphabet(&alphabet, idxs);
+            // Rebuild ensuring the first char is not '-' (negation marker);
+            // internal/trailing '-' are literal bare-content.
+            let mut value = value.chars().collect::<Vec<_>>();
+            if value[0] == '-' {
+                value[0] = 'a';
+            }
+            let value: String = value.into_iter().collect();
+            let input = if negated { format!("-{value}") } else { value.clone() };
+            let toks = tokenize(&input);
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].value, value);
+            assert_eq!(toks[0].negated, negated);
+            assert_eq!(toks[0].key, None);
+        }
+
+        /// Multiple leading dashes: only the first is negation; the rest
+        /// are literal value content.
+        #[test]
+        fn prop_leading_dashes(
+            dashes in 1..6usize,
+            idxs in prop::collection::vec(0..8usize, 1..12),
+        ) {
+            let alphabet = ['a', 'b', '1', '_', '.', 'é', 'z', 'Q'];
+            let value = from_alphabet(&alphabet, idxs);
+            let input = format!("{}{value}", "-".repeat(dashes));
+            let toks = tokenize(&input);
+            assert_eq!(toks.len(), 1);
+            assert!(toks[0].negated);
+            assert_eq!(toks[0].value, format!("{}{value}", "-".repeat(dashes - 1)));
+        }
+
+        /// Quoted-token roundtrip: quoted content (spaces, colons, dashes,
+        /// unicode — anything but '"') is one token with that exact value;
+        /// an empty quoted token with no key is dropped, with a key kept.
+        #[test]
+        fn prop_quoted_token_roundtrip(
+            idxs in prop::collection::vec(0..14usize, 0..24),
+            negated in any::<bool>(),
+            keyed in any::<bool>(),
+        ) {
+            let alphabet = ['a', ' ', ':', '-', '_', '.', 'é', '漢', '0', '?', '/', '%', 'B', '\t'];
+            let value = from_alphabet(&alphabet, idxs);
+            let neg = if negated { "-" } else { "" };
+            let input = if keyed {
+                format!("{neg}rating:\"{value}\"")
+            } else {
+                format!("{neg}\"{value}\"")
+            };
+            let toks = tokenize(&input);
+            if keyed {
+                assert_eq!(toks.len(), 1);
+                assert_eq!(toks[0].key.as_deref(), Some("rating"));
+                assert_eq!(toks[0].value, value);
+                assert_eq!(toks[0].negated, negated);
+            } else if value.is_empty() {
+                assert!(toks.is_empty());
+            } else {
+                assert_eq!(toks.len(), 1);
+                assert_eq!(toks[0].value, value);
+                assert_eq!(toks[0].negated, negated);
+                assert_eq!(toks[0].key, None);
+            }
+            // Unterminated quote consumes to end of input as the value.
+            if !value.is_empty() && !value.contains('"') {
+                let open = format!("\"{value}");
+                let toks2 = tokenize(&open);
+                assert_eq!(toks2.len(), 1);
+                assert_eq!(toks2[0].value, value);
+            }
+        }
+
+        /// Every known metatag key is recognised (case-insensitively, stored
+        /// lowercased); unknown `key:value` tokens stay literal tags.
+        #[test]
+        fn prop_known_vs_unknown_keys(
+            key_idx in 0..40usize,
+            upper in any::<bool>(),
+            unknown_idxs in prop::collection::vec(0..26usize, 1..10),
+        ) {
+            let mut known: Vec<&str> = COMBINABLE.to_vec();
+            known.push("order");
+            known.push("sort");
+            let key = known[key_idx % known.len()];
+            let shown = if upper { key.to_uppercase() } else { key.to_string() };
+            let toks = tokenize(&format!("{shown}:somevalue"));
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].key.as_deref(), Some(key));
+            assert_eq!(toks[0].value, "somevalue");
+
+            let alphabet: Vec<char> = ('a'..='z').collect();
+            let mut unknown = from_alphabet(&alphabet, unknown_idxs);
+            if is_known_key(&unknown) {
+                unknown.push('q');
+            }
+            prop_assume!(!is_known_key(&unknown));
+            let toks = tokenize(&format!("{unknown}:somevalue"));
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].key, None);
+            assert_eq!(toks[0].value, format!("{unknown}:somevalue"));
+            let parsed = parse_query(&format!("{unknown}:somevalue"));
+            assert_eq!(parsed.tags.len(), 1);
+            assert_eq!(parsed.tags[0].value, format!("{unknown}:somevalue").to_lowercase());
+            assert!(parsed.meta.is_empty());
+        }
+
+        /// A known-key candidate with non-ASCII prefix is not a metatag:
+        /// the whole `key:value` is a literal bare token.
+        #[test]
+        fn prop_non_ascii_key_is_literal(
+            suffix in "[a-z]{1,8}",
+        ) {
+            let toks = tokenize(&format!("café_{suffix}:v1"));
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].key, None);
+            assert_eq!(toks[0].value, format!("café_{suffix}:v1"));
+        }
+
+        /// Rating normalization: aliases (any case, padded) map to the
+        /// canonical word; anything else is None. Filter dedupes keeping
+        /// first-occurrence order.
+        #[test]
+        fn prop_rating_normalization_and_dedupe(
+            picks in prop::collection::vec(0..10usize, 0..16),
+            upper in any::<bool>(),
+        ) {
+            let aliases = ["s", "safe", "q", "questionable", "e", "explicit", "bogus", "x", "", "SAFE"];
+            let canon = |a: &str| match a.trim().to_lowercase().as_str() {
+                "s" | "safe" => Some("safe"),
+                "q" | "questionable" => Some("questionable"),
+                "e" | "explicit" => Some("explicit"),
+                _ => None,
+            };
+            let mut parts: Vec<String> = Vec::new();
+            let mut expected: Vec<String> = Vec::new();
+            for p in picks {
+                let mut a = aliases[p % aliases.len()].to_string();
+                if upper {
+                    a = a.to_uppercase();
+                }
+                if p % 3 == 0 {
+                    a = format!(" {a} ");
+                }
+                parts.push(a.clone());
+                if let Some(c) = canon(aliases[p % aliases.len()]) {
+                    if !expected.iter().any(|x| x == c) {
+                        expected.push(c.to_string());
+                    }
+                }
+            }
+            for e in &expected {
+                assert!(matches!(e.as_str(), "safe" | "questionable" | "explicit"));
+            }
+            assert_eq!(parse_rating_filter(&parts.join(",")), expected);
+            // Every alias alone normalizes as expected.
+            for a in aliases {
+                assert_eq!(normalize_rating(a).map(str::to_string), canon(a).map(str::to_string));
+                assert_eq!(
+                    normalize_rating(&a.to_uppercase()).map(str::to_string),
+                    canon(a).map(str::to_string)
+                );
+            }
+        }
+
+        /// Numeric conditions: operators, between, in-lists, bare equality;
+        /// malformed inputs are None. SQL fragments number binds
+        /// sequentially from any pre-existing bind count.
+        #[test]
+        fn prop_num_cond_parsing_and_sql(
+            n1 in -1_000_000..1_000_000i64,
+            n2 in -1_000_000..1_000_000i64,
+            n3 in -1_000_000..1_000_000i64,
+            op_idx in 0..6usize,
+            pre_binds in 0..4usize,
+        ) {
+            let a = n1 as f64;
+            let b = (n2 as f64) + 0.5;
+            let ops = ["", "=", ">", "<", ">=", "<="];
+            let op = ops[op_idx % ops.len()];
+            let cond = parse_num_cond(&format!("{op}{a}")).expect("valid numeric cond");
+            let expect_kind = match op {
+                ">" => NumCond::Gt(a),
+                "<" => NumCond::Lt(a),
+                ">=" => NumCond::Ge(a),
+                "<=" => NumCond::Le(a),
+                _ => NumCond::Eq(a),
+            };
+            assert_eq!(cond, expect_kind);
+
+            assert_eq!(parse_num_cond(&format!("{a}..{b}")), Some(NumCond::Between(a, b)));
+            assert_eq!(
+                parse_num_cond(&format!("{a},{},{}", n3, b)),
+                Some(NumCond::In(vec![a, n3 as f64, b]))
+            );
+            assert_eq!(parse_num_cond(&format!(">{a}x")), None);
+            assert_eq!(parse_num_cond("abc"), None);
+            assert_eq!(parse_num_cond(">="), None);
+            assert_eq!(parse_num_cond("1.."), None);
+            assert_eq!(parse_num_cond("..2"), None);
+            assert_eq!(parse_num_cond("1..2..3"), None);
+            assert_eq!(parse_num_cond(","), None);
+
+            // SQL fragments + sequential bind numbering after pre_binds.
+            let mut binds: Vec<Bind> = (0..pre_binds).map(|_| Bind::Int(0)).collect();
+            let p = pre_binds + 1;
+            assert_eq!(cond.sql("m.id", &mut binds), format!("m.id {} ${p}", match op { ">" => ">", "<" => "<", ">=" => ">=", "<=" => "<=", _ => "=" }));
+            assert_eq!(binds.len(), pre_binds + 1);
+
+            let mut binds2: Vec<Bind> = (0..pre_binds).map(|_| Bind::Int(0)).collect();
+            assert_eq!(
+                NumCond::Between(a, b).sql("c", &mut binds2),
+                format!("c BETWEEN ${p} AND ${}", p + 1)
+            );
+            assert_eq!(binds2.len(), pre_binds + 2);
+
+            let mut binds3: Vec<Bind> = (0..pre_binds).map(|_| Bind::Int(0)).collect();
+            assert_eq!(
+                NumCond::In(vec![a, b, 3.0]).sql("c", &mut binds3),
+                format!("c IN (${p}, ${}, ${})", p + 1, p + 2)
+            );
+            assert_eq!(binds3.len(), pre_binds + 3);
+        }
+
+        /// Filesize parsing: numeric part times the unit multiplier
+        /// (case-insensitive, suffix optional); garbage yields 0.0.
+        #[test]
+        fn prop_filesize_parsing(
+            n in 0..10_000i64,
+            unit_idx in 0..12usize,
+            frac in any::<bool>(),
+        ) {
+            let units: [(&str, f64); 12] = [
+                ("", 1.0), ("b", 1.0), ("k", 1024.0), ("kb", 1024.0),
+                ("m", 1048576.0), ("mb", 1048576.0),
+                ("g", 1073741824.0), ("gb", 1073741824.0),
+                ("KB", 1024.0), ("Mb", 1048576.0), ("GB", 1073741824.0), ("B", 1.0),
+            ];
+            let (suffix, mul) = units[unit_idx % units.len()];
+            let (text, value) = if frac {
+                (format!("{}.5{suffix}", n), (n as f64 + 0.5) * mul)
+            } else {
+                (format!("{n}{suffix}"), n as f64 * mul)
+            };
+            assert_eq!(parse_filesize(&text), value);
+            assert_eq!(parse_filesize(&format!(" {text} ")), value);
+            assert_eq!(parse_filesize("garbage"), 0.0);
+            assert_eq!(parse_filesize(""), 0.0);
+
+            // transform_filesize_cond applies the same conversion inside
+            // operator / range syntax (garbage numbers become 0, as upstream).
+            assert_eq!(
+                transform_filesize_cond(&format!(">={n}kb")),
+                Some(NumCond::Ge(n as f64 * 1024.0))
+            );
+            assert_eq!(
+                transform_filesize_cond(&format!("{n}kb..{}kb", n + 1)),
+                Some(NumCond::Between(n as f64 * 1024.0, (n + 1) as f64 * 1024.0))
+            );
+            assert_eq!(transform_filesize_cond(">=garbage"), Some(NumCond::Ge(0.0)));
+            assert_eq!(transform_filesize_cond("garbage"), Some(NumCond::Eq(0.0)));
+        }
+
+        /// Relative-delta parsing for age: all documented units, uppercase
+        /// accepted; decimals/negatives/unknown units are None.
+        #[test]
+        fn prop_relative_delta_parsing(
+            n in 0..1000i64,
+            unit_idx in 0..24usize,
+            upper in any::<bool>(),
+        ) {
+            let units = [
+                "s", "sec", "secs", "mi", "min", "mins", "h", "hour", "hours",
+                "d", "day", "days", "w", "week", "weeks", "mo",
+                "y", "yr", "yrs", "year", "years",
+                "x", "minx", "fortnight",
+            ];
+            let unit = units[unit_idx % units.len()];
+            let shown = if upper { unit.to_uppercase() } else { unit.to_string() };
+            let got = parse_relative_delta(&format!("{n}{shown}"));
+            match expected_relative_days(unit) {
+                Some(secs) => assert_eq!(
+                    got,
+                    Some(chrono::Duration::seconds(n * secs))
+                ),
+                None => assert_eq!(got, None),
+            }
+            assert_eq!(parse_relative_delta(&format!("{n}.5d")), None);
+            assert_eq!(parse_relative_delta(&format!("-{n}d")), None);
+            assert_eq!(parse_relative_delta("d"), None);
+            assert_eq!(parse_relative_delta(""), None);
+        }
+
+        /// Date conditions: day-range fragments, operator semantics
+        /// (>/>=/</<= against day bounds), negation wrapping, and invalid
+        /// dates producing None without consuming binds.
+        #[test]
+        fn prop_date_cond_sql(
+            y1 in 1970..2100i32,
+            m1 in 1..=12u32,
+            d1 in 1..=28u32,
+            y2 in 1970..2100i32,
+            m2 in 1..=12u32,
+            d2 in 1..=28u32,
+            negated in any::<bool>(),
+            bad_month in 13..20u32,
+        ) {
+            let day = |y: i32, m: u32, d: u32| {
+                let date = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+                Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+            };
+            let s1 = format!("{y1:04}-{m1:02}-{d1:02}");
+            let s2 = format!("{y2:04}-{m2:02}-{d2:02}");
+            let wrap = |e: String| if negated { format!("NOT ({e})") } else { e };
+
+            let mut binds = Vec::new();
+            assert_eq!(
+                date_cond_sql("m.uploaded_at", &s1, negated, &mut binds),
+                Some(wrap("m.uploaded_at >= $1 AND m.uploaded_at < $2".to_string()))
+            );
+            assert_eq!(binds.len(), 2);
+
+            let mut binds = Vec::new();
+            assert!(
+                date_cond_sql("m.uploaded_at", &format!("{s1}..{s2}"), negated, &mut binds).is_some()
+            );
+            assert_eq!(binds.len(), 2);
+
+            // Operator semantics against [start, end) day bounds.
+            let start = day(y1, m1, d1);
+            let end = start + chrono::Duration::days(1);
+            for (optext, oper, ts) in [
+                (">=", ">=", start),
+                (">", ">=", end),
+                ("<=", "<", end),
+                ("<", "<", start),
+            ] {
+                let mut binds = Vec::new();
+                let expect = Some(wrap(format!("m.uploaded_at {oper} $1")));
+                assert_eq!(
+                    date_cond_sql("m.uploaded_at", &format!("{optext}{s1}"), negated, &mut binds),
+                    expect
+                );
+                assert_eq!(binds.len(), 1);
+                match &binds[0] {
+                    Bind::Ts(got) => assert_eq!(*got, ts),
+                    other => panic!("expected Ts bind, got {other:?}"),
+                }
+            }
+
+            // Invalid dates: None and no binds consumed.
+            let mut binds = Vec::new();
+            assert_eq!(
+                date_cond_sql("m.uploaded_at", &format!("{y1:04}-{bad_month:02}-{d1:02}"), negated, &mut binds),
+                None
+            );
+            assert!(binds.is_empty());
+            let mut binds = Vec::new();
+            assert_eq!(date_cond_sql("m.uploaded_at", "not-a-date", negated, &mut binds), None);
+            assert!(binds.is_empty());
+        }
+
+        /// Order parsing: `_asc`/`_desc` suffixes (any case) set direction,
+        /// bare values default to descending, and parse_query keeps the
+        /// last non-negated order/sort token.
+        #[test]
+        fn prop_order_parsing(
+            base_idx in 0..8usize,
+            dir_idx in 0..5usize,
+        ) {
+            let bases = ["id", "uploaded_at", "filename", "file_size", "tagcount", "random", "custom_date", "file_type"];
+            let base = bases[base_idx % bases.len()];
+            let (suffix, asc) = match dir_idx % 5 {
+                0 => ("", false),
+                1 => ("_asc", true),
+                2 => ("_desc", false),
+                3 => ("_ASC", true),
+                _ => ("_DESC", false),
+            };
+            assert_eq!(parse_order_value(&format!("{base}{suffix}")), (base.to_string(), asc));
+            let key = if base_idx % 2 == 0 { "order" } else { "sort" };
+            assert_eq!(parse_query(&format!("{key}:{base}{suffix}")).order, Some((base.to_string(), asc)));
+            // Negated order is ignored; the last active one wins.
+            let p = parse_query(&format!("-{key}:{base}{suffix} {key}:id_asc"));
+            assert_eq!(p.order, Some(("id".to_string(), true)));
+            let p = parse_query(&format!("{key}:id_asc -{key}:{base}{suffix}"));
+            assert_eq!(p.order, Some(("id".to_string(), true)));
+        }
+
+        /// media_order_clause: known bases render their fragment, unknown
+        /// bases fall back to uploaded_at; `random` sanitizes the seed to
+        /// digits-only (quotes can never break out of the literal).
+        #[test]
+        fn prop_media_order_clause(
+            base_idx in 0..10usize,
+            ascending in any::<bool>(),
+            seed_chars in prop::collection::vec(any::<char>(), 0..40),
+        ) {
+            let bases = ["random", "tag_count", "tagcount", "filename", "file_size", "filesize", "file_type", "filetype", "custom_date", "id"];
+            let base = bases[base_idx % bases.len()];
+            let seed: String = seed_chars.into_iter().collect();
+            let dir = if ascending { "ASC" } else { "DESC" };
+            let got = media_order_clause(base, ascending, Some(&seed));
+            let expect = match base {
+                "random" => {
+                    let s = if !seed.is_empty() && seed.chars().all(|c| c.is_ascii_digit()) && seed.len() <= 32 {
+                        seed.as_str()
+                    } else {
+                        "0"
+                    };
+                    format!("md5(m.id::text || '{}')", s.replace('\'', ""))
+                }
+                "tag_count" | "tagcount" =>
+                    format!("(SELECT COUNT(*) FROM blombooru_media_tags mt WHERE mt.media_id = m.id) {dir}, m.id {dir}"),
+                "filename" => format!("m.filename {dir}, m.id {dir}"),
+                "file_size" | "filesize" => format!("m.file_size {dir}, m.id {dir}"),
+                "file_type" | "filetype" => format!("m.file_type::text {dir}, m.id {dir}"),
+                "custom_date" => format!("m.custom_date {dir}, m.id {dir}"),
+                "id" => format!("m.id {dir}"),
+                _ => format!("m.uploaded_at {dir}, m.id {dir}"),
+            };
+            assert_eq!(got, expect);
+            // Random clause never contains a raw quote from the seed
+            // outside the two delimiters (quotes are impossible in digits).
+            if base == "random" {
+                assert_eq!(got.matches('\'').count(), 2);
+            }
+        }
+
+        /// An explicit unknown sort base falls back to uploaded_at ordering.
+        #[test]
+        fn prop_media_order_unknown_base_fallback(
+            idxs in prop::collection::vec(0..26usize, 1..12),
+            ascending in any::<bool>(),
+        ) {
+            let alphabet: Vec<char> = ('a'..='z').chain(std::iter::once('_')).collect();
+            let base = from_alphabet(&alphabet, idxs);
+            let known = ["random", "tag_count", "tagcount", "filename", "file_size", "filesize", "file_type", "filetype", "custom_date", "id"];
+            prop_assume!(!known.contains(&base.as_str()));
+            let dir = if ascending { "ASC" } else { "DESC" };
+            assert_eq!(
+                media_order_clause(&base, ascending, None),
+                format!("m.uploaded_at {dir}, m.id {dir}")
+            );
+        }
+
+        /// LIKE escaping: backslash/%/_ are escaped; unescaping the escaped
+        /// form returns the original string.
+        #[test]
+        fn prop_escape_like_roundtrip(
+            chars in prop::collection::vec(any::<char>(), 0..40),
+        ) {
+            let s: String = chars.into_iter().collect();
+            let escaped = escape_like(&s);
+            // Independent expected computation.
+            let mut expect = String::new();
+            for c in s.chars() {
+                match c {
+                    '\\' => expect.push_str("\\\\"),
+                    '%' => expect.push_str("\\%"),
+                    '_' => expect.push_str("\\_"),
+                    c => expect.push(c),
+                }
+            }
+            assert_eq!(escaped, expect);
+            // Roundtrip unescape.
+            let mut back = String::new();
+            let mut it = escaped.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    if let Some(n) = it.next() {
+                        back.push(n);
+                    }
+                } else {
+                    back.push(c);
+                }
+            }
+            assert_eq!(back, s);
+            // No unescaped % or _ remains.
+            let mut chars2 = escaped.chars().peekable();
+            while let Some(c) = chars2.next() {
+                if c == '\\' {
+                    chars2.next();
+                } else {
+                    assert!(c != '%' && c != '_');
+                }
+            }
+        }
     }
 }

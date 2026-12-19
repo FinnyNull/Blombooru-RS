@@ -148,6 +148,7 @@ pub fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     // Generated with Python hashlib/hmac replicating upstream auth.py exactly:
     // salt = "ab" * 32, password = "correct horse battery staple", 100k iterations.
@@ -205,5 +206,239 @@ mod tests {
             "21d38bf55bc746f0ff189345c03b5dc9c5aa68b719b35e8cdbe74122e917ea7f"
         );
         assert!(generate_api_key().starts_with("blom_"));
+    }
+
+    // ---- Property tests (historical invariants) ----
+
+    fn cred_string(chars: Vec<char>) -> String {
+        chars.into_iter().collect()
+    }
+
+    // PBKDF2 at 100k iterations costs ~0.3s per call in debug builds, so
+    // the password properties run fewer cases (each still exercises a
+    // fresh hash + verify); the cheap crypto properties below run 48.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// hash_password format + verify roundtrip for arbitrary passwords
+        /// (including empty / unicode): `<64-hex>$<64-hex>`, correct password
+        /// verifies, and a second hash of the same password differs (fresh
+        /// random salt) while keeping the same format.
+        #[test]
+        fn prop_password_hash_roundtrip(
+            pw_chars in prop::collection::vec(any::<char>(), 0..20),
+        ) {
+            let pw = cred_string(pw_chars);
+            let stored = hash_password(&pw);
+            let (salt, hash) = stored.split_once('$').expect("salt$hash format");
+            assert_eq!(salt.len(), 64);
+            assert_eq!(hash.len(), 64);
+            assert!(salt.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(hex::decode(salt).unwrap().len(), 32);
+            assert_eq!(hex::decode(hash).unwrap().len(), 32);
+            assert!(verify_password(&pw, &stored));
+
+            let stored2 = hash_password(&pw);
+            assert_ne!(stored, stored2);
+            let (salt2, hash2) = stored2.split_once('$').expect("salt$hash format");
+            assert_eq!(salt2.len(), 64);
+            assert_eq!(hash2.len(), 64);
+        }
+
+        /// Wrong passwords (anything != the vector password) never verify
+        /// against the fixed upstream Python vector.
+        #[test]
+        fn prop_wrong_password_rejected_against_vector(
+            guess_chars in prop::collection::vec(any::<char>(), 0..32),
+        ) {
+            let guess = cred_string(guess_chars);
+            let ok = verify_password(&guess, &stored_vector());
+            assert_eq!(ok, guess == "correct horse battery staple");
+        }
+
+        /// Tampered stored hashes never verify the true password: flip one
+        /// hex digit of salt or hash, drop a hash hex pair, or drop the
+        /// '$' separator (the last is rejected before any PBKDF2 work).
+        #[test]
+        fn prop_tampered_stored_hash_rejected(
+            pos in 0..64usize,
+            replacement in b'a'..=b'f',
+            mode in 0..4u32,
+        ) {
+            let stored = stored_vector();
+            let pw = "correct horse battery staple";
+            match mode {
+                0 | 1 => {
+                    // salt occupies 0..64, '$' at 64, hash 65..129.
+                    let idx = if mode == 0 { pos } else { pos + 65 };
+                    let orig = stored.as_bytes()[idx] as char;
+                    let repl = replacement as char;
+                    let repl = if repl == orig { '0' } else { repl };
+                    let mut tampered = stored.clone();
+                    tampered.replace_range(idx..idx + 1, &repl.to_string());
+                    assert!(!verify_password(pw, &tampered), "tamper at {idx} must reject");
+                }
+                2 => {
+                    let truncated = &stored[..stored.len() - 2];
+                    assert!(!verify_password(pw, truncated));
+                }
+                _ => {
+                    assert!(!verify_password(pw, &stored.replace('$', "")));
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Malformed stored values never panic and never verify (inputs
+        /// without '$' or with non-hex/short digests are rejected before
+        /// or without a PBKDF2 computation matching the probe password).
+        #[test]
+        fn prop_malformed_stored_never_verifies(
+            garbage in prop::collection::vec(any::<char>(), 0..40),
+        ) {
+            let s = cred_string(garbage);
+            let has_dollar = s.contains('$');
+            let hex_ok = s.split_once('$').map(|(_, h)| {
+                h.len() % 2 == 0 && h.chars().all(|c| c.is_ascii_hexdigit())
+            }).unwrap_or(false);
+            let result = verify_password("probe-password", &s);
+            if !has_dollar || !hex_ok {
+                assert!(!result);
+            }
+            assert!(!verify_password("probe-password", ""));
+            assert!(!verify_password("", "garbage-without-dollar"));
+        }
+
+        /// JWT roundtrip: any username/secret/expiry in the future decodes
+        /// back to the username strictly before exp, and is rejected at exp
+        /// (exp <= now) and beyond, and under a different secret.
+        #[test]
+        fn prop_jwt_roundtrip_and_expiry(
+            user_chars in prop::collection::vec(any::<char>(), 0..20),
+            secret_chars in prop::collection::vec(any::<char>(), 0..20),
+            exp in 1_000_000_000..2_000_000_000i64,
+            before in 0..1000i64,
+        ) {
+            let user = cred_string(user_chars);
+            let secret = cred_string(secret_chars);
+            let token = create_token(&user, &secret, exp);
+            assert_eq!(token.split('.').count(), 3);
+            assert_eq!(decode_token(&token, &secret, exp - 1 - before).as_deref(), Some(user.as_str()));
+            assert_eq!(decode_token(&token, &secret, exp), None);
+            assert_eq!(decode_token(&token, &secret, exp + before), None);
+            let other = format!("{secret}x");
+            assert_eq!(decode_token(&token, &other, exp - 1), None);
+        }
+
+        /// Any single-char tamper of header, payload or signature breaks
+        /// verification; truncating or appending a segment also does.
+        #[test]
+        fn prop_jwt_tamper_rejected(
+            user_chars in prop::collection::vec(any::<char>(), 1..16),
+            secret_chars in prop::collection::vec(any::<char>(), 1..16),
+            segment in 0..3usize,
+            off in 0..40usize,
+        ) {
+            let user = cred_string(user_chars);
+            let secret = cred_string(secret_chars);
+            let exp = 2_000_000_000i64;
+            let token = create_token(&user, &secret, exp);
+            let parts: Vec<&str> = token.split('.').collect();
+            let seg = parts[segment];
+            prop_assume!(!seg.is_empty());
+            let idx = off % seg.len();
+            // Flipping only the padding bits of the signature's final
+            // base64 char decodes to the same signature bytes; skip it.
+            prop_assume!(!(segment == 2 && idx == seg.len() - 1));
+            let orig = seg.as_bytes()[idx] as char;
+            let repl = if orig == 'A' { 'B' } else { 'A' };
+            let mut tampered_seg = seg.to_string();
+            tampered_seg.replace_range(idx..idx + 1, &repl.to_string());
+            let mut new_parts = parts.clone();
+            new_parts[segment] = &tampered_seg;
+            let tampered = new_parts.join(".");
+            assert_eq!(decode_token(&tampered, &secret, 1_700_000_000), None);
+            assert_eq!(decode_token(&token[..token.len() - 1], &secret, 1_700_000_000), None);
+            assert_eq!(decode_token(&format!("{token}.extra"), &secret, 1_700_000_000), None);
+            assert_eq!(decode_token(&format!("{token}x"), &secret, 1_700_000_000), None);
+        }
+
+        /// alg-confusion / claim-shape forgeries are rejected even when the
+        /// signature is valid for the forged content: wrong alg, missing or
+        /// non-integer exp, missing sub.
+        #[test]
+        fn prop_jwt_forged_claims_rejected(
+            user_chars in prop::collection::vec(any::<char>(), 1..12),
+            secret_chars in prop::collection::vec(any::<char>(), 1..12),
+            which in 0..5u32,
+        ) {
+            let user = cred_string(user_chars);
+            let secret = cred_string(secret_chars);
+            let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let (header, payload_obj) = match which {
+                0 => (URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#), json!({"sub": user, "exp": 2_000_000_000i64})),
+                1 => (URL_SAFE_NO_PAD.encode(br#"{"alg":"HS512","typ":"JWT"}"#), json!({"sub": user, "exp": 2_000_000_000i64})),
+                2 => (header_b64.clone(), json!({"sub": user})),
+                3 => (header_b64.clone(), json!({"sub": user, "exp": "2000000000"})),
+                _ => (header_b64.clone(), json!({"exp": 2_000_000_000i64})),
+            };
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload_obj).unwrap());
+            let unsigned = format!("{header}.{payload}");
+            let forged = format!("{unsigned}.{}", URL_SAFE_NO_PAD.encode(sign(&secret, &unsigned)));
+            assert_eq!(decode_token(&forged, &secret, 1_700_000_000), None);
+            let legit = create_token(&user, &secret, 2_000_000_000);
+            assert_eq!(decode_token(&legit, &secret, 1_700_000_000).as_deref(), Some(user.as_str()));
+        }
+
+        /// API-key hashing is exactly SHA-256 hex of the key bytes.
+        #[test]
+        fn prop_api_key_hash_is_sha256_hex(
+            key_chars in prop::collection::vec(any::<char>(), 0..32),
+        ) {
+            let key = cred_string(key_chars);
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(key.as_bytes());
+            let expected = hex::encode(h.finalize());
+            let got = hash_api_key(&key);
+            assert_eq!(got, expected);
+            assert_eq!(got.len(), 64);
+            assert!(got.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(hash_api_key(&key), got);
+            assert_ne!(hash_api_key(&format!("{key}!")), got);
+        }
+
+        /// Generated API keys: `blom_` + 43 urlsafe chars (48 total), and
+        /// consecutive generations differ.
+        #[test]
+        fn prop_generated_api_key_shape(_seed in any::<u8>()) {
+            let k1 = generate_api_key();
+            let k2 = generate_api_key();
+            for k in [&k1, &k2] {
+                assert!(k.starts_with("blom_"));
+                assert_eq!(k.len(), 48);
+                let suffix = &k[5..];
+                assert_eq!(suffix.len(), 43);
+                assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+                assert_eq!(hash_api_key(k).len(), 64);
+            }
+            assert_ne!(k1, k2);
+        }
+
+        /// Generated secret keys: 64 lowercase hex chars, unique per call.
+        #[test]
+        fn prop_generated_secret_key_shape(_seed in any::<u8>()) {
+            let s1 = generate_secret_key();
+            let s2 = generate_secret_key();
+            for s in [&s1, &s2] {
+                assert_eq!(s.len(), 64);
+                assert!(s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            }
+            assert_ne!(s1, s2);
+        }
     }
 }

@@ -480,6 +480,17 @@ impl LoginRateLimiter {
             // has expired (cleanup normally removes the latter already).
             _ => {
                 state.failed_attempts.insert(key.clone(), (1, now));
+                if self.max_attempts <= 1 {
+                    state
+                        .banned_ips
+                        .insert(key.clone(), now.saturating_add(ban_secs));
+                    tracing::warn!(
+                        ip = %key,
+                        attempts = 1,
+                        ban_minutes = self.ban_duration.as_secs() / 60,
+                        "IP banned after failed login attempts"
+                    );
+                }
                 self.max_attempts.saturating_sub(1)
             }
         };
@@ -580,6 +591,7 @@ pub fn global() -> &'static LoginRateLimiter {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use proptest::prelude::*;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     fn fake_limiter(
@@ -897,5 +909,392 @@ mod tests {
             handle.join().expect("worker thread panicked");
         }
         assert_eq!(limiter.get_remaining_attempts("203.0.113.7"), 900);
+    }
+
+    // ---- Property tests (historical invariants) ----
+
+    fn v4(o: (u8, u8, u8, u8)) -> String {
+        format!("{}.{}.{}.{}", o.0, o.1, o.2, o.3)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Remaining-attempts counts down 1-per-failure; ban lands exactly
+        /// at the max-th failure and further failures keep it banned.
+        #[test]
+        fn prop_failures_count_down_and_ban_at_max(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            max_attempts in 1..=10u32,
+            failures in 0..12u32,
+        ) {
+            let (limiter, _clock) =
+                fake_limiter(1_000_000, max_attempts, DEFAULT_BAN_DURATION, TrustedProxies::default());
+            let ip = v4(octets);
+            let mut remaining = max_attempts;
+            for _ in 0..failures {
+                remaining = limiter.record_failed_attempt(&ip);
+            }
+            assert_eq!(remaining, max_attempts.saturating_sub(failures));
+            assert_eq!(limiter.get_remaining_attempts(&ip), remaining);
+            if failures >= max_attempts {
+                assert!(limiter.check(&ip).is_err());
+                assert!(limiter.is_banned(&ip));
+                assert_eq!(limiter.get_remaining_attempts(&ip), 0);
+            } else {
+                assert!(limiter.check(&ip).is_ok());
+            }
+        }
+
+        /// The failure window is anchored at the FIRST failure: failures
+        /// inside the window accumulate, at exactly first+ban they still
+        /// count, one second later the count has reset.
+        #[test]
+        fn prop_window_anchored_at_first_failure(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            extra in 0..4u32,
+            within in 0..=900i64,
+        ) {
+            let (limiter, clock) = default_limiter(500_000);
+            let ip = v4(octets);
+            limiter.record_failed_attempt(&ip);
+            set(&clock, 500_000 + within);
+            for _ in 0..extra {
+                limiter.record_failed_attempt(&ip);
+            }
+            assert_eq!(limiter.get_remaining_attempts(&ip), 5 - (1 + extra));
+            // Anchored window expires strictly after first+900.
+            set(&clock, 500_000 + 901);
+            assert_eq!(limiter.get_remaining_attempts(&ip), 5);
+            assert_eq!(limiter.record_failed_attempt(&ip), 4);
+        }
+
+        /// Ban expiry is anchored at the banning (max-th) failure, not the
+        /// first failure; retry-after / remaining-minutes count down and
+        /// the ban lifts exactly at the expiry instant.
+        #[test]
+        fn prop_ban_expiry_anchored_at_banning_failure(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            gap in 0..=900i64,
+            probe_before_expiry in 0..900i64,
+        ) {
+            let (limiter, clock) = default_limiter(100_000);
+            let ip = v4(octets);
+            for _ in 0..4 {
+                limiter.record_failed_attempt(&ip);
+            }
+            set(&clock, 100_000 + gap);
+            assert_eq!(limiter.record_failed_attempt(&ip), 0);
+            let expiry = 100_000 + gap + 900;
+            set(&clock, expiry - 1 - probe_before_expiry);
+            let lockout = limiter.check(&ip).expect_err("still banned before expiry");
+            let secs_left = 1 + probe_before_expiry;
+            assert_eq!(lockout.retry_after_secs(), secs_left as u64);
+            assert_eq!(lockout.retry_after(), Duration::from_secs(secs_left as u64));
+            assert_eq!(lockout.remaining_minutes(), ((secs_left / 60) as u64).max(1));
+            assert_eq!(
+                lockout.detail(),
+                format!(
+                    "Too many failed login attempts. Please try again in {} minute(s).",
+                    ((secs_left / 60) as u64).max(1)
+                )
+            );
+            assert_eq!(lockout.status_code(), 429);
+            set(&clock, expiry);
+            assert!(limiter.check(&ip).is_ok());
+            assert_eq!(limiter.get_remaining_attempts(&ip), 5);
+        }
+
+        /// Success clears both the failure count and an active ban.
+        #[test]
+        fn prop_success_clears_failures_and_ban(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            failures in 0..9u32,
+        ) {
+            let (limiter, _clock) = default_limiter(42);
+            let ip = v4(octets);
+            for _ in 0..failures {
+                limiter.record_failed_attempt(&ip);
+            }
+            limiter.clear_failed_attempts(&ip);
+            assert_eq!(limiter.get_remaining_attempts(&ip), 5);
+            assert!(limiter.check(&ip).is_ok());
+            assert_eq!(limiter.record_failed_attempt(&ip), 4);
+            limiter.record_success(&ip);
+            assert_eq!(limiter.get_remaining_attempts(&ip), 5);
+        }
+
+        /// Buckets are independent per IP (normalised form aside).
+        #[test]
+        fn prop_ips_are_independent(
+            a in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            b in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+        ) {
+            prop_assume!(a != b);
+            let (limiter, _clock) = default_limiter(7);
+            let (ia, ib) = (v4(a), v4(b));
+            for _ in 0..5 {
+                limiter.record_failed_attempt(&ia);
+            }
+            assert!(limiter.check(&ia).is_err());
+            assert!(limiter.check(&ib).is_ok());
+            assert_eq!(limiter.get_remaining_attempts(&ib), 5);
+            assert_eq!(limiter.record_failed_attempt(&ib), 4);
+            assert_eq!(limiter.get_remaining_attempts(&ia), 0);
+        }
+
+        /// IPv4-mapped IPv6 normalization: mapped == plain v4 bucket in both
+        /// directions; non-mapped v6 (first segment nonzero) is unchanged.
+        #[test]
+        fn prop_ipv4_mapped_normalizes(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            mapped_first in 1..=u16::MAX,
+            segs in (any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(),
+                     any::<u16>(), any::<u16>(), any::<u16>()),
+        ) {
+            let plain = v4(octets);
+            let mapped = format!("::ffff:{plain}");
+            assert_eq!(ip_key(&mapped), ip_key(&plain));
+            assert_eq!(normalize_ip(mapped.parse().unwrap()), plain.parse::<IpAddr>().unwrap());
+
+            let (limiter, _clock) = default_limiter(0);
+            limiter.record_failed_attempt(&mapped);
+            limiter.record_failed_attempt(&mapped);
+            assert_eq!(limiter.get_remaining_attempts(&plain), 3);
+            limiter.clear_failed_attempts(&plain);
+            assert_eq!(limiter.get_remaining_attempts(&mapped), 5);
+
+            let v6 = std::net::Ipv6Addr::new(
+                mapped_first, segs.0, segs.1, segs.2, segs.3, segs.4, segs.5, segs.6,
+            );
+            assert_eq!(normalize_ip(IpAddr::V6(v6)), IpAddr::V6(v6));
+        }
+
+        /// ip_key: empty/whitespace -> "unknown"; unparseable -> trimmed raw
+        /// string preserved as its own bucket.
+        #[test]
+        fn prop_ip_key_fallbacks(
+            word in "[a-z]{1,12}",
+            ws_before in 0..3usize,
+            ws_after in 0..3usize,
+        ) {
+            let raw = format!("bogus-{word}-entry");
+            assert_eq!(ip_key(&raw), raw.clone());
+            let padded = format!("{}{}{}", " ".repeat(ws_before), raw, " ".repeat(ws_after));
+            assert_eq!(ip_key(&padded), raw);
+            assert_eq!(ip_key(""), "unknown");
+            assert_eq!(ip_key("  \t "), "unknown");
+
+            let (limiter, _clock) = default_limiter(0);
+            assert_eq!(limiter.record_failed_attempt(&raw), 4);
+            assert_eq!(limiter.get_remaining_attempts(&raw), 4);
+            // Empty input shares the "unknown" bucket, distinct from `raw`.
+            assert_eq!(limiter.record_failed_attempt(""), 4);
+            assert_eq!(limiter.get_remaining_attempts("unknown"), 4);
+        }
+
+        /// Trusted-proxy CIDR parsing: host bits masked, /0 matches all v4,
+        /// /32 matches exactly, prefix bits inside the network distinguish.
+        #[test]
+        fn prop_trusted_cidr_membership(
+            addr in any::<u32>(),
+            prefix in 0..=32u32,
+            host_bits in any::<u32>(),
+        ) {
+            let ip = Ipv4Addr::from(addr);
+            let entry = format!("{ip}/{prefix}");
+            let trusted = TrustedProxies::parse(&entry);
+            let mask: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            let network = addr & mask;
+            let inside = Ipv4Addr::from(network | (host_bits & !mask));
+            assert!(trusted.contains(&IpAddr::V4(inside)), "{entry} should contain {inside}");
+            if prefix > 0 {
+                // Flip the top network bit -> outside, regardless of host bits.
+                let outside = Ipv4Addr::from(network ^ (1u32 << 31));
+                assert!(!trusted.contains(&IpAddr::V4(outside)));
+            }
+            // A bare (prefix-less) entry is an exact /32 host.
+            let single = TrustedProxies::parse(&ip.to_string());
+            assert!(single.contains(&IpAddr::V4(ip)));
+            if prefix == 32 {
+                let other = Ipv4Addr::from(addr ^ 1);
+                assert!(!single.contains(&IpAddr::V4(other)));
+            }
+        }
+
+        /// IPv6 CIDR membership + IPv4-mapped network parsing equivalences.
+        #[test]
+        fn prop_trusted_v6_and_mapped_networks(
+            addr in any::<u128>(),
+            prefix in 0..=128u32,
+            host_bits in any::<u128>(),
+            v4oct in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            last in any::<u8>(),
+        ) {
+            prop_assume!(addr >> 112 != 0x2001 || (addr >> 96) & 0xffff != 0x0db8);
+            let mask: u128 = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            let network = addr & mask;
+            let inside = std::net::Ipv6Addr::from(network | (host_bits & !mask));
+            let trusted = TrustedProxies::parse(&format!("{}/{}", std::net::Ipv6Addr::from(addr), prefix));
+            assert!(trusted.contains(&IpAddr::V6(inside)));
+
+            // ::ffff:a.b.c.d/120 == a.b.c.0/24; bare mapped host == /32.
+            let v4 = v4(v4oct);
+            let mapped24 = TrustedProxies::parse(&format!("::ffff:{v4}/120"));
+            assert!(mapped24.contains(&v4.parse::<IpAddr>().unwrap()));
+            let probe24: IpAddr = format!("{}.{}.{}.{last}", v4oct.0, v4oct.1, v4oct.2)
+                .parse()
+                .unwrap();
+            assert!(mapped24.contains(&probe24));
+            let mapped_host = TrustedProxies::parse(&format!("::ffff:{v4}"));
+            assert!(mapped_host.contains(&probe24) == (last == v4oct.3));
+            // contains() normalises mapped query addresses too.
+            assert!(mapped_host.contains(&format!("::ffff:{v4}").parse::<IpAddr>().unwrap()));
+        }
+
+        /// Invalid trusted-proxy entries are ignored; valid ones survive.
+        #[test]
+        fn prop_trusted_invalid_entries_ignored(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            bad_prefix in 33..1000u32,
+            junk in "[a-z]{1,10}",
+        ) {
+            assert!(TrustedProxies::parse(&format!("{}/{bad_prefix}", v4(octets))).is_empty());
+            assert!(TrustedProxies::parse(&junk.to_string()).is_empty());
+            assert!(TrustedProxies::parse(" , ,").is_empty());
+            let mixed = TrustedProxies::parse(&format!("{junk}, {}, {junk}/{bad_prefix}", v4(octets)));
+            assert_eq!(mixed.networks.len(), 1);
+            assert!(mixed.contains(&v4(octets).parse().unwrap()));
+        }
+
+        /// XFF right-to-left walk: peer trusted -> rightmost untrusted wins;
+        /// a spoofed leftmost entry is never reached once an untrusted hop
+        /// to its right is found.
+        #[test]
+        fn prop_xff_rightmost_untrusted_wins(
+            spoof in (any::<u8>(), any::<u8>(), any::<u8>()),
+            client in (any::<u8>(), any::<u8>(), any::<u8>()),
+            hop in any::<u8>(),
+            peer_tail in any::<u8>(),
+            use_two_headers in any::<bool>(),
+        ) {
+            let trusted = TrustedProxies::parse("10.0.0.0/8");
+            let spoof_ip = format!("198.51.{}.{spoof_tail}", spoof.1, spoof_tail = spoof.2);
+            let client_ip = format!("203.0.{}.{}", client.1, client.2);
+            let hop_ip = format!("10.0.0.{hop}");
+            let peer: IpAddr = format!("10.0.0.{peer_tail}").parse().unwrap();
+            let mut headers = HeaderMap::new();
+            if use_two_headers {
+                headers.append("x-forwarded-for", HeaderValue::from_str(&format!("{spoof_ip}, {client_ip}")).unwrap());
+                headers.append("x-forwarded-for", HeaderValue::from_str(&hop_ip).unwrap());
+            } else {
+                headers.insert(
+                    "x-forwarded-for",
+                    HeaderValue::from_str(&format!("{spoof_ip}, {client_ip}, {hop_ip}")).unwrap(),
+                );
+            }
+            assert_eq!(client_ip_with_trusted(&headers, Some(peer), &trusted), client_ip);
+        }
+
+        /// XFF edge semantics: untrusted peer wins immediately; all-trusted
+        /// chain falls back to the peer; an unparseable entry stops the
+        /// walk and falls back to the peer (or "unknown" with no peer);
+        /// without trusted proxies XFF is ignored entirely.
+        #[test]
+        fn prop_xff_fallback_semantics(
+            client in (198u8..=203, any::<u8>(), any::<u8>(), any::<u8>()),
+            tail in any::<u8>(),
+            untrusted_peer in (203u8..=203u8, any::<u8>(), any::<u8>(), any::<u8>()),
+        ) {
+            let trusted = TrustedProxies::parse("10.0.0.0/8");
+            let client_ip = format!("{}.{}.{}.{}", client.0, client.1, client.2, client.3);
+            let trusted_peer: IpAddr = format!("10.0.0.{tail}").parse().unwrap();
+
+            // Unparseable entry closer than the client stops the walk.
+            let headers = headers_with_xff(&format!("{client_ip}, not-an-ip"));
+            assert_eq!(
+                client_ip_with_trusted(&headers, Some(trusted_peer), &trusted),
+                trusted_peer.to_string()
+            );
+            assert_eq!(client_ip_with_trusted(&headers, None, &trusted), "unknown");
+
+            // Untrusted direct peer short-circuits the whole chain.
+            let peer2: IpAddr = v4(untrusted_peer).parse().unwrap();
+            let headers = headers_with_xff(&client_ip);
+            assert_eq!(client_ip_with_trusted(&headers, Some(peer2), &trusted), peer2.to_string());
+
+            // All-trusted chain falls back to the (trusted) peer.
+            let headers = headers_with_xff("10.0.0.9, 10.0.0.8");
+            assert_eq!(
+                client_ip_with_trusted(&headers, Some(trusted_peer), &trusted),
+                trusted_peer.to_string()
+            );
+
+            // No trusted proxies: XFF ignored even when present.
+            let headers = headers_with_xff(&client_ip);
+            assert_eq!(
+                client_ip_with_trusted(&headers, Some(trusted_peer), &TrustedProxies::default()),
+                trusted_peer.to_string()
+            );
+
+            // No peer + untrusted XFF entry (walk reaches it) -> that entry.
+            assert_eq!(client_ip_with_trusted(&headers, None, &trusted), client_ip);
+        }
+
+        /// Remaining-attempts detail strings for any count, and Lockout
+        /// minute rounding (max(1, secs/60)).
+        #[test]
+        fn prop_detail_strings(remaining in 0..100u32, _secs in 1..3600u64) {
+            let detail = invalid_credentials_detail(remaining);
+            if remaining > 0 {
+                assert_eq!(
+                    detail,
+                    format!("Invalid username or password. {remaining} attempt(s) remaining.")
+                );
+            } else {
+                assert_eq!(detail, "Invalid username or password.".to_string());
+            }
+            assert_eq!(LOCKOUT_STATUS_CODE, 429);
+            assert_eq!(DEFAULT_MAX_ATTEMPTS, 5);
+            assert_eq!(DEFAULT_BAN_DURATION, Duration::from_secs(900));
+        }
+
+        /// Concurrent failures are counted exactly under any thread split
+        /// (generalisations of the fixed 10x10 test).
+        #[test]
+        fn prop_concurrent_failures_counted_exactly(
+            octets in (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()),
+            threads in 1..=8usize,
+            per_thread in 1..=20usize,
+        ) {
+            let (limiter, _clock) = fake_limiter(0, 100_000, DEFAULT_BAN_DURATION, TrustedProxies::default());
+            let limiter = Arc::new(limiter);
+            let ip = v4(octets);
+            let mut handles = Vec::new();
+            for _ in 0..threads {
+                let limiter = limiter.clone();
+                let ip = ip.clone();
+                handles.push(std::thread::spawn(move || {
+                    for _ in 0..per_thread {
+                        limiter.record_failed_attempt(&ip);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("worker thread panicked");
+            }
+            assert_eq!(
+                limiter.get_remaining_attempts(&ip),
+                100_000 - (threads * per_thread) as u32
+            );
+        }
+    }
+
+    /// Regression: a limiter with max_attempts == 1 must ban on the first failure.
+    #[test]
+    fn regression_max_attempts_one_bans_on_first_failure() {
+        let (limiter, _clock) = fake_limiter(0, 1, DEFAULT_BAN_DURATION, TrustedProxies::default());
+        assert_eq!(limiter.record_failed_attempt("203.0.113.7"), 0);
+        assert!(limiter.check("203.0.113.7").is_err());
     }
 }

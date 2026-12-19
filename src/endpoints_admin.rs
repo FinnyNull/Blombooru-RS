@@ -3118,3 +3118,552 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Property tests (historical bug fixes as invariants; bounded strategies)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const HEX: &[char] = &['0', '1', '9', 'a', 'f', 'c', 'e'];
+
+    fn text_from(alphabet: &'static [char], max: u32) -> impl Strategy<Value = String> {
+        prop::collection::vec(0..alphabet.len(), 0..=max as usize)
+            .prop_map(move |idx| idx.into_iter().map(|i| alphabet[i]).collect())
+    }
+
+    fn stored_pw(p: &str) -> StoredSecrets {
+        StoredSecrets {
+            database_password: format!("db-{}", p),
+            redis_password: format!("redis-{}", p),
+            shared_tags_password: format!("shared-{}", p),
+            wd_tagger_api_key: format!("wd-{}", p),
+        }
+    }
+
+    fn uniq_temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CTR: AtomicUsize = AtomicUsize::new(0);
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "blombooru-admin-prop-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn sanitize_secret_invariants(
+            text in text_from(&['a', 'b', ':', '/', '@', ' ', 'x'], 40),
+            secret in text_from(&['a', 'b', 'x', 'h', '2'], 12),
+        ) {
+            prop_assume!(!secret.is_empty() && secret.chars().count() >= 2 && secret != "***");
+            prop_assume!(!"***".contains(&secret));
+            let out = sanitize_secret(&text, &secret);
+            assert!(!out.contains(&secret));
+            if !text.contains(&secret) {
+                assert_eq!(&out, &text);
+            }
+            assert_eq!(sanitize_secret(&text, ""), text.clone());
+            assert_eq!(sanitize_secret(&out, &secret), out.clone());
+        }
+
+        #[test]
+        fn settings_unmask_unknown_secret_and_new_passwords(
+            pw in text_from(&['a', 'b', 'c', '1', '2', '-'], 10),
+            new_pw in text_from(&['n', 'e', 'w', '9', '-'], 10),
+            mask_db in any::<bool>(),
+            mask_redis in any::<bool>(),
+            mask_shared in any::<bool>(),
+            mask_wd in any::<bool>(),
+            unknown in -100..100i64,
+        ) {
+            prop_assume!(!pw.is_empty());
+            let stored = stored_pw(&pw);
+            let pick = |mask: bool| if mask { "***".to_string() } else { format!("new-{}", new_pw) };
+            let mut update = json!({
+                "secret_key": "attacker",
+                "custom_future_key": {"x": unknown},
+                "items_per_page": unknown,
+                "database": {"host": "db", "password": pick(mask_db)},
+                "redis": {"host": "redis", "password": pick(mask_redis)},
+                "shared_tags": {"password": pick(mask_shared)},
+                "wd_tagger": {"external": {"api_key": pick(mask_wd)}},
+            });
+            // exact "*** " (trailing space) must NOT be unmasked
+            update["redis"]["password"] = if mask_redis { json!("***") } else { json!("*** ") };
+            let dir = std::env::temp_dir().join("blombooru-admin-prop-no-bg");
+            let out = prepare_settings_update(update, &stored, &dir).unwrap();
+            assert!(out.get("secret_key").is_none());
+            assert_eq!(out["custom_future_key"], json!({"x": unknown}));
+            assert_eq!(out["items_per_page"], json!(unknown));
+            assert_eq!(out["database"]["password"], json!(if mask_db { stored.database_password.clone() } else { format!("new-{}", new_pw) }));
+            if mask_redis {
+                assert_eq!(out["redis"]["password"], json!(stored.redis_password.clone()));
+            } else {
+                assert_eq!(out["redis"]["password"], json!("*** "));
+            }
+            assert_eq!(out["shared_tags"]["password"], json!(if mask_shared { stored.shared_tags_password.clone() } else { format!("new-{}", new_pw) }));
+            assert_eq!(out["wd_tagger"]["external"]["api_key"], json!(if mask_wd { stored.wd_tagger_api_key.clone() } else { format!("new-{}", new_pw) }));
+            // non-object payloads rejected
+            for bad in [json!([1, 2]), json!("str"), json!(42), Value::Null] {
+                assert!(prepare_settings_update(bad, &stored, &dir).is_err());
+            }
+        }
+
+        #[test]
+        fn custom_background_numeric_clamps(
+            blur in -1000..1001i64,
+            brightness in -1000..1001i64,
+            saturation in -1000..1001i64,
+            contrast in -1000..1001i64,
+            zoom in -1000..2000i64,
+            pos_x in -1000..1001i64,
+            pos_y in -1000..1001i64,
+            opacity in -1000..1001i64,
+        ) {
+            let bg = sanitize_custom_background_value(&json!({
+                "blur": blur, "brightness": brightness, "saturation": saturation,
+                "contrast": contrast, "zoom": zoom, "position_x": pos_x,
+                "position_y": pos_y, "opacity": opacity, "extra_key": 1,
+            }));
+            assert_eq!(bg["blur"], json!(blur.clamp(0, 50)));
+            assert_eq!(bg["brightness"], json!(brightness.clamp(0, 200)));
+            assert_eq!(bg["saturation"], json!(saturation.clamp(0, 200)));
+            assert_eq!(bg["contrast"], json!(contrast.clamp(0, 200)));
+            assert_eq!(bg["zoom"], json!(zoom.clamp(10, 500)));
+            assert_eq!(bg["position_x"], json!(pos_x.clamp(0, 100)));
+            assert_eq!(bg["position_y"], json!(pos_y.clamp(0, 100)));
+            assert_eq!(bg["opacity"], json!(opacity.clamp(0, 100)));
+            let obj = bg.as_object().unwrap();
+            assert_eq!(obj.len(), 12);
+            assert!(!obj.contains_key("extra_key"));
+            assert_eq!(bg["size"], json!("cover"));
+            assert_eq!(bg["enabled"], json!(false));
+        }
+
+        #[test]
+        fn custom_background_bool_defaults_and_nonobject(
+            kind in 0..6usize,
+            media in -10..20i64,
+            uploaded in text_from(&['b', 'g', '_', '0', 'a', 'f', '.', 'p', 'j', '/', 'A'], 40),
+            size_idx in 0..7usize,
+        ) {
+            let sizes = ["cover", "contain", "tile", "auto", "bogus", "COVER", ""];
+            let size = sizes[size_idx];
+            // bool numeric fields -> defaults (not 0/1)
+            let bg = sanitize_custom_background_value(&json!({
+                "blur": true, "brightness": false, "saturation": true, "contrast": true,
+                "zoom": false, "position_x": true, "position_y": false, "opacity": true,
+            }));
+            assert_eq!(bg["blur"], json!(10));
+            assert_eq!(bg["brightness"], json!(100));
+            assert_eq!(bg["saturation"], json!(65));
+            assert_eq!(bg["contrast"], json!(100));
+            assert_eq!(bg["zoom"], json!(100));
+            assert_eq!(bg["position_x"], json!(50));
+            assert_eq!(bg["position_y"], json!(50));
+            assert_eq!(bg["opacity"], json!(25));
+            // non-object -> exact defaults
+            let defaults = json!({
+                "enabled": false, "media_id": null, "uploaded_filename": null,
+                "blur": 10, "brightness": 100, "saturation": 65, "contrast": 100,
+                "zoom": 100, "size": "cover", "position_x": 50, "position_y": 50, "opacity": 25,
+            });
+            let nonobj = [Value::Null, json!("x"), json!(3), json!([1]), json!(true), json!(1.5)][kind].clone();
+            assert_eq!(sanitize_custom_background_value(&nonobj), defaults);
+            // uploaded / media_id / size interplay
+            let bg2 = sanitize_custom_background_value(&json!({
+                "media_id": media, "uploaded_filename": uploaded, "size": size,
+            }));
+            let valid = is_valid_background_filename(&uploaded);
+            if valid {
+                assert_eq!(bg2["uploaded_filename"], json!(uploaded.clone()));
+                assert_eq!(bg2["media_id"], Value::Null);
+            } else {
+                assert_eq!(bg2["uploaded_filename"], Value::Null);
+                if media > 0 { assert_eq!(bg2["media_id"], json!(media)); } else { assert_eq!(bg2["media_id"], Value::Null); }
+            }
+            let expected_size = if ["cover", "contain", "tile", "auto"].contains(&size) { size } else { "cover" };
+            assert_eq!(bg2["size"], json!(expected_size));
+        }
+
+        #[test]
+        fn background_filename_patterns(
+            hex_len in 0..80usize,
+            ext_idx in 0..9usize,
+            hex_chars in prop::collection::vec(0..HEX.len(), 0..70),
+        ) {
+            let exts = ["jpg", "png", "webp", "gif", "avif", "jpeg", "JPG", "exe", ""];
+            let ext = exts[ext_idx];
+            let hexpart: String = (0..hex_len).map(|i| {
+                if hex_chars.is_empty() { 'a' } else { HEX[hex_chars[i % hex_chars.len()]] }
+            }).collect();
+            let name = format!("bg_{}.{}", hexpart, ext);
+            let expected = (16..=64).contains(&hex_len)
+                && hexpart.chars().count() == hex_len
+                && ["jpg", "png", "webp", "gif", "avif"].contains(&ext)
+                && hexpart.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+            assert_eq!(is_valid_background_filename(&name), expected);
+            assert!(!is_valid_background_filename(&format!("bg_{}.{}", "A".repeat(16), "jpg")));
+            assert!(!is_valid_background_filename(&format!("bg_{}.{}", "a".repeat(15), "jpg")));
+            assert!(!is_valid_background_filename(&format!("bg_{}.{}", "a".repeat(65), "jpg")));
+            assert!(is_valid_background_filename(&format!("bg_{}.{}", "0123456789abcdef", "png")));
+            assert!(!is_valid_background_filename(&format!("../bg_{}.jpg", "0".repeat(16))));
+            assert!(!is_valid_background_filename(&format!("bg_{}.jpg.png", "0".repeat(16))));
+            // any valid name has no separators / allowed ext (forward invariant on generated)
+            if is_valid_background_filename(&name) {
+                assert!(!name.contains('/') && !name.contains('\\'));
+            }
+            let _ = hex_len;
+        }
+
+        #[test]
+        fn css_var_extraction_cases(
+            color in text_from(&['#', 'a', 'b', '1', '2', 'f', '-'], 10),
+            pad in 0..4usize,
+            upper in any::<bool>(),
+        ) {
+            prop_assume!(!color.is_empty());
+            let var = if upper { "--PRIMARY-COLOR" } else { "--primary-color" };
+            let spaces = ["", " ", "   ", "\t"][pad];
+            let css = format!(":root{{{} {}:{} ; --background:#abc }}", var, spaces, color);
+            // value comes from the lower-cased copy
+            assert_eq!(extract_css_var(&css, "--primary-color"), Some(color.trim().to_lowercase()));
+            assert_eq!(extract_css_var(&css, "--background"), Some("#abc".to_string()));
+            assert_eq!(extract_css_var(&css, "--missing-var"), None);
+            assert_eq!(extract_css_var("a{color:red}", "--primary-color"), None);
+            // empty first declaration is skipped in favour of a later one
+            let css2 = format!("--x:; --x: {};", color);
+            assert_eq!(extract_css_var(&css2, "--X"), Some(color.trim().to_lowercase()));
+            // a longer name sharing the prefix does not match (next char is '-')
+            let css3 = format!("--x-extra: red; --x: {};", color);
+            assert_eq!(extract_css_var(&css3, "--x"), Some(color.trim().to_lowercase()));
+        }
+
+        #[test]
+        fn css_sanitize_blocks_and_keeps_allowed(
+            word in text_from(&['a', 'b', 'c', '1'], 6),
+            case_idx in 0..3usize,
+            spaces in 0..3usize,
+        ) {
+            prop_assume!(!word.is_empty());
+            let sp = ["", " ", "  "][spaces];
+            let expr = ["expression", "EXPRESSION", "Expression"][case_idx];
+            let blocked = [
+                format!("a{{width:{} {}(alert(1))}}", expr, sp),
+                format!("a{{background:url(javascript{}:alert(1))}}", sp),
+                format!("a{{background:url(JAVASCRIPT{}:x)}}", sp),
+                "a{-moz-binding:url(x)}".to_string(),
+                "</style><script>alert(1)</script>".to_string(),
+                "< script >x".to_string(),
+                "< / style >x".to_string(),
+            ];
+            for css in &blocked {
+                assert!(css_contains_blocked(css), "should block: {}", css);
+                assert!(sanitize_css(css).is_err());
+            }
+            // allowed constructs: bare words without the trigger punctuation
+            let allowed = format!("a{{color:{}; content:'expression'; background:url(image.png); margin:{}px}}", word, word.len());
+            let cleaned = sanitize_css(&allowed).unwrap();
+            assert!(cleaned.contains("color:"));
+            assert!(cleaned.contains("image.png"));
+            // control chars stripped, size cap enforced
+            let with_ctrl = format!("a{{color:red}}{}\u{1}\u{7f}b{{}}", word);
+            let cleaned2 = sanitize_css(&with_ctrl).unwrap();
+            assert!(!cleaned2.contains('\u{1}') && !cleaned2.contains('\u{7f}'));
+            assert!(sanitize_css(&"a{color:red}".repeat(6000)).is_err());
+            // comments stripped outside quotes, kept inside quotes
+            let commented = format!("/* {} */ a{{content:'/*keep{}*/'; color:red}} /*tail*/", word, word);
+            let cleaned3 = sanitize_css(&commented).unwrap();
+            assert!(cleaned3.contains("/*keep"));
+            assert!(!cleaned3.contains("tail"));
+            assert!(strip_css_comments("a{} /* unterminated").contains("a{}"));
+        }
+
+        #[test]
+        fn theme_slug_unique_and_id_safety(
+            s in text_from(&['a', 'B', '1', '_', '-', ' ', '!', 'é', '\t'], 24),
+            k in 0..6usize,
+            base_word in text_from(&['a', 'b', 'c', '0', '_'], 8),
+        ) {
+            let slug = slugify_theme_name(&s);
+            assert!(!slug.is_empty());
+            assert!(slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
+            assert!(!slug.starts_with('_') && !slug.ends_with('_'));
+            assert_eq!(slugify_theme_name(&slug), slug.clone());
+            // unique id: sequential existing candidates are skipped
+            prop_assume!(!base_word.is_empty());
+            let base = base_word.trim_matches('_').to_string();
+            prop_assume!(!base.is_empty());
+            let mut existing: HashSet<String> = HashSet::new();
+            existing.insert(format!("custom_{}", base));
+            for i in 2..=(k + 1) {
+                existing.insert(format!("custom_{}_{}", base, i));
+            }
+            let got = unique_theme_id(&base, &existing).unwrap();
+            assert!(!existing.contains(&got));
+            assert!(got.starts_with(&format!("custom_{}", base)));
+            assert!(is_safe_theme_id(&got));
+            assert_eq!(got, format!("custom_{}_{}", base, k + 2));
+            // safe / unsafe ids
+            let safe: String = (0..(1 + k % 20)).map(|i| ['a', 'Z', '0', '_', '-'][i % 5]).collect();
+            assert!(is_safe_theme_id(&safe));
+            assert!(!is_safe_theme_id(&"a".repeat(129)));
+            for bad in ['/', '\\', '.', ':', ' ', ';'] {
+                assert!(!is_safe_theme_id(&format!("ab{}cd", bad)));
+            }
+            assert!(!is_safe_theme_id(""));
+        }
+
+        #[test]
+        fn builtin_backup_and_theme_name_validation(
+            name in text_from(&['a', 'B', ' ', 'é', '1'], 90),
+            idx in 0..200usize,
+            other in text_from(&['a', 'b', 'x', '_'], 12),
+        ) {
+            let builtins = crate::pages::builtin_theme_dicts();
+            if !builtins.is_empty() {
+                let id = builtins[idx % builtins.len()]["id"].as_str().unwrap().to_string();
+                assert!(is_builtin_theme_id(&id));
+                assert_eq!(resolve_backup_theme_id(&format!("  {}  ", id)), id.clone());
+            }
+            prop_assume!(!is_builtin_theme_id(other.trim()));
+            assert_eq!(resolve_backup_theme_id(&other), "default_dark");
+            let trimmed = name.trim();
+            let res = validate_theme_name(&name);
+            if trimmed.is_empty() || trimmed.chars().count() > 80 {
+                assert!(res.is_err());
+            } else {
+                assert_eq!(res.unwrap(), trimmed.to_string());
+            }
+        }
+
+        #[test]
+        fn near_duplicate_and_port_parsing(
+            enabled in any::<bool>(),
+            has_enabled in any::<bool>(),
+            maxd in any::<i64>(),
+            has_max in any::<bool>(),
+            cur_enabled in any::<bool>(),
+            cur_max in any::<i64>(),
+            port in -10..70000i64,
+            port_s in text_from(&['6', '3', '7', '9', ' ', 'a', '.', '5'], 8),
+        ) {
+            let got = merged_near_duplicate_settings(
+                if has_enabled { Some(enabled) } else { None },
+                if has_max { Some(maxd) } else { None },
+                (cur_enabled, cur_max),
+            );
+            assert_eq!(got.0, if has_enabled { enabled } else { cur_enabled });
+            assert_eq!(got.1, (if has_max { maxd } else { cur_max }).clamp(0, 64));
+            assert!((0..=64).contains(&got.1));
+            // parse_port_value: in-range numbers win, otherwise default
+            let got_port = parse_port_value(Some(&json!(port)), 6379);
+            if (1..=65535).contains(&port) {
+                assert_eq!(got_port, port as u16);
+            } else {
+                assert_eq!(got_port, 6379);
+            }
+            let expected_port_s = port_s.trim().parse::<i64>().ok()
+                .or_else(|| port_s.trim().parse::<f64>().ok().map(|f| f as i64))
+                .filter(|p| (1..=65535).contains(p)).map(|p| p as u16).unwrap_or(5432);
+            assert_eq!(parse_port_value(Some(&json!(port_s.clone())), 5432), expected_port_s);
+            assert_eq!(parse_port_value(None, 1111), 1111);
+            assert_eq!(parse_port_value(Some(&json!(true)), 2222), 2222);
+        }
+
+        #[test]
+        fn version_tuple_and_deployment(
+            comps in prop::collection::vec(0..1000u64, 1..6),
+            other in prop::collection::vec(0..1000u64, 1..6),
+            bad_token in text_from(&['x', 'a', '1', '-', '.'], 4),
+        ) {
+            let joined = comps.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+            assert_eq!(parse_version_tuple(&joined), comps.clone());
+            assert_eq!(parse_version_tuple(&format!("v{}", joined)), comps.clone());
+            assert_eq!(parse_version_tuple(&format!("vv{}", joined)), comps.clone());
+            assert_eq!(parse_version_tuple(&format!("V{}", joined)), vec![0]);
+            assert_eq!(parse_version_tuple("001.02"), vec![1, 2]);
+            if comps.len() == other.len() {
+                let ja = comps.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+                let jb = other.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+                assert_eq!(parse_version_tuple(&ja) < parse_version_tuple(&jb), comps < other);
+                assert_eq!(parse_version_tuple(&ja) == parse_version_tuple(&jb), comps == other);
+            }
+            prop_assume!(!bad_token.is_empty() && bad_token.trim().parse::<u64>().is_err() && !bad_token.contains('.'));
+            assert_eq!(parse_version_tuple(&format!("1.{}.3", bad_token)), vec![0]);
+            assert_eq!(parse_version_tuple(""), vec![0]);
+            assert_eq!(parse_version_tuple("1.2.x"), vec![0]);
+            assert_eq!(parse_version_tuple("99999999999999999999999"), vec![0]);
+            assert_eq!(deployment_type_from(false, "ghcr"), "local");
+            assert_eq!(deployment_type_from(true, "ghcr"), "ghcr");
+            assert_eq!(deployment_type_from(true, "local"), "docker_local");
+        }
+
+        #[test]
+        fn lexical_segments_normalize_to_stack(
+            segs in prop::collection::vec(text_from(&['a', 'b', 'c', '1'], 5), 1..8),
+            ops in prop::collection::vec(0..3usize, 0..7),
+        ) {
+            // Build /seg/seg/../seg/./seg style paths and a stack oracle.
+            let mut path = String::from("/base");
+            let mut stack: Vec<String> = vec!["base".to_string()];
+            for (i, seg) in segs.iter().enumerate() {
+                let op = ops.get(i).copied().unwrap_or(0);
+                match op {
+                    1 => { path.push_str("/.."); stack.pop(); }
+                    2 => { path.push_str("/."); }
+                    _ => {
+                        prop_assume!(!seg.is_empty());
+                        path.push_str(&format!("/{}", seg));
+                        stack.push(seg.clone());
+                    }
+                }
+            }
+            let norm = normalize_lexical_path(Path::new(&path));
+            let comps: Vec<String> = norm.components().filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            }).collect();
+            assert_eq!(comps, stack);
+            assert_eq!(normalize_lexical_path(&norm), norm.clone());
+            // No CurDir/ParentDir components survive.
+            for c in norm.components() {
+                assert!(!matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir));
+            }
+        }
+
+        #[test]
+        fn untracked_path_guards_with_real_dirs(
+            word in text_from(&['a', 'b', '1'], 6),
+            up_count in 1..4usize,
+        ) {
+            prop_assume!(!word.is_empty());
+            let dir = uniq_temp_dir("untracked");
+            let original = dir.join("media").join("original");
+            std::fs::create_dir_all(&original).unwrap();
+            let inside = original.join(format!("{}.jpg", word));
+            std::fs::write(&inside, b"x").unwrap();
+            let to_slashes = |p: &Path| p.to_string_lossy().replace('\\', "/");
+            // relative -> 400
+            assert_eq!(resolve_untracked_path(&format!("media/original/{}.jpg", word), &original).unwrap_err().0, StatusCode::BAD_REQUEST);
+            // inside existing -> ok
+            assert!(resolve_untracked_path(inside.to_str().unwrap(), &original).is_ok());
+            // sibling outside -> 403
+            let outside = dir.join("secret.jpg");
+            assert_eq!(resolve_untracked_path(outside.to_str().unwrap(), &original).unwrap_err().0, StatusCode::FORBIDDEN);
+            // traversal escaping original -> 403; traversal staying inside (missing) -> 404
+            let secret = format!("secret{}.jpg", word);
+            let esc = format!(
+                "{}/{}{}",
+                to_slashes(&original),
+                "../".repeat(up_count),
+                secret
+            );
+            assert_eq!(resolve_untracked_path(&esc, &original).unwrap_err().0, StatusCode::FORBIDDEN);
+            let stay = format!("{}/{}/../missing{}.jpg", to_slashes(&original), word, word);
+            assert_eq!(resolve_untracked_path(&stay, &original).unwrap_err().0, StatusCode::NOT_FOUND);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn shared_config_defaults_and_precedence(
+            host in text_from(&['a', 'b', '.'], 8),
+            port in -5..70000i64,
+            env_host in text_from(&['e', 'n', 'v'], 8),
+            env_port_s in text_from(&['6', '0', '0', '0', 'x', ' '], 7),
+            enabled_kind in 0..6usize,
+        ) {
+            let env_none = |_: &str| -> Option<String> { None };
+            let cfg = shared_config_from_merged(&json!({}), &env_none);
+            assert!(!cfg.enabled && cfg.host == "shared-tag-db" && cfg.port == 5432
+                && cfg.name == "shared_tags" && cfg.user == "postgres" && cfg.password.is_empty());
+            let env_port_val: Option<u16> = env_port_s.trim().parse::<u16>().ok().filter(|p| *p > 0);
+            let env = |k: &str| -> Option<String> {
+                match k {
+                    "SHARED_TAG_DB_HOST" => if env_host.is_empty() { None } else { Some(env_host.clone()) },
+                    "SHARED_TAG_DB_PORT" => Some(env_port_s.clone()),
+                    _ => None,
+                }
+            };
+            let enabled_val = [json!(true), json!(false), json!("yes"), json!("no"), json!(1), json!(0)][enabled_kind].clone();
+            let expected_enabled = match &enabled_val {
+                Value::Bool(b) => *b,
+                Value::String(s) => matches!(s.to_lowercase().as_str(), "true" | "1" | "yes"),
+                other => py_truthy(other),
+            };
+            let merged = json!({"shared_tags": {"enabled": enabled_val, "host": host, "port": port, "name": "", "user": "", "password": ""}});
+            let cfg2 = shared_config_from_merged(&merged, &env);
+            assert_eq!(cfg2.enabled, expected_enabled);
+            if !host.is_empty() {
+                assert_eq!(cfg2.host, host.clone());
+            } else {
+                assert_eq!(cfg2.host, if env_host.is_empty() { "shared-tag-db".to_string() } else { env_host.clone() });
+            }
+            let expected_port = if (1..=65535).contains(&port) { port as u16 } else { env_port_val.unwrap_or(5432) };
+            assert_eq!(cfg2.port, expected_port);
+            // empty merged strings fall through to env/defaults
+            assert_eq!(cfg2.name, "shared_tags");
+            assert_eq!(cfg2.user, "postgres");
+        }
+
+        #[test]
+        fn mime_export_filename_and_acknowledgements(
+            name in text_from(&['a', 'B', '1', '/', '\\', '"', '_', '-', 'é', '.'], 20),
+            pkg_count in 0..4usize,
+            pkg_word in text_from(&['a', 'b', '1', '<', '>'], 8),
+        ) {
+            // mime map (admin copy)
+            for (ext, mime) in [("jpg", "image/jpeg"), ("JPEG", "image/jpeg"), ("png", "image/png"), ("mp4", "video/mp4"), ("mkv", "video/x-matroska"), ("unknownext", "application/octet-stream")] {
+                assert_eq!(mime_from_extension(Path::new(&format!("x.{}", ext))), mime);
+            }
+            assert_eq!(mime_from_extension(Path::new("noext")), "application/octet-stream");
+            // export filename: traversal/quote chars become '_'
+            let fname = theme_export_filename(&name);
+            assert!(fname.ends_with(".blombooru-theme"));
+            assert_eq!(fname.chars().count(), name.chars().count() + ".blombooru-theme".len());
+            assert!(!fname.contains('/') && !fname.contains('\\') && !fname.contains('"'));
+            for (out_c, in_c) in fname.chars().zip(name.chars()) {
+                if !(in_c.is_alphanumeric() || in_c == '_' || in_c == '-') {
+                    assert_eq!(out_c, '_');
+                }
+            }
+            // acknowledgements parse/render roundtrip
+            let mut md = String::from("# Acknowledgements\n\nPreamble here.\n");
+            for i in 0..pkg_count {
+                md.push_str(&format!("\n---\n\nName: pkg{}\nVersion: 1.0\nLicense: MIT\nLicense Text:\n===\nText {}.\n", i, pkg_word));
+            }
+            let (preamble, packages) = parse_acknowledgements_md(&md);
+            assert!(preamble.contains("Preamble here."));
+            assert_eq!(packages.len(), pkg_count);
+            for (i, pkg) in packages.iter().enumerate() {
+                assert_eq!(pkg.name, format!("pkg{}", i));
+            }
+            let html = render_acknowledgements_html(&preamble, &packages);
+            assert!(!html.contains("<script"));
+            // rendering a package whose fields contain markup escapes it everywhere
+            let evil = vec![AckPackage {
+                name: format!("<script>{}", pkg_word),
+                version: "1<2".to_string(),
+                license: "MIT".to_string(),
+                author: String::new(),
+                license_text: "<b>x</b>".to_string(),
+            }];
+            let html2 = render_acknowledgements_html("", &evil);
+            assert!(!html2.contains("<script>"));
+            assert!(html2.contains("&lt;script&gt;"));
+            assert!(html2.contains("&lt;b&gt;x&lt;/b&gt;"));
+        }
+    }
+}

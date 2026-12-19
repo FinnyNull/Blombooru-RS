@@ -2047,3 +2047,390 @@ mod tests {
             .route("/favorite_groups.json", get(danbooru_empty_stub));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Property tests (historical bug fixes as invariants; bounded strategies)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const WORD_CHARS: &[char] = &['a', 'b', 'c', 'x', 'y', 'z', 'A', 'B', '0', '1', '9', 'é'];
+
+    fn text_from(alphabet: &'static [char], max: u32) -> impl Strategy<Value = String> {
+        prop::collection::vec(0..alphabet.len(), 0..=max as usize)
+            .prop_map(move |idx| idx.into_iter().map(|i| alphabet[i]).collect())
+    }
+
+    fn word() -> impl Strategy<Value = String> {
+        text_from(WORD_CHARS, 8)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn parse_path_id_suffixes_and_rejects(
+            id in -100000..100000i32,
+            reps in 0..4usize,
+            bad_idx in 0..6usize,
+        ) {
+            let with_suffix = format!("{}{}", id, ".json".repeat(reps));
+            assert_eq!(parse_path_id(&with_suffix), Some(id));
+            assert_eq!(parse_path_id(&id.to_string()), Some(id));
+            let bads = ["x", ".jsonx", ".JSON", ".json ", "a", "."];
+            assert_eq!(parse_path_id(&format!("{}{}", id, bads[bad_idx])), None);
+            assert_eq!(parse_path_id(""), None);
+            assert_eq!(parse_path_id("abc"), None);
+            assert_eq!(parse_path_id("999999999999999999999"), None);
+            assert_eq!(parse_path_id(&format!(" {}", id)), None);
+        }
+
+        #[test]
+        fn category_words_and_valid_category(
+            tokens in prop::collection::vec(word(), 1..6),
+            case_idx in 0..3usize,
+        ) {
+            // category_id: case-insensitive, no trim
+            let mapping = |s: &str| match s.to_lowercase().as_str() {
+                "artist" => 1,
+                "copyright" | "series" => 3,
+                "character" => 4,
+                "meta" => 5,
+                _ => 0,
+            };
+            for (input, _) in [("general", 0), ("Artist", 1), ("ARTIST", 1), (" artist", 0), ("series", 3), ("meta", 5), ("unknown", 0)] {
+                assert_eq!(category_id(input), mapping(input));
+            }
+            for tok in &tokens {
+                let transformed = match case_idx { 0 => tok.clone(), 1 => tok.to_uppercase(), _ => format!(" {}", tok) };
+                assert_eq!(category_id(&transformed), mapping(&transformed));
+                let expected_valid = ["general", "artist", "character", "copyright", "meta"].contains(&transformed.as_str());
+                assert_eq!(valid_category(&transformed), expected_valid);
+            }
+            // tag_words: tokens joined by _/- split back out exactly
+            let seps = ['_', '-', '_', '-'];
+            let mut name = String::new();
+            for (i, tok) in tokens.iter().enumerate() {
+                if i > 0 { name.push(seps[i % seps.len()]); }
+                name.push_str(tok);
+            }
+            assert_eq!(tag_words(&name), tokens.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+            assert_eq!(tag_words(""), vec![""]);
+            assert_eq!(tag_words("-"), vec!["", ""]);
+            assert_eq!(tag_words("a__b"), vec!["a", "", "b"]);
+        }
+
+        #[test]
+        fn hints_from_payload_and_post(
+            keys in prop::collection::vec(word(), 0..5),
+            cat_idx in 0..5usize,
+        ) {
+            let cats = ["general", "Artist", "META", "bogus", ""];
+            let cat = cats[cat_idx];
+            let mut obj = serde_json::Map::new();
+            let mut expected: HashMap<String, String> = HashMap::new();
+            for (i, k) in keys.iter().enumerate() {
+                let raw_key = format!("Key{}_{}", i, k);
+                obj.insert(raw_key.clone(), json!(cat));
+                obj.insert(format!("num{}_ignored", i), json!(42));
+                expected.insert(raw_key.to_lowercase(), cat.to_lowercase());
+            }
+            let payload = json!({"category_hints": Value::Object(obj)});
+            assert_eq!(hints_from_payload(&payload), expected);
+            assert!(hints_from_payload(&json!({})).is_empty());
+            assert!(hints_from_payload(&json!({"category_hints": [1]})).is_empty());
+            // post hints lower-case both sides, later duplicates win
+            let post = crate::url_import::BooruPost {
+                id: 1,
+                tags: keys.iter().map(|k| (k.clone(), cat.to_string())).collect(),
+                rating: "safe".to_string(),
+                source: String::new(),
+                file_url: None,
+                preview_url: None,
+                filename: "x.jpg".to_string(),
+                width: 0,
+                height: 0,
+                file_size: 0,
+                score: 0,
+                booru_url: String::new(),
+                description: None,
+                uploaded_at: None,
+            };
+            let from_post = hints_from_post(&post);
+            for k in &keys {
+                assert_eq!(from_post.get(&k.to_lowercase()), Some(&cat.to_lowercase()));
+            }
+        }
+
+        #[test]
+        fn build_tag_tokens_hint_rules(
+            names in prop::collection::vec(word(), 0..6),
+            hint_cat_idx in 0..5usize,
+            colon_name in word(),
+        ) {
+            let hint_cats = ["artist", "Artist", "bogus", "general", ""];
+            let hint_cat = hint_cats[hint_cat_idx];
+            let mut hints: HashMap<String, String> = HashMap::new();
+            for n in &names {
+                if !n.is_empty() { hints.insert(n.to_lowercase(), hint_cat.to_string()); }
+            }
+            let colon = format!("{}:{}", colon_name, colon_name);
+            if !colon_name.is_empty() {
+                hints.insert(colon.to_lowercase(), hint_cat.to_string());
+            }
+            let mut all_names = names.clone();
+            all_names.push(colon.clone());
+            all_names.push("   ".to_string());
+            let out = build_tag_tokens(&all_names, &hints);
+            let expected_tokens: Vec<String> = all_names.iter().filter_map(|n| {
+                let t = n.trim();
+                if t.is_empty() { return None; }
+                match hints.get(&t.to_lowercase()) {
+                    Some(c) if valid_category(c) && !t.contains(':') => Some(format!("{}:{}", c, t)),
+                    _ => Some(t.to_string()),
+                }
+            }).collect();
+            assert_eq!(out, expected_tokens.join(" "));
+            // a name containing ':' never receives a hint prefix token
+            if !colon_name.is_empty() {
+                assert!(out.split(' ').any(|t| t == colon));
+                assert!(!out.split(' ').any(|t| t.ends_with(&format!(":{}", colon)) && t != colon));
+            }
+        }
+
+        #[test]
+        fn untracked_mime_and_escape_like(
+            base in word(),
+            ext_idx in 0..10usize,
+            s in text_from(&['a', '%', '_', '\\', 'é', ' '], 24),
+        ) {
+            let exts = ["jpg", "JPEG", "png", "mp4", "mkv", "txt", "json", "unknownext", "", "tar.gz"];
+            let ext = exts[ext_idx];
+            let fname = if ext.is_empty() { base.clone() } else { format!("{}.{}", base, ext) };
+            let expected = match ext.to_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "png" => "image/png",
+                "mp4" => "video/mp4",
+                "mkv" => "video/x-matroska",
+                "txt" => "text/plain",
+                "json" => "application/json",
+                _ => "application/octet-stream",
+            };
+            assert_eq!(untracked_mime(&fname), expected);
+            assert_eq!(untracked_mime(".jpg"), "image/jpeg");
+            assert_eq!(untracked_mime("archive.tar.gz"), "application/octet-stream");
+            // escape_like: every %/_ escaped, and unescaping restores the input
+            let esc = escape_like(&s);
+            let mut restored = String::new();
+            let mut chars = esc.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(n) = chars.next() { restored.push(n); }
+                } else {
+                    assert!(c != '%' && c != '_', "unescaped special in {:?}", esc);
+                    restored.push(c);
+                }
+            }
+            assert_eq!(restored, s.clone());
+        }
+
+        #[test]
+        fn normalize_absolute_stack_oracle(
+            segs in prop::collection::vec(word(), 1..7),
+            ops in prop::collection::vec(0..3usize, 0..6),
+            drive in any::<bool>(),
+        ) {
+            prop_assume!(segs.iter().all(|s| !s.is_empty()));
+            let mut prefix = if drive { "C:/".to_string() } else { "/".to_string() };
+            let mut raw_prefix = if drive { "C:\\".to_string() } else { "/".to_string() };
+            let mut stack: Vec<String> = Vec::new();
+            let mut raw = raw_prefix.clone();
+            for (i, seg) in segs.iter().enumerate() {
+                let op = ops.get(i).copied().unwrap_or(0);
+                match op {
+                    1 => { raw.push_str("..\\"); stack.pop(); }
+                    2 => { raw.push_str(".\\"); }
+                    _ => { raw.push_str(&format!("{}\\", seg)); stack.push(seg.clone()); }
+                }
+                let _ = &mut raw_prefix;
+            }
+            // Rebuild a clean normalised expectation from the stack.
+            let mut expected = prefix.clone();
+            expected.push_str(&stack.join("/"));
+            if !drive {
+                // raw built above uses backslashes even for '/' paths; function replaces them
+            }
+            let out = normalize_absolute(&raw);
+            assert_eq!(out, expected);
+            assert_eq!(normalize_absolute(&out), out.clone());
+            assert!(!out.contains('\\'));
+            assert!(!out.split('/').any(|p| p == "." || p == ".."));
+            let _ = &mut prefix;
+        }
+
+        #[test]
+        fn str_path_starts_with_boundaries(
+            word_a in word(),
+            word_b in word(),
+        ) {
+            prop_assume!(!word_a.is_empty() && !word_b.is_empty());
+            let prefix = format!("/data/{}", word_a);
+            assert!(str_path_starts_with(&prefix, &prefix));
+            assert!(str_path_starts_with(&format!("{}/{}", prefix, word_b), &prefix));
+            assert!(str_path_starts_with(&format!("{}/{}", prefix, word_b), &format!("{}/", prefix)));
+            assert!(!str_path_starts_with(&format!("{}2/{}", prefix, word_b), &prefix));
+            assert!(!str_path_starts_with(&format!("{}/{}", prefix, word_b), ""));
+            assert!(!str_path_starts_with(&prefix, ""));
+        }
+
+        #[test]
+        fn reorder_positions_mapping(
+            ordered in prop::collection::vec(0..8i32, 0..9),
+            existing in prop::collection::vec(0..8i32, 0..9),
+        ) {
+            let out = reorder_positions(&ordered, &existing);
+            // positions are a dense 0..n range in output order
+            for (pos, (_, p)) in out.iter().enumerate() {
+                assert_eq!(*p, pos as i32);
+            }
+            // output ids are exactly the deduped existing set
+            let existing_set: HashSet<i32> = existing.iter().copied().collect();
+            let out_ids: HashSet<i32> = out.iter().map(|(id, _)| *id).collect();
+            assert_eq!(&out_ids, &existing_set);
+            assert_eq!(out.len(), existing_set.len());
+            // first segment: deduped ordered restricted to existing children (first-occurrence order)
+            let mut first: Vec<i32> = Vec::new();
+            let mut seen: HashSet<i32> = HashSet::new();
+            for id in &ordered {
+                if seen.insert(*id) && existing_set.contains(id) { first.push(*id); }
+            }
+            let out_id_vec: Vec<i32> = out.iter().map(|(id, _)| *id).collect();
+            assert_eq!(&out_id_vec[..first.len()], first.as_slice());
+            // remainder: existing ids not already placed, in existing (deduped) order
+            let mut rest_expected: Vec<i32> = Vec::new();
+            let mut seen2: HashSet<i32> = first.iter().copied().collect();
+            for id in &existing {
+                if seen2.insert(*id) { rest_expected.push(*id); }
+            }
+            assert_eq!(&out_id_vec[first.len()..], rest_expected.as_slice());
+            // idempotent: reordering by the output order changes nothing
+            assert_eq!(reorder_positions(&out_id_vec, &existing), out.clone());
+        }
+
+        #[test]
+        fn related_metrics_invariants(
+            inter in 0..101i64,
+            extra_q in 0..101i64,
+            extra_t in 0..101i64,
+        ) {
+            let (q, t) = (inter + extra_q, inter + extra_t);
+            let (cos, jac, ovl, freq) = related_metrics(inter as f64, q as f64, t as f64);
+            for v in [cos, jac, ovl, freq] {
+                assert!((0.0..=1.0).contains(&v), "metric out of [0,1]: {}", v);
+            }
+            if q > 0 { assert!((freq - inter as f64 / q as f64).abs() < 1e-12); } else { assert_eq!(freq, 0.0); }
+            let min_c = q.min(t);
+            if min_c > 0 { assert!((ovl - inter as f64 / min_c as f64).abs() < 1e-12); }
+            let union = q + t - inter;
+            if union > 0 { assert!((jac - inter as f64 / union as f64).abs() < 1e-12); }
+            if q > 0 && t > 0 { assert!((cos - inter as f64 / ((q * t) as f64).sqrt()).abs() < 1e-12); }
+            // swap q/t: symmetric metrics unchanged
+            let (cos2, jac2, ovl2, _) = related_metrics(inter as f64, t as f64, q as f64);
+            assert!((cos - cos2).abs() < 1e-12 && (jac - jac2).abs() < 1e-12 && (ovl - ovl2).abs() < 1e-12);
+            assert_eq!(related_metrics(0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0));
+            assert_eq!(related_metrics(5.0, 0.0, 5.0).3, 0.0);
+        }
+
+        #[test]
+        fn parse_page_and_limit(
+            page_s in text_from(&['0', '1', '9', '-', ' ', 'a'], 8),
+            limit_s in text_from(&['0', '2', '5', '-', ' ', 'a', '.'], 8),
+            default in 1..200i64,
+            max in 1..200i64,
+        ) {
+            let mut params: HashMap<String, String> = HashMap::new();
+            params.insert("page".to_string(), page_s.clone());
+            params.insert("limit".to_string(), limit_s.clone());
+            let expected_page = page_s.parse::<i64>().ok().filter(|p| *p > 0).unwrap_or(1);
+            assert_eq!(parse_page(&params), expected_page);
+            let expected_limit = limit_s.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or(default).min(max);
+            assert_eq!(parse_limit(&params, default, max), expected_limit);
+            assert_eq!(parse_page(&HashMap::new()), 1);
+            assert_eq!(parse_limit(&HashMap::new(), default, max), default.min(max));
+        }
+
+        #[test]
+        fn payload_helpers_and_final_rating(
+            strs in prop::collection::vec(word(), 0..5),
+            nums in prop::collection::vec(-1000..1000i64, 0..5),
+            rating_idx in 0..6usize,
+            post_idx in 0..6usize,
+        ) {
+            let ratings = ["safe", "S", "questionable", "e", "bogus", ""];
+            let req = ratings[rating_idx];
+            let post = ratings[post_idx];
+            let got = final_rating(Some(req), post);
+            assert!(["safe", "questionable", "explicit"].contains(&got.as_str()));
+            let expected = crate::search::normalize_rating(req)
+                .or_else(|| crate::search::normalize_rating(post))
+                .unwrap_or("safe");
+            assert_eq!(got, expected);
+            // payload_str_list: present array -> string elements only; else None
+            let mixed = json!([strs.first().cloned().unwrap_or_default(), 42, true, null]);
+            let with_strs: Vec<Value> = strs.iter().map(|s| json!(s)).collect();
+            if !strs.is_empty() {
+                assert_eq!(payload_str_list(&json!({"k": with_strs}), "k"), Some(strs.clone()));
+            }
+            assert_eq!(payload_str_list(&mixed, "k"), None);
+            assert_eq!(payload_str_list(&json!({"k": mixed}), "k"), Some(vec![mixed[0].as_str().unwrap().to_string()]));
+            assert_eq!(payload_str_list(&json!({"k": "notarray"}), "k"), None);
+            // payload_int_list: integer elements cast to i32, others dropped
+            let arr: Vec<Value> = nums.iter().map(|n| json!(n)).chain([json!("s"), json!(1.5), json!(true)]).collect();
+            assert_eq!(payload_int_list(&json!({"k": arr}), "k"), nums.iter().map(|n| *n as i32).collect::<Vec<_>>());
+            assert!(payload_int_list(&json!({}), "k").is_empty());
+            // payload_bool / payload_str
+            assert!(payload_bool(&json!({"k": true}), "k"));
+            assert!(!payload_bool(&json!({"k": "true"}), "k"));
+            assert!(!payload_bool(&json!({}), "k"));
+            assert_eq!(payload_str(&json!({"k": "v"}), "k"), Some("v"));
+            assert_eq!(payload_str(&json!({"k": 1}), "k"), None);
+        }
+
+        #[test]
+        fn ext_suffix_rules(
+            stem in word(),
+            ext in text_from(&['p', 'n', 'g', '1', '-', '_', 'é'], 10),
+            has_path in any::<bool>(),
+        ) {
+            let with_ext = format!("{}.{}", stem, ext);
+            let target = if has_path { format!("a/b/{}", with_ext) } else { with_ext.clone() };
+            let expected = if !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                format!(".{}", ext.to_lowercase())
+            } else {
+                ".bin".to_string()
+            };
+            assert_eq!(ext_suffix(&target), expected.clone());
+            assert!(expected.starts_with('.') && !expected.contains('/'));
+            assert_eq!(ext_suffix("https://x/y"), ".bin");
+            assert_eq!(ext_suffix("a/b/pic.PNG"), ".png");
+            assert_eq!(ext_suffix("noext"), ".bin");
+        }
+
+        #[test]
+        fn distinct_stub_routes_register_without_conflict(count in 0..24usize) {
+            use axum::routing::get;
+            let mut router: axum::Router<Arc<AppState>> = axum::Router::new();
+            for i in 0..count {
+                router = router.route(&format!("/stub{}.json", i), get(danbooru_empty_stub));
+            }
+            // Reaching here means axum accepted distinct paths; also verify generated
+            // paths are indeed distinct strings.
+            let paths: HashSet<String> = (0..count).map(|i| format!("/stub{}.json", i)).collect();
+            assert_eq!(paths.len(), count);
+            let _ = router;
+        }
+    }
+}

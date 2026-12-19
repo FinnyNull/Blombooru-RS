@@ -1183,6 +1183,8 @@ pub async fn update_from_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Datelike, NaiveDate, TimeZone};
+    use proptest::prelude::*;
 
     #[test]
     fn explicit_date_formats() {
@@ -1379,5 +1381,584 @@ mod tests {
             .await
             .expect("gif xmp date");
         assert_eq!(dt2.to_rfc3339(), "2022-03-04T05:06:07+00:00");
+    }
+
+    // --- proptest: explicit vs candidate/container date parsing ---
+
+    fn prop_expected_utc(
+        y: i32,
+        mo: u32,
+        d: u32,
+        h: u32,
+        mi: u32,
+        se: u32,
+        offset_minutes: i64,
+    ) -> DateTime<Utc> {
+        let naive = NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, se)
+            .unwrap()
+            - chrono::Duration::minutes(offset_minutes);
+        Utc.from_utc_datetime(&naive)
+    }
+
+    fn prop_format_offset(total_minutes: i32, colon: bool) -> String {
+        let sign = if total_minutes < 0 { '-' } else { '+' };
+        let abs = total_minutes.abs();
+        if colon {
+            format!("{}{:02}:{:02}", sign, abs / 60, abs % 60)
+        } else {
+            format!("{}{:02}{:02}", sign, abs / 60, abs % 60)
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_explicit_formats_round_trip(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            variant in 0u8..9,
+        ) {
+            let (s, exp) = match variant {
+                0 => (
+                    format!("{:04}-{:02}-{:02}", y, mo, d),
+                    (y, mo, d, 0, 0, 0),
+                ),
+                1 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}", y, mo, d, h, mi),
+                    (y, mo, d, h, mi, 0),
+                ),
+                2 => (
+                    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                3 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                4 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                5 => (format!("{:04}{:02}{:02}", y, mo, d), (y, mo, d, 0, 0, 0)),
+                6 => (
+                    format!("{:04}{:02}{:02}T{:02}{:02}{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                7 => (format!("{:02}/{:02}/{:04}", mo, d, y), (y, mo, d, 0, 0, 0)),
+                _ => (
+                    format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+            };
+            let (ey, emo, ed, eh, emi, ese) = exp;
+            let expected = prop_expected_utc(ey, emo, ed, eh, emi, ese, 0);
+            prop_assert_eq!(parse_explicit_date(&s), Some(expected), "input={:?}", s);
+        }
+
+        #[test]
+        fn prop_explicit_and_container_offset_conversion(
+            y in 1971i32..2025,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            off_minutes in -720i32..721,
+            colon in any::<bool>(),
+        ) {
+            let s = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}",
+                y, mo, d, h, mi, se,
+                prop_format_offset(off_minutes, colon)
+            );
+            let expected = prop_expected_utc(y, mo, d, h, mi, se, off_minutes as i64);
+            prop_assert_eq!(parse_explicit_date(&s), Some(expected), "input={:?}", s);
+            prop_assert_eq!(parse_container_date(&s), Some(expected), "input={:?}", s);
+        }
+
+        #[test]
+        fn prop_epoch_second_and_millis_strings(
+            // 2001..2023: safely inside candidate bounds (not future).
+            secs in 1_000_000_000i64..1_700_000_000,
+            millis in any::<bool>(),
+        ) {
+            let s = if millis {
+                format!("{}", secs * 1000)
+            } else {
+                format!("{}", secs)
+            };
+            let dt = parse_explicit_date(&s).expect("explicit epoch");
+            prop_assert_eq!(dt.timestamp(), secs, "input={}", s);
+            let cd = parse_container_date(&s).expect("container epoch in bounds");
+            prop_assert_eq!(cd.timestamp(), secs, "input={}", s);
+        }
+
+        #[test]
+        fn prop_eight_and_fourteen_digit_dates(
+            y in 1971i32..2025,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            fourteen in any::<bool>(),
+        ) {
+            let (s, expected) = if fourteen {
+                (
+                    format!("{:04}{:02}{:02}{:02}{:02}{:02}", y, mo, d, h, mi, se),
+                    prop_expected_utc(y, mo, d, h, mi, se, 0),
+                )
+            } else {
+                (
+                    format!("{:04}{:02}{:02}", y, mo, d),
+                    prop_expected_utc(y, mo, d, 0, 0, 0, 0),
+                )
+            };
+            prop_assert_eq!(parse_explicit_date(&s), Some(expected), "input={}", s);
+            prop_assert_eq!(parse_container_date(&s), Some(expected), "input={}", s);
+        }
+
+        #[test]
+        fn prop_explicit_bounds_vs_container_bounds(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..4,
+            fractional in any::<bool>(),
+        ) {
+            let now_year = Utc::now().year();
+            let (year, expect_container) = match kind {
+                0 => (1800 + (y - 1800) % 170, false),
+                1 => (1970 + (y - 1800) % 55, true),
+                2 => (now_year + 1 + (y - 1800) % 10, false),
+                _ => (2090, false),
+            };
+            let day = if year == 1970 && mo == 1 && d == 1 && h == 0 && mi == 0 && se == 0 {
+                2
+            } else {
+                d
+            };
+            let frac = if fractional { ".000000" } else { "" };
+            let s = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}Z",
+                year, mo, day, h, mi, se, frac
+            );
+            let expected = prop_expected_utc(year, mo, day, h, mi, se, 0);
+            prop_assert_eq!(parse_explicit_date(&s), Some(expected), "input={}", s);
+            let cont = parse_container_date(&s);
+            if expect_container {
+                prop_assert_eq!(cont, Some(expected), "input={}", s);
+            } else {
+                prop_assert_eq!(cont, None, "input={}", s);
+            }
+        }
+
+        #[test]
+        fn prop_epoch_zero_1904_and_zero_dates_explicit_only(choice in 0u8..5) {
+            let s = [
+                "1970-01-01",
+                "1970-01-01T00:00:00Z",
+                "1970-01-01 00:00:00",
+                "1904-01-01",
+                "1904-01-01T00:00:00Z",
+            ][choice as usize];
+            prop_assert!(parse_explicit_date(s).is_some(), "{:?}", s);
+            prop_assert_eq!(parse_container_date(s), None, "{:?}", s);
+            // The all-zero epoch string is a zero date: rejected by both.
+            prop_assert_eq!(parse_explicit_date("0000000000"), None);
+        }
+
+        #[test]
+        fn prop_invalid_and_zero_components_rejected_both_parsers(
+            y in 1000i32..10000,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..8,
+        ) {
+            let s = match kind {
+                0 => format!("{:04}-00-{:02}", y, d),
+                1 => format!("{:04}-13-{:02}", y, d),
+                2 => format!("{:04}-{:02}-00", y, mo),
+                3 => format!("{:04}-{:02}-32", y, mo),
+                4 => format!("{:04}-{:02}-{:02}T24:{:02}:{:02}", y, mo, d, mi, se),
+                5 => format!("{:04}-{:02}-{:02}T{:02}:60:{:02}", y, mo, d, h, se),
+                6 => "0000-00-00 00:00:00".to_string(),
+                _ => format!("{:04}", y),
+            };
+            prop_assert_eq!(parse_explicit_date(&s), None, "input={:?}", s);
+            prop_assert_eq!(parse_container_date(&s), None, "input={:?}", s);
+        }
+
+        #[test]
+        fn prop_arbitrary_strings_container_equals_candidate(
+            s in prop::collection::vec(any::<char>(), 0..40)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let cont = parse_container_date(&s);
+            prop_assert_eq!(cont, crate::uploads::parse_candidate_ts(&s), "input={:?}", s);
+            if let Some(dt) = cont {
+                prop_assert_eq!(parse_explicit_date(&s), Some(dt), "input={:?}", s);
+            }
+        }
+
+        #[test]
+        fn prop_falsy_and_whitespace_date_strings(
+            pad in prop::collection::vec(
+                prop::sample::select(vec![' ', '\t', '\n', '\r']),
+                0..16,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            falsy in prop::sample::select(vec!["0", "false", "null", "False", "None", ""]),
+        ) {
+            prop_assert_eq!(parse_explicit_date(&pad), None, "input={:?}", pad);
+            prop_assert_eq!(parse_container_date(&pad), None, "input={:?}", pad);
+            prop_assert_eq!(parse_explicit_date(falsy), None, "input={:?}", falsy);
+            prop_assert_eq!(parse_container_date(falsy), None, "input={:?}", falsy);
+        }
+
+        #[test]
+        fn prop_padded_explicit_date_parses_like_unpadded(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            lead in 0usize..4,
+            trail in 0usize..4,
+        ) {
+            let bare = format!("{:04}-{:02}-{:02} 12:30:45", y, mo, d);
+            let padded = format!("{}{}{}", " ".repeat(lead), bare, " ".repeat(trail));
+            prop_assert_eq!(
+                parse_explicit_date(&padded),
+                Some(prop_expected_utc(y, mo, d, 12, 30, 45, 0))
+            );
+        }
+    }
+
+    // --- proptest: embedded TIFF dates (offsets, digitized, bounds) ---
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_embedded_tiff_offsets_digitized_and_bounds(
+            seed in any::<u64>(),
+            mode in 0u8..5,
+        ) {
+            // Derive a bounded in-range base instant + offsets/deltas
+            // deterministically from the seed (keeps the tuple small).
+            let mut n = seed;
+            let mut next = |range: u64| -> u64 {
+                let v = n % range;
+                n /= range;
+                v
+            };
+            let y = 1971 + next(54) as i32;
+            let mo = 1 + next(12) as u32;
+            let d = 1 + next(28) as u32;
+            let h = next(24) as u32;
+            let mi = next(60) as u32;
+            let se = next(60) as u32;
+            let off1 = next(1441) as i32 - 720;
+            let off2 = next(1441) as i32 - 720;
+            let off3 = next(1441) as i32 - 720;
+            let dh1 = next(193) as i64 - 96;
+            let dh2 = next(193) as i64 - 96;
+            let colon1 = next(2) == 0;
+            let colon2 = next(2) == 0;
+            let colon3 = next(2) == 0;
+            let base = NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, se)
+                .unwrap();
+            let dt_a = base;
+            let dt_b = base + chrono::Duration::hours(dh1);
+            let dt_c = base + chrono::Duration::hours(dh2);
+            let fmt_exif = |ndt: chrono::NaiveDateTime| -> String {
+                ndt.format("%Y:%m:%d %H:%M:%S").to_string()
+            };
+            let shifted = |ndt: chrono::NaiveDateTime, off: i32| -> chrono::NaiveDateTime {
+                ndt - chrono::Duration::minutes(off as i64)
+            };
+            let malformed = ["+99:00", "+15:00", "UTC", "", "02:00", "+14:01"];
+            let (entries_owned, expected_naive): (Vec<(u16, u16, String)>, chrono::NaiveDateTime) =
+                match mode {
+                    0 => (
+                        vec![
+                            (0x9003, 2, format!("{}\0", fmt_exif(dt_a))),
+                            (0x9011, 2, format!("{}\0", prop_format_offset(off1, colon1))),
+                        ],
+                        shifted(dt_a, off1),
+                    ),
+                    1 => (
+                        vec![
+                            (0x9004, 2, format!("{}\0", fmt_exif(dt_b))),
+                            (0x9012, 2, format!("{}\0", prop_format_offset(off2, colon2))),
+                        ],
+                        shifted(dt_b, off2),
+                    ),
+                    2 => {
+                        let cands = [
+                            shifted(dt_a, off1),
+                            shifted(dt_b, off2),
+                            shifted(dt_c, off3),
+                        ];
+                        (
+                            vec![
+                                (0x9003, 2, format!("{}\0", fmt_exif(dt_a))),
+                                (0x9011, 2, format!("{}\0", prop_format_offset(off1, colon1))),
+                                (0x9004, 2, format!("{}\0", fmt_exif(dt_b))),
+                                (0x9012, 2, format!("{}\0", prop_format_offset(off2, colon2))),
+                                (0x0132, 2, format!("{}\0", fmt_exif(dt_c))),
+                                (0x9010, 2, format!("{}\0", prop_format_offset(off3, colon3))),
+                            ],
+                            *cands.iter().min().unwrap(),
+                        )
+                    }
+                    3 => {
+                        let bad = malformed[(seed % malformed.len() as u64) as usize];
+                        (
+                            vec![
+                                (0x9003, 2, format!("{}\0", fmt_exif(dt_a))),
+                                (0x9011, 2, format!("{}\0", bad)),
+                            ],
+                            dt_a,
+                        )
+                    }
+                    _ => (
+                        vec![
+                            (0x9003, 2, "1890:01:15 00:00:00\0".to_string()),
+                            (0x9004, 2, format!("{}\0", fmt_exif(dt_b))),
+                            (0x9012, 2, format!("{}\0", prop_format_offset(off2, colon2))),
+                        ],
+                        shifted(dt_b, off2),
+                    ),
+                };
+            let entries: Vec<(u16, u16, &[u8])> = entries_owned
+                .iter()
+                .map(|(t, ty, s)| (*t, *ty, s.as_bytes()))
+                .collect();
+            let tiff = make_tiff_le(&entries);
+            let path = tmp_bytes(&format!("propembtiff-{}.tiff", seed % 100_000), &tiff);
+            let got = extract_image_embedded_date(&path);
+            prop_assert_eq!(got, Some(Utc.from_utc_datetime(&expected_naive)), "mode={} seed={}", mode, seed);
+        }
+
+        #[test]
+        fn prop_embedded_container_dates_earliest_wins(
+            seed in any::<u64>(),
+            container in 0u8..6,
+        ) {
+            let mut n = seed;
+            let mut next = |range: u64| -> u64 {
+                let v = n % range;
+                n /= range;
+                v
+            };
+            let y = 1971 + next(54) as i32;
+            let mo = 1 + next(12) as u32;
+            let d = 1 + next(28) as u32;
+            let h = next(24) as u32;
+            let mi = next(60) as u32;
+            let se = next(60) as u32;
+            let off = next(1441) as i32 - 720;
+            let dh1 = next(193) as i64 - 96;
+            let dh2 = next(193) as i64 - 96;
+            let use_offset = next(2) == 1;
+            let base = NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, se)
+                .unwrap();
+            let cands_local = [base, base + chrono::Duration::hours(dh1), base + chrono::Duration::hours(dh2)];
+            let iso = |ndt: chrono::NaiveDateTime| -> String {
+                if use_offset {
+                    format!("{}{}", ndt.format("%Y-%m-%dT%H:%M:%S"), prop_format_offset(off, true))
+                } else {
+                    format!("{}Z", ndt.format("%Y-%m-%dT%H:%M:%S"))
+                }
+            };
+            let shift = if use_offset { off as i64 } else { 0 };
+            let expected_naive = cands_local
+                .iter()
+                .map(|ndt| *ndt - chrono::Duration::minutes(shift))
+                .min()
+                .unwrap();
+            let xml = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" photoshop:DateCreated="{}" xmp:CreateDate="{}" xmp:ModifyDate="{}"/></rdf:RDF></x:xmpmeta>"#,
+                iso(cands_local[0]),
+                iso(cands_local[1]),
+                iso(cands_local[2])
+            );
+            fn chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(ctype);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            let (bytes, ext, expected): (Vec<u8>, &str, chrono::NaiveDateTime) = match container {
+                0 => {
+                    // JPEG APP1 XMP.
+                    let mut seg: Vec<u8> = Vec::new();
+                    seg.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                    seg.extend_from_slice(xml.as_bytes());
+                    let mut b: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1];
+                    b.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+                    b.extend_from_slice(&seg);
+                    b.extend_from_slice(&[0xFF, 0xD9]);
+                    (b, "jpg", expected_naive)
+                }
+                1 => {
+                    // JPEG XL xml box.
+                    let mut b: Vec<u8> = Vec::new();
+                    b.extend_from_slice(&12u32.to_be_bytes());
+                    b.extend_from_slice(b"JXL ");
+                    b.extend_from_slice(b"\x0d\x0a\x87\x0a");
+                    b.extend_from_slice(&((xml.len() + 8) as u32).to_be_bytes());
+                    b.extend_from_slice(b"xml ");
+                    b.extend_from_slice(xml.as_bytes());
+                    (b, "jxl", expected_naive)
+                }
+                2 => {
+                    // GIF XMP application extension in thirds.
+                    let xb = xml.as_bytes();
+                    let third = xb.len() / 3;
+                    let mut b: Vec<u8> = Vec::new();
+                    b.extend_from_slice(b"GIF89a");
+                    b.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+                    b.extend_from_slice(&[0x21, 0xFF, 11]);
+                    b.extend_from_slice(b"XMP Data");
+                    b.extend_from_slice(b"XMP");
+                    for part in [&xb[..third], &xb[third..2 * third], &xb[2 * third..]] {
+                        b.push(part.len() as u8);
+                        b.extend_from_slice(part);
+                    }
+                    b.push(0);
+                    b.push(0x3B);
+                    (b, "gif", expected_naive)
+                }
+                3 => {
+                    // PNG iTXt/tEXt-style XML:com.adobe.xmp text chunk.
+                    let mut data: Vec<u8> = b"XML:com.adobe.xmp\0".to_vec();
+                    data.extend_from_slice(xml.as_bytes());
+                    let mut b: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+                    chunk(&mut b, b"tEXt", &data);
+                    chunk(&mut b, b"IEND", &[]);
+                    (b, "png", expected_naive)
+                }
+                4 => {
+                    // PNG eXIf TIFF (EXIF colon format, earliest = first).
+                    let date_str = cands_local[0].format("%Y:%m:%d %H:%M:%S").to_string();
+                    let tiff = make_tiff_le(&[(0x9003, 2, format!("{}\0", date_str).as_bytes())]);
+                    let mut b: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+                    chunk(&mut b, b"eXIf", &tiff);
+                    chunk(&mut b, b"IEND", &[]);
+                    (b, "png", cands_local[0])
+                }
+                _ => {
+                    // WebP XMP chunk.
+                    let mut body: Vec<u8> = Vec::new();
+                    body.extend_from_slice(b"XMP ");
+                    body.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+                    body.extend_from_slice(xml.as_bytes());
+                    if xml.len() % 2 == 1 {
+                        body.push(0);
+                    }
+                    let mut b: Vec<u8> = Vec::new();
+                    b.extend_from_slice(b"RIFF");
+                    b.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+                    b.extend_from_slice(b"WEBP");
+                    b.extend_from_slice(&body);
+                    (b, "webp", expected_naive)
+                }
+            };
+            let path = tmp_bytes(
+                &format!("propemb-{}.{}", seed % 100_000, ext),
+                &bytes,
+            );
+            let got = extract_image_embedded_date(&path);
+            prop_assert_eq!(
+                got,
+                Some(Utc.from_utc_datetime(&expected)),
+                "container={} seed={}",
+                container,
+                seed
+            );
+        }
+
+        #[test]
+        fn prop_embedded_extraction_never_panics_on_arbitrary_or_truncated(
+            seed in any::<u64>(),
+            template in 0u8..5,
+            cut_seed in 0usize..600,
+        ) {
+            let bytes: Vec<u8> = if template == 4 {
+                // Fully arbitrary bytes.
+                (0..(cut_seed % 256)).map(|i| ((seed >> (i % 61)) & 0xFF) as u8).collect()
+            } else {
+                let tiff = make_tiff_le(&[(0x9003, 2, b"2024:05:18 10:14:22\0")]);
+                let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="2020-01-01T10:00:00Z"/></rdf:RDF></x:xmpmeta>"#;
+                let full: Vec<u8> = match template {
+                    0 => tiff,
+                    1 => {
+                        let mut b: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+                        b.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+                        b.extend_from_slice(b"eXIf");
+                        b.extend_from_slice(&tiff);
+                        b.extend_from_slice(&[0, 0, 0, 0]);
+                        b
+                    }
+                    2 => {
+                        let mut seg: Vec<u8> = Vec::new();
+                        seg.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                        seg.extend_from_slice(xml.as_bytes());
+                        let mut b: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1];
+                        b.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+                        b.extend_from_slice(&seg);
+                        b.extend_from_slice(&[0xFF, 0xD9]);
+                        b
+                    }
+                    _ => {
+                        let mut b: Vec<u8> = Vec::new();
+                        b.extend_from_slice(b"GIF89a");
+                        b.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+                        b.extend_from_slice(&[0x21, 0xFF, 11]);
+                        b.extend_from_slice(b"XMP Data");
+                        b.extend_from_slice(b"XMP");
+                        let half = xml.len() / 2;
+                        b.push(half as u8);
+                        b.extend_from_slice(&xml.as_bytes()[..half]);
+                        b.push((xml.len() - half) as u8);
+                        b.extend_from_slice(&xml.as_bytes()[half..]);
+                        b.push(0);
+                        b.push(0x3B);
+                        b
+                    }
+                };
+                let cut = cut_seed % (full.len() + 1);
+                full[..cut].to_vec()
+            };
+            let path = tmp_bytes(
+                &format!("propembmal-{}.bin", seed % 100_000),
+                &bytes,
+            );
+            let first = extract_image_embedded_date(&path);
+            let second = extract_image_embedded_date(&path);
+            prop_assert_eq!(first, second);
+            if let Some(dt) = first {
+                // Embedded (automatic) dates are always candidate-bounded.
+                prop_assert!(dt.year() >= 1970, "dt={:?}", dt);
+                prop_assert!(dt <= Utc::now() + chrono::Duration::hours(24));
+            }
+        }
     }
 }

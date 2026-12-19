@@ -3045,7 +3045,9 @@ fn render_inline_range(
                         }
                         if last == ')' {
                             let segment: String = chars[i..url_end].iter().collect();
-                            if segment.matches('(').count() >= segment.matches(')').count() {
+                            // Trim only an unbalanced wrapping `)`; keep balanced
+                            // parentheses that belong to the URL itself.
+                            if segment.matches(')').count() > segment.matches('(').count() {
                                 url_end -= 1;
                                 continue;
                             }
@@ -4177,5 +4179,491 @@ mod tests {
         assert!(html.contains("<div class=\"bg p-2.5 border border-info\">"));
         assert!(html.contains("text-info"));
         assert!(render_syntax_guide_content("   ").is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property tests (historical bug fixes as invariants; bounded strategies)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const MD_ALPHABET: &[char] = &[
+        'a', 'b', 'c', 'e', 'h', 'i', 'p', 'r', 's', 't', 'x', ' ', '\n', '\t', '<', '>', '&', '"',
+        '\'', '[', ']', '(', ')', '*', '_', '~', '`', '#', '|', '-', '!', ':', '/', '.', ',', '\\',
+        '\u{0}', 'é', 'ü', '中', '🚀',
+    ];
+    const WORD_ALPHABET: &[char] = &[
+        'a', 'b', 'c', 'x', 'y', 'z', 'A', 'B', '0', '1', '9', '_', 'é', 'ü', '中',
+    ];
+    const PLAIN_ALPHABET: &[char] = &[
+        'a', 'b', 'c', 'x', 'y', 'z', 'A', 'B', '0', '1', ' ', 'é', 'ü', '中', '🚀',
+    ];
+    const NAME_ALPHABET: &[char] = &[
+        'a', 'b', 'C', 'D', 'x', 'Y', '0', '1', '_', ' ', 'é', 'Ü', '\t',
+    ];
+
+    fn text_from(alphabet: &'static [char], max: u32) -> impl Strategy<Value = String> {
+        prop::collection::vec(0..alphabet.len(), 0..=max as usize)
+            .prop_map(move |idx| idx.into_iter().map(|i| alphabet[i]).collect())
+    }
+
+    fn word() -> impl Strategy<Value = String> {
+        text_from(WORD_ALPHABET, 8)
+    }
+
+    fn rule(id: i32, targets: Vec<i32>, patterns: Vec<String>, implied: Vec<i32>) -> RuleLite {
+        RuleLite {
+            id,
+            target_ids: targets,
+            patterns,
+            implied_ids: implied,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn markdown_never_panics_and_no_raw_script(s in text_from(MD_ALPHABET, 96)) {
+            let html = render_description_markdown(&s);
+            let _ = render_inline(&s);
+            let _ = render_syntax_guide_content(&s);
+            let _ = contains_dtext_markers(&s);
+            if contains_dtext_markers(&s) {
+                let converted = crate::sidecar_parsers::dtext_to_plain(&s);
+                let _ = render_description_markdown(&converted);
+            }
+            assert!(!html.to_lowercase().contains("<script"));
+        }
+
+        #[test]
+        fn escape_html_and_sanitize_url_invariants(
+            s in text_from(MD_ALPHABET, 48),
+            u in text_from(MD_ALPHABET, 32),
+        ) {
+            let esc = escape_html(&s);
+            assert!(!esc.contains('<') && !esc.contains('>') && !esc.contains('"'));
+            // Every '&' left after removing known entities must be none.
+            let stripped = esc
+                .replace("&amp;", "")
+                .replace("&lt;", "")
+                .replace("&gt;", "")
+                .replace("&quot;", "");
+            assert!(!stripped.contains('&'), "bare & in escaped {:?}", esc);
+
+            let once = sanitize_url(&u);
+            assert_eq!(sanitize_url(&once), once.clone());
+            if once != "#" {
+                assert!(!once.chars().any(|c| c.is_control()));
+                // If a scheme is present (before any /,?,#), it is allowed.
+                let scheme_end = once.char_indices().find_map(|(i, c)| {
+                    if c == ':' { Some(i) } else { None }
+                });
+                // Recompute properly: find first of :/?#
+                let mut found = None;
+                for (i, c) in once.char_indices() {
+                    if c == ':' { found = Some(i); break; }
+                    if c == '/' || c == '?' || c == '#' { break; }
+                }
+                let _ = scheme_end;
+                if let Some(idx) = found {
+                    let scheme = once[..idx].to_lowercase();
+                    assert!(["http", "https", "mailto"].contains(&scheme.as_str()));
+                }
+            }
+        }
+
+        #[test]
+        fn link_html_sanitizes_scheme_and_escapes_attribute(
+            scheme_idx in 0..9usize,
+            rest in text_from(WORD_ALPHABET, 10),
+            quote_idx in 0..3usize,
+        ) {
+            let schemes = ["javascript", "JaVaScRiPt", "data", "vbscript", "http", "https", "mailto", "ftp", ""];
+            let scheme = schemes[scheme_idx];
+            let tail = if quote_idx == 0 { rest.to_string() } else if quote_idx == 1 { format!("{}\"><script>", rest) } else { format!("{} x=\"y", rest) };
+            let url = if scheme.is_empty() { tail.clone() } else { format!("{}:{}", scheme, tail) };
+            let html = link_html(&url, "inner");
+            let href_start = html.find("href=\"").unwrap() + 6;
+            let href_end = html[href_start..].find('"').unwrap() + href_start;
+            let href = &html[href_start..href_end];
+            assert!(!href.contains('<') && !href.contains('>'));
+            let scheme_l = scheme.to_lowercase();
+            if !scheme.is_empty() && !["http", "https", "mailto"].contains(&scheme_l.as_str()) {
+                assert_eq!(href, "#");
+            } else if !url.chars().any(|c| c.is_control()) {
+                assert_eq!(href, escape_html(url.trim()));
+            }
+            assert!(!html.to_lowercase().contains("href=\"javascript:"));
+            assert!(!html.to_lowercase().contains("<script"));
+        }
+
+        #[test]
+        fn plain_text_passthrough_and_text_escaping(s in text_from(PLAIN_ALPHABET, 40)) {
+            assert_eq!(render_inline(&s), s.clone());
+        }
+
+        #[test]
+        fn text_escaping_of_angle_amp(s in text_from(&['a', 'b', ' ', '<', '>', '&', 'é'], 40)) {
+            let expected: String = s.chars().flat_map(|c| match c {
+                '&' => "&amp;".to_string().chars().collect::<Vec<_>>(),
+                '<' => "&lt;".to_string().chars().collect::<Vec<_>>(),
+                '>' => "&gt;".to_string().chars().collect::<Vec<_>>(),
+                _ => vec![c],
+            }).collect();
+            assert_eq!(render_inline(&s), expected);
+        }
+
+        #[test]
+        fn placeholder_offsets_shift_numbers_only(
+            nums in prop::collection::vec(0..10000u32, 1..6),
+            offset in 0..101usize,
+            frag in text_from(&['$', '1', '9', 'a', ' ', '=', 'é'], 40),
+        ) {
+            assert_eq!(offset_placeholders(&frag, 0), frag.clone());
+            assert_eq!(offset_placeholders("unchanged", offset), "unchanged");
+            let built = nums.iter().map(|n| format!("${}", n)).collect::<Vec<_>>().join(" AND ");
+            let expected = nums.iter().map(|n| format!("${}", n + offset as u32)).collect::<Vec<_>>().join(" AND ");
+            assert_eq!(offset_placeholders(&built, offset), expected);
+        }
+
+        #[test]
+        fn implication_payload_cleaning(
+            raw in prop::collection::vec(text_from(NAME_ALPHABET, 12), 0..7),
+            nums in prop::collection::vec(0..100i64, 1..4),
+        ) {
+            let expected: HashSet<String> = raw.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+            let v = json!({"target_tags": raw, "target_tag_patterns": raw, "implied_tags": raw});
+            let p = parse_implication_payload(&v).unwrap();
+            assert_eq!(&p.target_tags, &expected);
+            assert_eq!(&p.target_tag_patterns, &expected);
+            assert_eq!(&p.implied_tags, &expected);
+            for item in &p.target_tags {
+                assert!(!item.is_empty());
+                assert_eq!(item.trim().to_lowercase(), item.clone());
+            }
+            // Same cleaned name in target and implied is preserved in both (no cross-removal).
+            assert_eq!(&p.target_tags, &p.implied_tags);
+            let bad = json!({"implied_tags": nums});
+            assert!(parse_implication_payload(&bad).is_err());
+            assert!(parse_implication_payload(&json!({"target_tags": {"not": "array"}})).is_err());
+            assert!(parse_implication_payload(&json!({})).unwrap().implied_tags.is_empty());
+        }
+
+        #[test]
+        fn trigger_groups_cartesian_and_collapsed(
+            foo_n in 1..7usize,
+            bar_n in 1..7usize,
+            base_present in any::<bool>(),
+        ) {
+            let foos: Vec<String> = (0..foo_n).map(|i| format!("foo_{}", i)).collect();
+            let bars: Vec<String> = (0..bar_n).map(|i| format!("bar_{}", i)).collect();
+            let mut active: HashSet<String> = foos.iter().chain(&bars).cloned().collect();
+            active.insert("zzz".to_string());
+            let mut base: Vec<String> = Vec::new();
+            if base_present {
+                base.push("base".to_string());
+                active.insert("base".to_string());
+            }
+            let groups = build_rule_trigger_groups(&base, &["foo_*".to_string(), "bar_*".to_string()], &active);
+            let total = foo_n * bar_n;
+            if total <= 16 {
+                assert_eq!(groups.len(), total);
+                for g in &groups {
+                    let mut sorted = g.clone();
+                    sorted.sort();
+                    assert_eq!(g, &sorted);
+                    let dedup: HashSet<_> = g.iter().collect();
+                    assert_eq!(dedup.len(), g.len());
+                    if base_present { assert!(g.contains(&"base".to_string())); }
+                    assert_eq!(g.iter().filter(|n| n.starts_with("foo_")).count(), 1);
+                    assert_eq!(g.iter().filter(|n| n.starts_with("bar_")).count(), 1);
+                }
+                let uniq: HashSet<_> = groups.iter().collect();
+                assert_eq!(uniq.len(), groups.len());
+            } else {
+                assert_eq!(groups.len(), 1);
+                let mut expected: Vec<String> = base.clone();
+                expected.extend(foos.iter().cloned());
+                expected.extend(bars.iter().cloned());
+                expected.sort();
+                expected.dedup();
+                assert_eq!(&groups[0], &expected);
+            }
+            assert!(build_rule_trigger_groups(&base, &["nope_*".to_string()], &active).is_empty());
+            let no_pat = build_rule_trigger_groups(&["b".to_string(), "a".to_string(), "b".to_string()], &[], &active);
+            assert_eq!(no_pat, vec![vec!["a".to_string(), "b".to_string()]]);
+        }
+
+        #[test]
+        fn expansion_chain_cycle_and_depth(
+            n in 2..8i32,
+            cycle in any::<bool>(),
+            depth in 0..12usize,
+        ) {
+            let names: HashMap<i32, String> = (1..=n).map(|i| (i, format!("t{}", i))).collect();
+            let mut rules: Vec<RuleLite> = (1..n).map(|i| rule(i, vec![i], vec![], vec![i + 1])).collect();
+            if cycle {
+                rules.push(rule(99, vec![n], vec![], vec![1]));
+            }
+            let init: HashSet<String> = ["t1".to_string()].into_iter().collect();
+            let (implied, by) = expand_pure(&init, None, &rules, &names, depth);
+            let upto = std::cmp::min(depth as i32, n - 1);
+            let expected: Vec<String> = (2..=1 + upto).map(|i| format!("t{}", i)).collect();
+            assert_eq!(&implied, &expected);
+            assert!(!implied.contains(&"t1".to_string()));
+            for (idx, name) in expected.iter().enumerate() {
+                let prev = format!("t{}", idx + 1);
+                let groups = by.get(name).expect("attribution");
+                assert!(groups.contains(&vec![prev]));
+            }
+            // depth 0 => nothing, regardless of cycle
+            let (none, _) = expand_pure(&init, None, &rules, &names, 0);
+            assert!(none.is_empty());
+        }
+
+        #[test]
+        fn expansion_arbitrary_graph_invariants(
+            edges in prop::collection::vec((0..5i32, 0..5i32), 0..9),
+            init_idx in prop::collection::vec(0..5i32, 0..4),
+        ) {
+            let names: HashMap<i32, String> = (1..=5).map(|i| (i, format!("t{}", i))).collect();
+            let rules: Vec<RuleLite> = edges.iter().enumerate().map(|(k, (t, i))| {
+                rule(k as i32 + 1, vec![t + 1], vec![], vec![i + 1])
+            }).collect();
+            let init: HashSet<String> = init_idx.iter().map(|i| format!("t{}", i + 1)).collect();
+            let (implied, by) = expand_pure(&init, None, &rules, &names, 10);
+            let mut sorted = implied.clone();
+            sorted.sort();
+            assert_eq!(&implied, &sorted);
+            let dedup: HashSet<_> = implied.iter().collect();
+            assert_eq!(dedup.len(), implied.len());
+            for name in &implied {
+                assert!(!init.contains(&name.to_lowercase()));
+                assert!(names.values().any(|v| v == name));
+            }
+            let allowed: HashSet<String> = init.union(&implied.iter().cloned().collect::<HashSet<_>>()).cloned().collect();
+            for (key, groups) in &by {
+                assert!(implied.contains(key));
+                for g in groups {
+                    assert!(!g.is_empty());
+                    let mut sg = g.clone(); sg.sort();
+                    assert_eq!(g, &sg);
+                    let gd: HashSet<_> = g.iter().collect();
+                    assert_eq!(gd.len(), g.len());
+                    assert!(!g.contains(key));
+                    for member in g { assert!(allowed.contains(member)); }
+                }
+            }
+        }
+
+        #[test]
+        fn fnmatch_properties(
+            lit in text_from(&['a', 'b', 'c', '0', '_', 'é'], 10),
+            any_s in text_from(MD_ALPHABET, 24),
+            c_code in 97..123i32,
+        ) {
+            let c = char::from_u32(c_code as u32).unwrap();
+            assert!(fnmatch_name(&lit, &lit));
+            assert!(!fnmatch_name(&lit, &format!("{}x", lit)));
+            assert!(fnmatch_name("*", &any_s));
+            assert!(fnmatch_name("**", &any_s));
+            assert_eq!(fnmatch_name("", &any_s), any_s.is_empty());
+            assert!(fnmatch_name("?", &c.to_string()));
+            assert!(!fnmatch_name("?", ""));
+            assert!(!fnmatch_name("?", "ab"));
+            assert!(fnmatch_name(&format!("{}*", lit), &format!("{}{}", lit, any_s)));
+            assert!(!fnmatch_name("AbC", "abc"));
+            assert!(fnmatch_name("ABC", "ABC"));
+            let in_class = ('a'..='c').contains(&c);
+            assert_eq!(fnmatch_name("[a-c]", &c.to_string()), in_class);
+            assert_eq!(fnmatch_name("[!a-c]", &c.to_string()), !in_class);
+            assert!(fnmatch_name("[", "["));
+            assert!(fnmatch_name("[a", "[a"));
+            assert!(!fnmatch_name("[a", "a"));
+        }
+
+        #[test]
+        fn tag_rating_normalization_and_fragment(
+            s in text_from(&['s', 'a', 'f', 'e', 'n', 'o', ' ', 'S', 'N', 'x', ','], 16),
+            canon_idx in 0..4usize,
+            col_idx in 0..3usize,
+        ) {
+            let norm = s.trim().to_lowercase();
+            let res = normalize_tag_rating(Some(&s));
+            match norm.as_str() {
+                "" | "none" => assert!(res.is_ok() && res.unwrap().is_none()),
+                "safe" | "questionable" | "explicit" => assert_eq!(res.unwrap().map(|v| v.to_string()), Some(norm.clone())),
+                _ => assert!(res.is_err()),
+            }
+            assert!(normalize_tag_rating(None).unwrap().is_none());
+            let canons = ["safe", "questionable", "explicit", "none"];
+            let canon = canons[canon_idx];
+            let padded = format!("  {}  ", canon.to_uppercase());
+            if canon == "none" {
+                assert!(normalize_tag_rating(Some(&padded)).unwrap().is_none());
+            } else {
+                assert_eq!(normalize_tag_rating(Some(&padded)).unwrap(), Some(canon));
+            }
+            let cols = ["t", "m", "tag"];
+            let col = cols[col_idx];
+            // none -> IS NULL, no bind
+            let mut binds: Vec<Bind> = vec![Bind::Int(0)];
+            assert_eq!(tag_rating_fragment(Some(" NONE "), col, &mut binds), Some(format!("{}.rating::text IS NULL", col)));
+            assert_eq!(binds.len(), 1);
+            // single valid (incl. s/q/e aliases) -> one TextArray bind, placeholder = len after push
+            for (tok, full) in [("safe", "safe"), ("S", "safe"), (" q ", "questionable"), ("explicit", "explicit")] {
+                let mut b: Vec<Bind> = vec![Bind::Int(0)];
+                let frag = tag_rating_fragment(Some(tok), col, &mut b).unwrap();
+                assert_eq!(frag, format!("({}.rating::text IS NULL OR {}.rating::text = ANY($2))", col, col));
+                assert_eq!(b.len(), 2);
+                match &b[1] { Bind::TextArray(v) => assert_eq!(v, &vec![full.to_string()]), _ => unreachable!("expected TextArray bind") }
+            }
+            // all three -> unfiltered; empty/garbage -> unfiltered, binds untouched
+            let mut b: Vec<Bind> = vec![Bind::Int(0)];
+            assert_eq!(tag_rating_fragment(Some("safe,q,explicit"), col, &mut b), None);
+            assert_eq!(tag_rating_fragment(Some(" , ,"), col, &mut b), None);
+            assert_eq!(tag_rating_fragment(Some("bogus,also_bad"), col, &mut b), None);
+            assert_eq!(tag_rating_fragment(None, col, &mut b), None);
+            assert_eq!(tag_rating_fragment(Some("   "), col, &mut b), None);
+            assert_eq!(b.len(), 1);
+            let _ = s;
+        }
+
+        #[test]
+        fn syntax_lang_and_guide_sections(
+            lang in text_from(&['e', 'n', 'r', 'u', 's', 'v', 'z', 'h', '-', '_', ' ', 'x', 'C'], 14),
+            sections in 1..6usize,
+            arbitrary in text_from(MD_ALPHABET, 48),
+        ) {
+            let cleaned = lang.trim().to_lowercase().replace('_', "-");
+            let got = resolve_syntax_lang(&lang, |_| true);
+            if SYNTAX_GUIDE_LANGS.contains(&cleaned.as_str()) {
+                assert_eq!(got.clone(), cleaned.clone());
+            } else {
+                assert_eq!(got.clone(), "en");
+            }
+            assert_eq!(resolve_syntax_lang(&lang, |_| false), "en");
+            assert!(SYNTAX_GUIDE_LANGS.contains(&got.as_str()));
+
+            for content in [arbitrary.clone(), "  ".to_string(), "x".to_string()] {
+                let rendered = render_syntax_guide_content(&content);
+                assert_eq!(rendered.is_none(), content.trim().is_empty());
+                if let Some(html) = rendered {
+                    assert!(!html.to_lowercase().contains("<script"));
+                }
+            }
+            let mut content = String::new();
+            for i in 0..sections {
+                content.push_str(&format!("## Sec{}\n\nbody{} word\n\n", i, i));
+            }
+            let html = render_syntax_guide_content(&content).unwrap();
+            assert_eq!(html.matches("<div class=\"bg p-2.5 border border-info\">").count(), sections);
+            for i in 0..sections {
+                assert!(html.contains(&format!("body{} word", i)));
+            }
+        }
+
+        #[test]
+        fn markdown_tables_split_separator_and_render(
+            w1 in word(),
+            w2 in word(),
+            cells in prop::collection::vec(word(), 1..5),
+            seed in 0..3usize,
+        ) {
+            prop_assume!(!w1.is_empty() && !w2.is_empty());
+            prop_assume!(cells.iter().all(|c| !c.is_empty()));
+            // split_table_row: joined cells roundtrip (outer pipes)
+            let line = format!("| {} | {} |", w1, w2);
+            assert_eq!(split_table_row(&line), vec![w1.clone(), w2.clone()]);
+            // escaped pipe inside a cell
+            let cell = format!("{}|{}", w1, w2);
+            let line2 = format!("| {} | end |", cell.replace('|', "\\|"));
+            assert_eq!(split_table_row(&line2), vec![cell.clone(), "end".to_string()]);
+            // separator aligns
+            let aligns_expected: Vec<String> = cells.iter().enumerate().map(|(i, _)| ["left", "center", "right"][(seed + i) % 3].to_string()).collect();
+            let sep_cells: Vec<&str> = aligns_expected.iter().map(|a| match a.as_str() { "center" => ":---:", "right" => "---:", _ => "---" }).collect();
+            let sep_line = format!("| {} |", sep_cells.join(" | "));
+            assert_eq!(is_table_separator(&sep_line, cells.len()), Some(aligns_expected.clone()));
+            assert!(is_table_separator("| abc |", 1).is_none());
+            // rendered table (cells sanitised of '_' so emphasis cannot rewrite them)
+            let cells_render: Vec<String> = cells.iter().map(|c| c.replace('_', "x")).collect();
+            let doc = format!("| {} |\n{}\n| {} |\n", cells_render.join(" | "), sep_line, cells_render.iter().map(|c| format!("{}x", c)).collect::<Vec<_>>().join(" | "));
+            let html = render_description_markdown(&doc);
+            assert!(html.contains("<table>"));
+            for c in &cells_render { assert!(html.contains(c.as_str())); }
+            if aligns_expected.contains(&"center".to_string()) { assert!(html.contains("text-align:center")); }
+            if aligns_expected.contains(&"right".to_string()) { assert!(html.contains("text-align:right")); }
+            // malformed separator -> no table
+            let bad = format!("| {} |\n| abc |\n| 1 |\n", cells.join(" | "));
+            // only meaningful when single-column expectation also fails; abc never a separator
+            assert!(!render_description_markdown(&bad).contains("<table>"));
+        }
+
+        #[test]
+        fn markdown_blocks_autolinks_and_dtext(
+            words in prop::collection::vec(word(), 1..5),
+            suffix in word(),
+            depth in 1..8usize,
+            punct_idx in 0..6usize,
+            marker_idx in 0..6usize,
+        ) {
+            prop_assume!(words.iter().all(|w| !w.is_empty()));
+            prop_assume!(!suffix.is_empty());
+            let doc = format!("{} {}\n\n{}\n\n> quoted{}\n\n```rust\nlet v = \"<x>\";\n```\n\n---\n", "#".repeat(depth), words[0], words[1.min(words.len()-1)], words[0]);
+            let html = render_description_markdown(&doc);
+            if depth <= 6 {
+                assert!(html.contains(&format!("<h{} ", depth)));
+            } else {
+                assert!(!html.contains("<h7"));
+            }
+            assert!(html.contains("<blockquote"));
+            assert!(html.contains("language-rust"));
+            assert!(html.contains("&lt;x&gt;"));
+            assert!(html.contains("<hr"));
+            // list rendering ('_' sanitised so emphasis cannot rewrite the words)
+            let list_words: Vec<String> = words.iter().map(|w| w.replace('_', "x")).collect();
+            let list_doc = list_words.iter().map(|w| format!("- {}", w)).collect::<Vec<_>>().join("\n");
+            let list_html = render_description_markdown(&list_doc);
+            for w in &list_words { assert!(list_html.contains(&format!("<li class=\"leading-normal\">{}</li>", w))); }
+            // bare autolink: trailing punctuation / paren trimmed from href
+            let url = format!("https://example.com/{}", suffix);
+            let puncts = ["", ".", ",", "!", "?", ")"];
+            let punct = puncts[punct_idx];
+            if punct == ")" {
+                let h = render_description_markdown(&format!("(see {})", url));
+                // parenthesised bare URL still autolinks; href begins with the URL
+                // Parenthesised bare URL: the wrapping `)` is trailing text, not href.
+                assert!(h.contains(&format!("href=\"{}\"", url)));
+                assert!(h.contains("</a>)"));
+                let balanced = "https://en.wikipedia.org/wiki/Foo_(bar)";
+                let hb = render_description_markdown(&format!("see {} end", balanced));
+                assert!(hb.contains(&format!("href=\"{}\"", balanced)));
+            } else {
+                let h = render_description_markdown(&format!("see {}{} end", url, punct));
+                assert!(h.contains(&format!("href=\"{}\"", url)));
+                if !punct.is_empty() { assert!(h.contains(&format!("</a>{}", punct))); }
+            }
+            // not at a boundary -> not linked
+            let h2 = render_description_markdown(&format!("x{}", url));
+            assert!(!h2.contains(&format!("href=\"{}\"", url)));
+            // angle autolink
+            let h3 = render_description_markdown(&format!("<{}>", url));
+            assert!(h3.contains(&format!("href=\"{}\"", url)));
+            // DText markers (case-insensitive) vs plain text
+            let markers = ["[b]", "[/quote]", "[CODE]", "[spoiler]", "[tn]", "[/s]"];
+            let text = format!("a{}b", markers[marker_idx]);
+            assert!(contains_dtext_markers(&text));
+            let plain = words.join(" ");
+            assert!(!contains_dtext_markers(&plain));
+            // unterminated fence / nested block constructs never panic and stay escaped
+            let nasty = format!("```\n<em>{}\n\n> > > deep{}\n\n- - - \n\n**unclosed [x]({} ", words[0], words[0], url);
+            let nh = render_description_markdown(&nasty);
+            assert!(!nh.to_lowercase().contains("<em>"));
+        }
     }
 }

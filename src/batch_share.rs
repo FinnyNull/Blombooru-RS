@@ -3492,6 +3492,7 @@ pub async fn shared_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn write_tmp_png(name: &str, chunks: &[(&str, &str)]) -> PathBuf {
         fn add_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
@@ -4173,5 +4174,880 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- proptest: byte-range parsing/serving invariants ---
+
+    fn prop_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn expected_spec(kind: u8, a: u64, b: u64, len: u64) -> ByteRangeSpec {
+        match kind {
+            0 | 3 => {
+                if len == 0 || a >= len || b < a {
+                    ByteRangeSpec::Unsatisfiable
+                } else {
+                    ByteRangeSpec::Range(a, b.min(len - 1))
+                }
+            }
+            1 => {
+                if len == 0 || a >= len {
+                    ByteRangeSpec::Unsatisfiable
+                } else {
+                    ByteRangeSpec::Range(a, len - 1)
+                }
+            }
+            _ => {
+                if a == 0 || len == 0 {
+                    ByteRangeSpec::Unsatisfiable
+                } else {
+                    ByteRangeSpec::Range(len.saturating_sub(a), len - 1)
+                }
+            }
+        }
+    }
+
+    fn header_for(kind: u8, a: u64, b: u64) -> String {
+        match kind {
+            0 => format!("bytes={}-{}", a, b),
+            1 => format!("bytes={}-", a),
+            2 => format!("bytes=-{}", a),
+            _ => format!("bytes={}-{},0-1", a, b),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_parse_byte_range_structured(
+            kind in 0u8..4,
+            a in 0u64..3000,
+            b in 0u64..3000,
+            len in 0u64..3000,
+        ) {
+            let hdr = header_for(kind, a, b);
+            prop_assert_eq!(parse_byte_range(&hdr, len), expected_spec(kind, a, b, len), "hdr={} len={}", hdr, len);
+        }
+
+        #[test]
+        fn prop_parse_byte_range_overflow_safe(
+            kind in 0u8..4,
+            len in 0u64..3000,
+        ) {
+            let max = u64::MAX;
+            let (hdr, a, b) = match kind {
+                0 => (format!("bytes={}-{}", max, max), max, max),
+                1 => (format!("bytes={}-", max), max, 0),
+                2 => (format!("bytes=-{}", max), max, 0),
+                _ => (format!("bytes=0-{}", max), 0, max),
+            };
+            // Kinds 0..3 map onto the structured formulas (1=open-ended,
+            // 2=suffix, 0/3=closed with clamped end).
+            let map_kind = if kind == 3 { 0 } else { kind };
+            prop_assert_eq!(
+                parse_byte_range(&hdr, len),
+                expected_spec(map_kind, a, b, len),
+                "hdr={} len={}",
+                hdr,
+                len
+            );
+        }
+
+        #[test]
+        fn prop_parse_byte_range_arbitrary_never_panics(
+            s in prop::collection::vec(any::<char>(), 0..48)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            len in 0u64..2000,
+        ) {
+            let r = parse_byte_range(&s, len);
+            let r2 = parse_byte_range(&s, len);
+            prop_assert_eq!(&r, &r2);
+            if let ByteRangeSpec::Range(start, end) = r {
+                prop_assert!(len > 0 && start <= end && end < len, "s={:?} len={} -> {}-{}", s, len, start, end);
+            }
+        }
+
+        #[test]
+        fn prop_parse_byte_range_invalid_is_ignored(
+            s in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', 'x', '=', ',', ' ', 'i', 't', 'e', 'm', 's']),
+                1..32,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            len in 0u64..2000,
+        ) {
+            // Strings that are not a `bytes=` range (no '=' directly after
+            // optional leading "items" junk is enough here) are ignored
+            // unless they happen to parse as one; assert the invariant
+            // that any Range/Unsatisfiable result still satisfies the
+            // serving contract, and specifically that a header without
+            // the bytes= prefix is ignored.
+            let hdr = format!("items={}", s);
+            prop_assert_eq!(parse_byte_range(&hdr, len), ByteRangeSpec::Ignore, "hdr={:?}", hdr);
+        }
+
+        #[test]
+        fn prop_serve_media_range_matches_parsed_spec(
+            seed in any::<u32>(),
+            len in 1usize..257,
+            kind in 0u8..5,
+            a in 0u64..300,
+            b in 0u64..300,
+        ) {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((seed as usize).wrapping_add(i * 37) % 251) as u8)
+                .collect();
+            let hdr = match kind {
+                0 => format!("bytes={}-{}", a, b),
+                1 => format!("bytes={}-", a),
+                2 => format!("bytes=-{}", a),
+                3 => format!("items={}-{}", a, b),
+                _ => format!("bytes=0-{}", u64::MAX),
+            };
+            let path = tmp_bytes(&format!("propserve-{}.mp4", seed), &data);
+            let rt = prop_runtime();
+            let (status, content_range, content_length, accept_ranges, body) =
+                rt.block_on(async {
+                    let r = range_resp(&path, &[("range", &hdr)], false).await;
+                    let status = r.status();
+                    let headers = r.headers().clone();
+                    let get = |k: &axum::http::header::HeaderName| {
+                        headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string)
+                    };
+                    let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec();
+                    (
+                        status,
+                        get(&header::CONTENT_RANGE),
+                        get(&header::CONTENT_LENGTH),
+                        get(&header::ACCEPT_RANGES),
+                        body,
+                    )
+                });
+            prop_assert_eq!(accept_ranges.as_deref(), Some("bytes"));
+            match parse_byte_range(&hdr, len as u64) {
+                ByteRangeSpec::Range(start, end) => {
+                    let expect_cr = format!("bytes {}-{}/{}", start, end, len);
+                    let expect_cl = (end - start + 1).to_string();
+                    prop_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                    prop_assert_eq!(content_range.as_deref(), Some(expect_cr.as_str()));
+                    prop_assert_eq!(content_length.as_deref(), Some(expect_cl.as_str()));
+                    prop_assert_eq!(&body, &data[start as usize..=end as usize], "hdr={}", hdr);
+                }
+                ByteRangeSpec::Unsatisfiable => {
+                    let expect_cr = format!("bytes */{}", len);
+                    prop_assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "hdr={}", hdr);
+                    prop_assert_eq!(content_range.as_deref(), Some(expect_cr.as_str()));
+                    prop_assert_eq!(content_length.as_deref(), Some("0"));
+                    prop_assert!(body.is_empty());
+                }
+                ByteRangeSpec::Ignore => {
+                    let expect_cl = len.to_string();
+                    prop_assert_eq!(status, StatusCode::OK, "hdr={}", hdr);
+                    prop_assert_eq!(content_length.as_deref(), Some(expect_cl.as_str()));
+                    prop_assert_eq!(&body, &data);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_serve_chunked_video_without_range_streams_first_chunk(
+            seed in any::<u32>(),
+            len in 1usize..257,
+        ) {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = tmp_bytes(&format!("propchunk-{}.mp4", seed), &data);
+            let rt = prop_runtime();
+            let (status, content_range, body) = rt.block_on(async {
+                let r = serve_media_range(&path, "video/mp4", true, &HeaderMap::new()).await;
+                let status = r.status();
+                let cr = r
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                (status, cr, body)
+            });
+            let expect_cr = format!("bytes 0-{}/{}", len - 1, len);
+            prop_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            prop_assert_eq!(content_range.as_deref(), Some(expect_cr.as_str()));
+            prop_assert_eq!(&body, &data);
+        }
+    }
+
+    #[test]
+    fn chunked_range_is_capped_without_reading_the_body() {
+        // A sparse 30 MiB file: a chunked request for the whole file is
+        // capped at 25 MiB in the headers, and dropping the (streamed,
+        // lazily-read) body proves no 30 MiB allocation is needed.
+        let dir =
+            std::env::temp_dir().join(format!("blombooru-prop-chunkcap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.mp4");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(30 * 1024 * 1024).unwrap();
+        drop(f);
+        let rt = prop_runtime();
+        let (status, cr, cl) = rt.block_on(async {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RANGE, "bytes=0-99999999".parse().unwrap());
+            let r = serve_media_range(&path, "video/mp4", true, &headers).await;
+            (
+                r.status(),
+                r.headers()
+                    .get(header::CONTENT_RANGE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                r.headers()
+                    .get(header::CONTENT_LENGTH)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        });
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(cr, "bytes 0-26214399/31457280");
+        assert_eq!(cl, "26214400");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- proptest: stripped-cache target / magic / migration ---
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_stripped_cache_target_consistency(
+            choice in 0u8..13,
+            extra in 0u32..1000,
+            ext_choice in 0u8..8,
+        ) {
+            let all_mimes: [&str; 13] = [
+                "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp",
+                "image/avif", "image/heic", "image/jxl", "image/tiff", "video/mp4",
+                "text/plain", "", "image/x-custom",
+            ];
+            let mime = if choice == 12 {
+                // keep the owned string alive via a leak-free local below
+                all_mimes[12]
+            } else {
+                all_mimes[choice as usize]
+            };
+            let _ = extra;
+            let exts = [".avif", ".JPG", ".jpeg", ".png", "", ".tiff", ".WEIRD", ".webp"];
+            let ext = exts[ext_choice as usize];
+            let effective_str = format!("media/original/name{}", ext);
+            let effective = Path::new(&effective_str);
+            let (got_ext, got_mime, got_format) = stripped_cache_target(mime, effective);
+            let known: Option<(&str, image::ImageFormat)> = match mime {
+                "image/jpeg" => Some((".jpg", image::ImageFormat::Jpeg)),
+                "image/png" => Some((".png", image::ImageFormat::Png)),
+                "image/gif" => Some((".gif", image::ImageFormat::Gif)),
+                "image/webp" => Some((".webp", image::ImageFormat::WebP)),
+                "image/bmp" => Some((".bmp", image::ImageFormat::Bmp)),
+                _ => None,
+            };
+            match known {
+                Some((canon, fmt)) => {
+                    let expect_ext = if ext.is_empty() {
+                        canon.to_string()
+                    } else {
+                        ext.to_lowercase()
+                    };
+                    prop_assert_eq!(&got_ext, &expect_ext, "mime={} ext={}", mime, ext);
+                    prop_assert_eq!(got_mime, mime);
+                    prop_assert_eq!(got_format, fmt);
+                }
+                None => {
+                    prop_assert_eq!(got_ext.as_str(), ".webp", "mime={}", mime);
+                    prop_assert_eq!(got_mime, "image/webp");
+                    prop_assert_eq!(got_format, image::ImageFormat::WebP);
+                }
+            }
+            let p = stripped_cache_path(Path::new("base"), "abc123", effective, mime);
+            prop_assert_eq!(
+                p.file_name().map(|s| s.to_string_lossy().into_owned()),
+                Some(format!("abc123{}", got_ext))
+            );
+            prop_assert_eq!(
+                p.parent().and_then(|par| par.file_name()).map(|s| s.to_string_lossy().into_owned()),
+                Some("stripped".to_string())
+            );
+        }
+
+        #[test]
+        fn prop_cache_magic_matches_only_owning_format(
+            seed in any::<u32>(),
+            kind in 0u8..5,
+            wrong_off in 1u8..5,
+            tail in prop::collection::vec(any::<u8>(), 0..24),
+        ) {
+            let table: [(&str, &[u8]); 5] = [
+                ("image/png", b"\x89PNG\r\n\x1a\n"),
+                ("image/jpeg", b"\xff\xd8\xff"),
+                ("image/gif", b"GIF8"),
+                ("image/webp", b"RIFF\x04\x00\x00\x00WEBP"),
+                ("image/bmp", b"BM"),
+            ];
+            let (mime, magic) = table[kind as usize];
+            let mut good = magic.to_vec();
+            good.extend_from_slice(&tail);
+            let good_path = tmp_bytes(&format!("propmagic-good-{}.bin", seed), &good);
+            prop_assert!(cache_file_matches_target(&good_path, mime), "mime={}", mime);
+
+            let wrong_idx = (kind as usize + wrong_off as usize) % 5;
+            let (_, wrong_magic) = table[wrong_idx];
+            let mut bad = wrong_magic.to_vec();
+            bad.extend_from_slice(&tail);
+            let bad_path = tmp_bytes(&format!("propmagic-bad-{}.bin", seed), &bad);
+            prop_assert!(!cache_file_matches_target(&bad_path, mime), "mime={} wrong={}", mime, wrong_idx);
+
+            // Truncated magic never matches.
+            if !magic.is_empty() {
+                let trunc = &magic[..magic.len() - 1];
+                let trunc_path = tmp_bytes(&format!("propmagic-trunc-{}.bin", seed), trunc);
+                prop_assert!(!cache_file_matches_target(&trunc_path, mime), "mime={}", mime);
+            }
+            // Unknown target mimes never match, even with valid WebP bytes.
+            prop_assert!(!cache_file_matches_target(&good_path, "image/avif"));
+            prop_assert!(!cache_file_matches_target(&good_path, "application/octet-stream"));
+        }
+
+        #[test]
+        fn prop_legacy_migration_rejects_mismatched_bytes(
+            seed in any::<u32>(),
+            mode in 0u8..5,
+            tail in prop::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "blombooru-prop-migrate-{}-{}",
+                std::process::id(),
+                seed % 100_000
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cache_dir = dir.join("media/cache");
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            let media = test_media_row("abc123", "media/original/x.avif", "x.avif");
+            let effective = dir.join("media/original/x.avif");
+            let target = dir.join("media/cache/stripped/abc123.webp");
+            let mut bytes: Vec<u8> = match mode {
+                0 => b"RIFFxxxxWEBPrest".to_vec(),
+                1 => b"\x89PNG\r\n\x1a\nrest".to_vec(),
+                2 => b"\xff\xd8\xffrest".to_vec(),
+                3 => b"RIFF".to_vec(),
+                _ => Vec::new(),
+            };
+            bytes.extend_from_slice(&tail);
+            // Trailing random bytes cannot fix a missing/short WebP magic
+            // for modes 3/4, and mode 0 stays WebP regardless of the tail.
+            let legacy = cache_dir.join("pre_x.avif");
+            std::fs::write(&legacy, &bytes).unwrap();
+            let migrated = migrate_legacy_cache(&dir, &media, &effective, &target);
+            if mode == 0 {
+                prop_assert!(migrated);
+                prop_assert!(target.is_file());
+                prop_assert_eq!(std::fs::read(&target).unwrap(), bytes);
+                prop_assert!(!legacy.exists());
+            } else {
+                prop_assert!(!migrated, "mode={}", mode);
+                prop_assert!(!legacy.exists(), "mismatched legacy file dropped, mode={}", mode);
+                prop_assert!(!target.exists());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // --- proptest: embedded metadata (malformed-input safety + formats) ---
+
+    fn prop_xmp_with_desc(desc: &str) -> String {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description>{}</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            desc
+        )
+    }
+
+    fn prop_bmff_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        b.extend_from_slice(typ);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    fn prop_gif_xmp_bytes(xml: &[u8], split: usize) -> Vec<u8> {
+        let split = split.min(xml.len());
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        bytes.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0x21, 0xFF, 11]);
+        bytes.extend_from_slice(b"XMP Data");
+        bytes.extend_from_slice(b"XMP");
+        for chunk in [&xml[..split], &xml[split..]] {
+            if chunk.is_empty() {
+                continue;
+            }
+            // GIF sub-blocks are at most 255 bytes; generated packets are
+            // well under that, but chunk defensively.
+            for part in chunk.chunks(255) {
+                bytes.push(part.len() as u8);
+                bytes.extend_from_slice(part);
+            }
+        }
+        bytes.push(0);
+        bytes.push(0x3B);
+        bytes
+    }
+
+    fn prop_avif_bytes(
+        date_str: &str,
+        desc: &str,
+        exif_valid: bool,
+        mime_valid: bool,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn infe_box(item_id: u16, typ: &[u8; 4], content_type: Option<&str>) -> Vec<u8> {
+            let mut payload: Vec<u8> = vec![2, 0, 0, 0];
+            payload.extend_from_slice(&item_id.to_be_bytes());
+            payload.extend_from_slice(&0u16.to_be_bytes());
+            payload.extend_from_slice(typ);
+            payload.push(0);
+            if let Some(ct) = content_type {
+                payload.extend_from_slice(ct.as_bytes());
+                payload.push(0);
+            }
+            prop_bmff_box(b"infe", &payload)
+        }
+        let tiff = make_tiff_le(&[(0x9003, 2, format!("{}\0", date_str).as_bytes())]);
+        let mut exif_item: Vec<u8> = Vec::new();
+        exif_item.extend_from_slice(&4u32.to_be_bytes());
+        exif_item.extend_from_slice(&tiff);
+        let xml = prop_xmp_with_desc(desc);
+        let xmp_item = xml.as_bytes().to_vec();
+        let mut ftyp_payload: Vec<u8> = Vec::new();
+        ftyp_payload.extend_from_slice(b"avif");
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"avif");
+        ftyp_payload.extend_from_slice(b"mif1");
+        let ftyp = prop_bmff_box(b"ftyp", &ftyp_payload);
+        let infe1 = infe_box(1, if exif_valid { b"Exif" } else { b"xxxx" }, None);
+        let ct = if mime_valid {
+            Some("application/rdf+xml")
+        } else {
+            Some("text/plain")
+        };
+        let infe2 = infe_box(2, b"mime", ct);
+        let mut iinf_payload: Vec<u8> = vec![0, 0, 0, 0];
+        iinf_payload.extend_from_slice(&2u16.to_be_bytes());
+        iinf_payload.extend_from_slice(&infe1);
+        iinf_payload.extend_from_slice(&infe2);
+        let iinf = prop_bmff_box(b"iinf", &iinf_payload);
+        let iloc_len = 8 + 4 + 1 + 1 + 2 + 2 * (2 + 2 + 2 + 4 + 4);
+        let meta_len = 8 + 4 + iinf.len() + iloc_len;
+        let mdat_payload_start = ftyp.len() + meta_len + 8;
+        let exif_off = mdat_payload_start as u32;
+        let xmp_off = exif_off + exif_item.len() as u32;
+        let mut iloc_payload: Vec<u8> = vec![0, 0, 0, 0, 0x44, 0x00];
+        iloc_payload.extend_from_slice(&2u16.to_be_bytes());
+        for (id, off, len) in [
+            (1u16, exif_off, exif_item.len() as u32),
+            (2u16, xmp_off, xmp_item.len() as u32),
+        ] {
+            iloc_payload.extend_from_slice(&id.to_be_bytes());
+            iloc_payload.extend_from_slice(&0u16.to_be_bytes());
+            iloc_payload.extend_from_slice(&1u16.to_be_bytes());
+            iloc_payload.extend_from_slice(&off.to_be_bytes());
+            iloc_payload.extend_from_slice(&len.to_be_bytes());
+        }
+        let iloc = prop_bmff_box(b"iloc", &iloc_payload);
+        let mut meta_payload: Vec<u8> = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iinf);
+        meta_payload.extend_from_slice(&iloc);
+        let meta = prop_bmff_box(b"meta", &meta_payload);
+        let mut mdat_payload: Vec<u8> = Vec::new();
+        mdat_payload.extend_from_slice(&exif_item);
+        mdat_payload.extend_from_slice(&xmp_item);
+        let mdat = prop_bmff_box(b"mdat", &mdat_payload);
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&ftyp);
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&mdat);
+        (bytes, exif_item, xmp_item)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_embedded_parsers_never_panic_on_arbitrary_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let e1 = embedded_exif_tags_bytes(&bytes);
+            let e2 = embedded_exif_tags_bytes(&bytes);
+            prop_assert_eq!(&e1, &e2);
+            prop_assert_eq!(jpeg_xmp_packets(&bytes), jpeg_xmp_packets(&bytes));
+            prop_assert_eq!(jpeg_exif_tags_bytes(&bytes), jpeg_exif_tags_bytes(&bytes));
+            prop_assert_eq!(gif_xmp_packets(&bytes), gif_xmp_packets(&bytes));
+            prop_assert_eq!(scan_xmp_packets(&bytes), scan_xmp_packets(&bytes));
+            prop_assert_eq!(jxl_metadata_items(&bytes), jxl_metadata_items(&bytes));
+            prop_assert_eq!(bmff_metadata_items(&bytes), bmff_metadata_items(&bytes));
+            prop_assert_eq!(parse_tiff_tags(&bytes), parse_tiff_tags(&bytes));
+            prop_assert_eq!(is_bmff_image(&bytes), is_bmff_image(&bytes));
+            prop_assert_eq!(is_jxl(&bytes), is_jxl(&bytes));
+        }
+
+        #[test]
+        fn prop_embedded_parsers_never_panic_on_truncated_containers(
+            template in 0u8..6,
+            cut_seed in 0usize..600,
+            desc in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', 'x', ' ', '1', '_']),
+                0..20,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let xml = prop_xmp_with_desc(&desc);
+            let tiff = make_tiff_le(&[(0x9003, 2, b"2024:05:18 10:14:22\0")]);
+            let full: Vec<u8> = match template {
+                0 => {
+                    let mut payload: Vec<u8> = Vec::new();
+                    payload.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+                    payload.extend_from_slice(xml.as_bytes());
+                    let mut b = vec![0xFF, 0xD8];
+                    b.extend(jpeg_app1(&payload));
+                    b.extend_from_slice(&[0xFF, 0xD9]);
+                    b
+                }
+                1 => {
+                    let mut payload: Vec<u8> = Vec::new();
+                    payload.extend_from_slice(b"Exif\0\0");
+                    payload.extend_from_slice(&tiff);
+                    let mut b = vec![0xFF, 0xD8];
+                    b.extend(jpeg_app1(&payload));
+                    b.extend_from_slice(&[0xFF, 0xD9]);
+                    b
+                }
+                2 => {
+                    let mut b: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+                    b.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+                    b.extend_from_slice(b"eXIf");
+                    b.extend_from_slice(&tiff);
+                    b.extend_from_slice(&[0, 0, 0, 0]);
+                    b
+                }
+                3 => prop_gif_xmp_bytes(xml.as_bytes(), xml.len() / 2),
+                4 => {
+                    let mut b: Vec<u8> = Vec::new();
+                    b.extend_from_slice(&12u32.to_be_bytes());
+                    b.extend_from_slice(b"JXL ");
+                    b.extend_from_slice(b"\x0d\x0a\x87\x0a");
+                    b.extend(prop_bmff_box(b"xml ", xml.as_bytes()));
+                    let mut exif_payload: Vec<u8> = Vec::new();
+                    exif_payload.extend_from_slice(&4u32.to_be_bytes());
+                    exif_payload.extend_from_slice(&tiff);
+                    b.extend(prop_bmff_box(b"Exif", &exif_payload));
+                    b
+                }
+                _ => {
+                    let mut body: Vec<u8> = Vec::new();
+                    for (fourcc, data) in [
+                        (b"EXIF".as_slice(), &tiff[..]),
+                        (b"XMP ".as_slice(), xml.as_bytes()),
+                    ] {
+                        body.extend_from_slice(fourcc);
+                        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                        body.extend_from_slice(data);
+                        if data.len() % 2 == 1 {
+                            body.push(0);
+                        }
+                    }
+                    let mut b: Vec<u8> = Vec::new();
+                    b.extend_from_slice(b"RIFF");
+                    b.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+                    b.extend_from_slice(b"WEBP");
+                    b.extend_from_slice(&body);
+                    b
+                }
+            };
+            let cut = cut_seed % (full.len() + 1);
+            let cand = &full[..cut];
+            // Deterministic and panic-free on every truncation.
+            prop_assert_eq!(embedded_exif_tags_bytes(cand), embedded_exif_tags_bytes(cand));
+            prop_assert_eq!(jpeg_xmp_packets(cand), jpeg_xmp_packets(cand));
+            prop_assert_eq!(gif_xmp_packets(cand), gif_xmp_packets(cand));
+            prop_assert_eq!(jxl_metadata_items(cand), jxl_metadata_items(cand));
+            prop_assert_eq!(bmff_metadata_items(cand), bmff_metadata_items(cand));
+            // A truncated GIF still yields at most a prefix of the packet.
+            if template == 3 {
+                for pkt in gif_xmp_packets(cand) {
+                    prop_assert!(pkt.len() <= xml.len() && xml.as_bytes().starts_with(&pkt));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_jpeg_extended_xmp_reassembly_and_rejection(
+            seed in any::<u32>(),
+            desc in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', 'c', ' ', '1', '2', '_']),
+                0..32,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            mode in 0u8..4,
+            reverse in any::<bool>(),
+            rotate in 0u8..3,
+        ) {
+            let guid = format!("{:0>32}", format!("{:x}", seed));
+            let main_xml = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="{}"/></rdf:RDF></x:xmpmeta>"#,
+                guid
+            );
+            let ext_xml = prop_xmp_with_desc(&desc);
+            let ext = ext_xml.as_bytes();
+            let n = ext.len();
+            let chunks: Vec<(u32, &[u8])> = vec![
+                (0, &ext[0..n / 3]),
+                ((n / 3) as u32, &ext[n / 3..2 * n / 3]),
+                ((2 * n / 3) as u32, &ext[2 * n / 3..]),
+            ];
+            let flipped = {
+                let mut g = String::with_capacity(guid.len());
+                g.push(if guid.starts_with('0') { '1' } else { '0' });
+                g.push_str(guid.get(1..).unwrap_or(""));
+                g
+            };
+            let (main_packet, use_indices): (String, Vec<usize>) = match mode {
+                1 => (main_xml.replace(&guid, &flipped), vec![0, 1, 2]),
+                2 => (main_xml.clone(), vec![0, 2]), // gap: middle chunk dropped
+                _ => (main_xml.clone(), vec![0, 1, 2]),
+            };
+            let mut order = use_indices.clone();
+            let rot = (rotate as usize) % order.len().max(1);
+            order.rotate_left(rot);
+            if reverse {
+                order.reverse();
+            }
+            let mut bytes: Vec<u8> = vec![0xFF, 0xD8];
+            let mut main_payload: Vec<u8> = Vec::new();
+            main_payload.extend_from_slice(b"http://ns.adobe.com/xap/1.0/\0");
+            main_payload.extend_from_slice(main_packet.as_bytes());
+            bytes.extend(jpeg_app1(&main_payload));
+            let seg = |off: u32, chunk: &[u8]| -> Vec<u8> {
+                let mut payload: Vec<u8> = Vec::new();
+                payload.extend_from_slice(b"http://ns.adobe.com/xmp/extension/\0");
+                payload.extend_from_slice(guid.as_bytes());
+                payload.extend_from_slice(&(n as u32).to_be_bytes());
+                payload.extend_from_slice(&off.to_be_bytes());
+                payload.extend_from_slice(chunk);
+                jpeg_app1(&payload)
+            };
+            for &idx in &order {
+                bytes.extend(seg(chunks[idx].0, chunks[idx].1));
+            }
+            if mode == 3 {
+                // Conflicting duplicate of chunk 0.
+                let mut bad = chunks[0].1.to_vec();
+                if let Some(first) = bad.first_mut() {
+                    *first ^= 0xFF;
+                }
+                bytes.extend(seg(chunks[0].0, &bad));
+            }
+            bytes.extend_from_slice(&[0xFF, 0xD9]);
+            let packets = jpeg_xmp_packets(&bytes);
+            prop_assert!(!packets.is_empty());
+            prop_assert_eq!(&packets[0], main_packet.as_bytes());
+            if mode == 0 {
+                prop_assert_eq!(packets.len(), 2);
+                prop_assert_eq!(&packets[1], ext);
+            } else {
+                prop_assert_eq!(packets.len(), 1, "mode={}", mode);
+            }
+        }
+
+        #[test]
+        fn prop_avif_exif_and_mime_items_by_type(
+            y in 1971i32..2100,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            desc in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', ' ', '1', '_']),
+                0..24,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            exif_valid in any::<bool>(),
+            mime_valid in any::<bool>(),
+        ) {
+            let date_str = format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se);
+            let (bytes, exif_item, xml) = prop_avif_bytes(&date_str, &desc, exif_valid, mime_valid);
+            prop_assert!(is_bmff_image(&bytes));
+            let (exifs, packets) = bmff_metadata_items(&bytes);
+            let tags = embedded_exif_tags_bytes(&bytes);
+            if exif_valid {
+                prop_assert_eq!(&exifs, &vec![exif_item.clone()]);
+                prop_assert_eq!(tags.get(&0x9003).map(|s| s.as_str()), Some(date_str.as_str()));
+            } else {
+                prop_assert!(exifs.is_empty());
+                prop_assert!(tags.is_empty());
+            }
+            if mime_valid {
+                prop_assert_eq!(&packets, &vec![xml]);
+            } else {
+                prop_assert!(packets.is_empty());
+            }
+        }
+
+        #[test]
+        fn prop_jxl_boxes_exif_and_xmp(
+            y in 1971i32..2100,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            desc in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', ' ', '1', '_']),
+                0..24,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            exif_first in any::<bool>(),
+        ) {
+            let date_str = format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se);
+            let tiff = make_tiff_le(&[(0x9003, 2, format!("{}\0", date_str).as_bytes())]);
+            let mut exif_payload: Vec<u8> = Vec::new();
+            exif_payload.extend_from_slice(&4u32.to_be_bytes());
+            exif_payload.extend_from_slice(&tiff);
+            let xml = prop_xmp_with_desc(&desc);
+            let xml_box = prop_bmff_box(b"xml ", xml.as_bytes());
+            let exif_box = prop_bmff_box(b"Exif", &exif_payload);
+            let mut bytes: Vec<u8> = Vec::new();
+            bytes.extend_from_slice(&12u32.to_be_bytes());
+            bytes.extend_from_slice(b"JXL ");
+            bytes.extend_from_slice(b"\x0d\x0a\x87\x0a");
+            if exif_first {
+                bytes.extend(exif_box);
+                bytes.extend(xml_box);
+            } else {
+                bytes.extend(xml_box);
+                bytes.extend(exif_box);
+            }
+            prop_assert!(is_jxl(&bytes));
+            let (exifs, packets) = jxl_metadata_items(&bytes);
+            prop_assert_eq!(&exifs, &vec![exif_payload]);
+            prop_assert_eq!(&packets, &vec![xml.as_bytes().to_vec()]);
+            let tags = embedded_exif_tags_bytes(&bytes);
+            prop_assert_eq!(tags.get(&0x9003).map(|s| s.as_str()), Some(date_str.as_str()));
+        }
+
+        #[test]
+        fn prop_gif_xmp_subblocks_and_no_exif(
+            desc in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', ' ', '1', '_']),
+                0..24,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            split_seed in 0usize..400,
+        ) {
+            let xml = prop_xmp_with_desc(&desc);
+            let split = split_seed % (xml.len() + 1);
+            let bytes = prop_gif_xmp_bytes(xml.as_bytes(), split);
+            prop_assert_eq!(gif_xmp_packets(&bytes), vec![xml.as_bytes().to_vec()]);
+            prop_assert!(embedded_exif_tags_bytes(&bytes).is_empty());
+        }
+
+        #[test]
+        fn prop_tiff_tags_round_trip_any_entry_order(
+            y in 1971i32..2100,
+            mo in 1u32..13,
+            d in 1u32..29,
+            word in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', 'x', '1', '_']),
+                1..16,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            reversed in any::<bool>(),
+        ) {
+            let date = format!("{:04}:{:02}:{:02} 01:02:03\0", y, mo, d);
+            let word_z = format!("{}\0", word);
+            let mut entries: Vec<(u16, u16, &[u8])> = vec![
+                (0x9003, 2, date.as_bytes()),
+                (272, 2, word_z.as_bytes()),
+            ];
+            // Leak-free trick: rebuild once in the desired order using the
+            // owned strings kept alive in this scope.
+            if reversed {
+                entries.reverse();
+            }
+            let tags = parse_tiff_tags(&make_tiff_le(&entries));
+            prop_assert_eq!(
+                tags.get(&0x9003).map(|s| s.as_str()),
+                Some(date.trim_end_matches('\0'))
+            );
+            prop_assert_eq!(tags.get(&272).map(|s| s.as_str()), Some(word.as_str()));
+        }
+
+        #[test]
+        fn prop_ai_prompt_is_never_object_or_array(
+            seed in any::<u32>(),
+            kind in 0u8..5,
+            word in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1', ' ', ',', '_']),
+                1..24,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            num in 0i64..10000,
+        ) {
+            let value = match kind {
+                0 => json!({"choices": [{"text": word}], "seed": num}).to_string(),
+                1 => json!([word, num]).to_string(),
+                2 => word.clone(),
+                3 => format!("{}\nNegative prompt: blurry\nSteps: {}, Seed: {}", word, num % 50, num),
+                _ => json!(word).to_string(),
+            };
+            let path = write_tmp_png(
+                &format!("propai-{}-{}.png", seed % 100_000, kind),
+                &[("prompt", &value)],
+            );
+            let rt = prop_runtime();
+            let meta = rt.block_on(extract_media_metadata(&path));
+            if let Some(p) = meta.get("prompt") {
+                prop_assert!(p.is_string(), "prompt must be a string, got {:?}", p);
+            }
+            if let Some(ai_prompt) = meta.get("ai").and_then(|a| a.get("prompt")) {
+                prop_assert!(ai_prompt.is_string(), "ai.prompt must be a string, got {:?}", ai_prompt);
+            }
+        }
+
+        #[test]
+        fn prop_json_truthy_matches_python_truthiness(
+            kind in 0u8..6,
+            flag in any::<bool>(),
+            n in -100i64..101,
+            s in prop::collection::vec(any::<char>(), 0..8)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            k in 0usize..3,
+        ) {
+            let (v, expected) = match kind {
+                0 => (Value::Null, false),
+                1 => (json!(flag), flag),
+                2 => (json!(n), n != 0),
+                3 => (json!(s.clone()), !s.is_empty()),
+                4 => (json!(vec![Value::from(1); k]), k > 0),
+                _ => {
+                    let mut m = serde_json::Map::new();
+                    for i in 0..k {
+                        m.insert(format!("k{}", i), json!(1));
+                    }
+                    (Value::Object(m), k > 0)
+                }
+            };
+            prop_assert_eq!(json_truthy(&v), expected, "value={:?}", v);
+        }
     }
 }

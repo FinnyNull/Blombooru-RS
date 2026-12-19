@@ -49,6 +49,11 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 [profile.release]
 lto = "thin"
 
+[dev-dependencies]
+# Property tests: historical bug fixes are expressed as invariants checked
+# over generated inputs (see `proptest!` test modules).
+proptest = "1"
+
 [target.'cfg(unix)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "avif-native"] }
 

@@ -191,7 +191,10 @@ pub(crate) fn decode_exif_user_comment_str(s: &str) -> Option<String> {
         return None;
     }
     if t.starts_with("UNICODE") || t.starts_with("ASCII") {
-        let t = t[7..].trim();
+        // Upstream Python slices `cleaned[7:]` (characters, not bytes): Python
+        // returns an empty string for short values and never splits UTF-8.
+        let t: String = t.chars().skip(7).collect();
+        let t = t.trim();
         if t.is_empty() {
             None
         } else {
@@ -2509,5 +2512,913 @@ mod tests {
             .get("additional_parameters")
             .and_then(|v| v.get("fooocus_v2_expansion"))
             .is_some());
+    }
+
+    #[cfg(test)]
+    mod property_tests {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        fn uni_char() -> impl Strategy<Value = char> {
+            prop::sample::select(vec![
+                'a', 'B', '1', '_', ' ', ',', '"', '\'', '(', ')', '[', ']', '{', '}', '\n', '<',
+                '>', '&', ';', ':', '=', '*', '-', '.', '/', '\\', 'é', 'ü', 'É', '初', '音', 'ミ',
+                '🦀', '\t',
+            ])
+        }
+
+        fn uni_string(max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(uni_char(), 0..max)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+        }
+
+        fn chars_from(pool: Vec<char>, max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(pool), 0..max)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+        }
+
+        /// Safe single-token tag: starts with a letter, then letters/digits/_.
+        fn safe_tag() -> impl Strategy<Value = String> {
+            (
+                prop::sample::select("abcdefghijklmnopqrstuvwxyz".chars().collect::<Vec<char>>()),
+                prop::collection::vec(
+                    prop::sample::select(
+                        "abcdefghijklmnopqrstuvwxyz0123456789_"
+                            .chars()
+                            .collect::<Vec<char>>(),
+                    ),
+                    0..9usize,
+                ),
+            )
+                .prop_map(|(first, rest)| {
+                    let mut s = String::new();
+                    s.push(first);
+                    s.extend(rest);
+                    s
+                })
+        }
+
+        fn phrase() -> impl Strategy<Value = String> {
+            prop::collection::vec(safe_tag(), 0..4usize).prop_map(|w| w.join(" "))
+        }
+
+        fn json_pool() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                Just(json!(true)),
+                Just(json!(false)),
+                Just(json!(0)),
+                Just(json!(42)),
+                Just(json!(7.5)),
+                Just(json!("false")),
+                Just(json!("null")),
+                Just(json!("true")),
+                Just(json!(" ")),
+                uni_string(10).prop_map(|s| json!(s)),
+                prop::collection::vec(safe_tag(), 0..3usize).prop_map(|v| json!(v)),
+                Just(json!({})),
+                Just(json!({"prompt": "1girl, solo"})),
+                Just(json!({"prompt": 123})),
+                Just(json!({"sui_image_params": {"prompt": "x", "seed": 1}})),
+                Just(json!({"fooocus": {"prompt": "y"}})),
+                Just(json!([])),
+                Just(json!(["a", "b"])),
+            ]
+        }
+
+        fn assert_tag_invariants(tags: &[String]) {
+            let mut seen = std::collections::HashSet::new();
+            for t in tags {
+                assert!(!t.is_empty(), "empty tag in {:?}", tags);
+                assert!(seen.insert(t.clone()), "duplicate tag {:?}", tags);
+                assert!(
+                    !t.chars().any(|c| c.is_whitespace()),
+                    "tag with whitespace {:?}",
+                    t
+                );
+                assert_eq!(t.to_lowercase(), *t);
+                assert!(t.chars().count() <= 55, "overlong tag {:?}", t);
+                assert!(
+                    t.split('_').count() <= 7,
+                    "too many underscore parts {:?}",
+                    t
+                );
+                assert!(!t.contains('<') && !t.contains('>'), "angle in {:?}", t);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            #[test]
+            fn prompt_tags_arbitrary_no_panic_invariants(s in uni_string(64)) {
+                let tags = extract_prompt_tags(&s);
+                assert_tag_invariants(&tags);
+            }
+
+            #[test]
+            fn prompt_tags_delimiters_only_empty(
+                s in chars_from(vec![' ', '\n', '\t', ','], 32)
+            ) {
+                prop_assert!(extract_prompt_tags(&s).is_empty(), "input {:?}", s);
+            }
+
+            #[test]
+            fn prompt_tags_structured_present(
+                tags in prop::collection::vec(safe_tag(), 1..6usize),
+                wrapper in 0usize..3,
+                quoted_a in safe_tag(),
+                quoted_b in safe_tag(),
+            ) {
+                prop_assume!(tags.iter().all(|t| !STOPWORDS.contains(&t.as_str())
+                    && !START_PATTERNS.contains(&t.as_str())
+                    && t != "break"
+                    && t != "and"));
+                let segs: Vec<String> = tags
+                    .iter()
+                    .map(|t| match wrapper {
+                        1 => format!("({}:1.2)", t),
+                        2 => format!("(({}))", t),
+                        _ => t.clone(),
+                    })
+                    .collect();
+                let prompt = format!(
+                    "embedding:some_model, <lora:foo:1.0>, {}, \"{}, {}\", café",
+                    segs.join(", "),
+                    quoted_a,
+                    quoted_b
+                );
+                let out = extract_prompt_tags(&prompt);
+                assert_tag_invariants(&out);
+                for t in &tags {
+                    prop_assert_eq!(
+                        out.iter().filter(|x| *x == t).count(),
+                        1,
+                        "tag {} missing/duplicated in {:?} (prompt {:?})",
+                        t,
+                        out,
+                        prompt
+                    );
+                }
+                prop_assert!(
+                    out.contains(&format!("{},_{}", quoted_a, quoted_b)),
+                    "quoted segment not normalised in {:?}",
+                    out
+                );
+                prop_assert!(out.contains(&"café".to_string()), "{:?}", out);
+                prop_assert!(
+                    !out.iter().any(|t| t.contains("some_model") || t.contains("lora")),
+                    "directive leaked into {:?}",
+                    out
+                );
+            }
+
+            #[test]
+            fn prompt_tags_duplicate_collapses(t in safe_tag()) {
+                prop_assume!(!STOPWORDS.contains(&t.as_str())
+                    && !START_PATTERNS.contains(&t.as_str())
+                    && t != "break"
+                    && t != "and");
+                let prompt = format!(
+                    "{}, {}, ({}:1.1), {}",
+                    t,
+                    t.to_uppercase(),
+                    t,
+                    t
+                );
+                let out = extract_prompt_tags(&prompt);
+                prop_assert_eq!(out.iter().filter(|x| *x == &t).count(), 1, "{:?}", out);
+            }
+
+            #[test]
+            fn coerce_string_semantics(s in uni_string(14)) {
+                let out = coerce(&json!(s));
+                let t = s.trim();
+                if t.is_empty() {
+                    prop_assert_eq!(out, json!(""));
+                } else if t.eq_ignore_ascii_case("true") {
+                    prop_assert_eq!(out, json!(true));
+                } else if t.eq_ignore_ascii_case("false") {
+                    prop_assert_eq!(out, json!(false));
+                } else if !t.contains('.') {
+                    if let Ok(n) = t.parse::<i64>() {
+                        prop_assert_eq!(out, json!(n));
+                    } else {
+                        prop_assert_eq!(out, json!(t));
+                    }
+                } else if let Ok(f) = t.parse::<f64>() {
+                    prop_assert_eq!(out, json!(f));
+                } else {
+                    prop_assert_eq!(out, json!(t));
+                }
+            }
+
+            #[test]
+            fn truthiness_python_semantics(v in json_pool()) {
+                let expected = match &v {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                };
+                prop_assert_eq!(value_truthy(&v), expected, "value {:?}", v);
+            }
+
+            #[test]
+            fn try_parse_json_valid_and_invalid(
+                entries in prop::collection::vec((prop::sample::select(vec!["a", "b", "prompt"]), safe_tag()), 0..3usize),
+                padded in prop::bool::ANY,
+            ) {
+                let mut obj = Map::new();
+                for (k, val) in &entries {
+                    obj.insert(k.to_string(), json!(val));
+                }
+                let expected = Value::Object(obj);
+                let text = serde_json::to_string(&expected).unwrap();
+                let wrapped = if padded {
+                    format!("  {}  ", text)
+                } else {
+                    text
+                };
+                prop_assert_eq!(try_parse_json(&json!(wrapped)), expected);
+            }
+
+            #[test]
+            fn try_parse_json_invalid_wrapped_unchanged(idx in 0usize..5) {
+                let s = ["{not json}", "[}", "{]", "[1,2", "{]x["][idx];
+                prop_assert_eq!(try_parse_json(&json!(s)), json!(s));
+            }
+
+            #[test]
+            fn a1111_structured(
+                pos in phrase(),
+                neg in phrase(),
+                steps in 1i64..500,
+                seed in 0i64..2_000_000_000,
+                w in 1i64..4096,
+                h in 1i64..4096,
+                size_mode in 0usize..6,
+                sep in prop::sample::select(vec!["x", "X", " x ", " X "]),
+            ) {
+                let size_str = match size_mode {
+                    0 => format!("{}{}{}", w, sep, h),
+                    1 => format!("{}", w),
+                    2 => format!("{}x", w),
+                    3 => format!("x{}", h),
+                    4 => format!("{}x{}abc", w, h),
+                    _ => String::new(),
+                };
+                let mut lines: Vec<String> = Vec::new();
+                if !pos.is_empty() {
+                    lines.push(pos.clone());
+                }
+                if !neg.is_empty() {
+                    lines.push(format!("Negative prompt: {}", neg));
+                }
+                lines.push(format!(
+                    "Steps: {}, Sampler: Euler a, CFG scale: 7.5, Seed: {}, Size: {}, Model: m1",
+                    steps, seed, size_str
+                ));
+                let text = lines.join("\n");
+                let out = parse_a1111_parameters(&text);
+                prop_assert_eq!(
+                    out.get("software").and_then(Value::as_str),
+                    Some("Automatic1111"),
+                    "{:?}",
+                    out
+                );
+                if pos.trim().is_empty() {
+                    prop_assert!(out.get("prompt").is_none(), "{:?}", out);
+                } else {
+                    prop_assert_eq!(
+                        out.get("prompt").and_then(Value::as_str),
+                        Some(pos.trim()),
+                        "{:?}",
+                        out
+                    );
+                }
+                if neg.trim().is_empty() {
+                    prop_assert!(out.get("negative_prompt").is_none(), "{:?}", out);
+                } else {
+                    prop_assert_eq!(
+                        out.get("negative_prompt").and_then(Value::as_str),
+                        Some(neg.trim()),
+                        "{:?}",
+                        out
+                    );
+                }
+                prop_assert_eq!(out.get("steps"), Some(&json!(steps)), "{:?}", out);
+                prop_assert_eq!(out.get("seed"), Some(&json!(seed)), "{:?}", out);
+                prop_assert_eq!(out.get("cfg_scale"), Some(&json!(7.5)), "{:?}", out);
+                if size_mode == 0 {
+                    prop_assert_eq!(out.get("width"), Some(&json!(w)), "{:?}", out);
+                    prop_assert_eq!(out.get("height"), Some(&json!(h)), "{:?}", out);
+                } else {
+                    prop_assert!(out.get("width").is_none(), "size {:?} -> {:?}", size_str, out);
+                    prop_assert!(out.get("height").is_none(), "size {:?} -> {:?}", size_str, out);
+                }
+            }
+
+            #[test]
+            fn a1111_negative_only(neg in phrase(), steps in 1i64..500, seed in 0i64..1_000_000) {
+                prop_assume!(!neg.trim().is_empty());
+                let text = format!(
+                    "Negative prompt: {}\nSteps: {}, Sampler: Euler, Size: 512x768, Seed: {}",
+                    neg, steps, seed
+                );
+                let out = parse_a1111_parameters(&text);
+                prop_assert_eq!(
+                    out.get("software").and_then(Value::as_str),
+                    Some("Automatic1111")
+                );
+                prop_assert!(out.get("prompt").is_none(), "{:?}", out);
+                prop_assert_eq!(
+                    out.get("negative_prompt").and_then(Value::as_str),
+                    Some(neg.trim())
+                );
+                prop_assert_eq!(out.get("steps"), Some(&json!(steps)));
+                prop_assert_eq!(out.get("seed"), Some(&json!(seed)));
+            }
+
+            #[test]
+            fn a1111_arbitrary_invariants(text in uni_string(96)) {
+                let out = parse_a1111_parameters(&text);
+                if let Some(p) = out.get("prompt") {
+                    prop_assert!(p.is_string(), "prompt not string: {:?}", out);
+                    prop_assert!(!p.as_str().unwrap().is_empty() || out.get("software").is_none(), "{:?}", out);
+                }
+                if let Some(n) = out.get("negative_prompt") {
+                    prop_assert!(n.is_string(), "{:?}", out);
+                }
+                let has_w = out.get("width").is_some();
+                let has_h = out.get("height").is_some();
+                prop_assert_eq!(has_w, has_h, "width/height pairing {:?}", out);
+                if has_w {
+                    prop_assert!(
+                        out.get("width").and_then(Value::as_i64).map(|v| v >= 0).unwrap_or(false),
+                        "{:?}",
+                        out
+                    );
+                }
+                if out.get("software").is_none() {
+                    // Degenerate fallback: whole trimmed text as prompt, nothing else.
+                    prop_assert_eq!(out.len(), 1, "{:?}", out);
+                    prop_assert_eq!(
+                        out.get("prompt").and_then(Value::as_str),
+                        Some(text.trim()),
+                        "{:?}",
+                        out
+                    );
+                }
+            }
+
+            #[test]
+            fn a1111_parameters_preference(m in 1000i64..9999, choice in 0usize..5) {
+                let param_pos = format!("paramword{}", m);
+                let user_pos = format!("userword{}", m + 1);
+                let param_text = format!(
+                    "{}\nSteps: 20, Sampler: Euler, Seed: 7, Size: 512x512, Model: pm",
+                    param_pos
+                );
+                let user_text = format!(
+                    "{}\nSteps: 30, Sampler: Euler, Seed: 8, Size: 256x256, Model: um",
+                    user_pos
+                );
+                let params: Value = match choice {
+                    0 => json!(""),
+                    1 => json!("   "),
+                    2 => json!("false"),
+                    3 => json!("null"),
+                    _ => json!(param_text),
+                };
+                let raw = json!({"parameters": params, "user_comment": user_text});
+                let out = normalize_ai_metadata(&raw);
+                let expected: &str = match choice {
+                    0 | 1 => &user_pos,
+                    2 => "false",
+                    3 => "null",
+                    _ => &param_pos,
+                };
+                let prompt = out.get("prompt").and_then(Value::as_str);
+                prop_assert_eq!(
+                    prompt,
+                    Some(expected),
+                    "choice {} raw {:?} out {:?}",
+                    choice,
+                    raw,
+                    out
+                );
+            }
+
+            #[test]
+            fn xmp_packet_arbitrary_bytes(bytes in prop::collection::vec(0u8..=255, 0..256usize)) {
+                let out = parse_xmp_packet(&bytes);
+                for (k, v) in &out {
+                    prop_assert!(XMP_TARGETS.contains(&k.as_str()), "key {:?}", k);
+                    let s = v.as_str().unwrap_or_else(|| panic!("non-string {:?}", v));
+                    prop_assert!(!s.is_empty() && s.trim() == s, "value {:?}", s);
+                }
+                prop_assert_eq!(parse_xmp_packet(&bytes), out);
+            }
+
+            #[test]
+            fn xmp_packet_fragment_soup(
+                frags in prop::collection::vec(
+                    prop::sample::select(vec![
+                        "<x:xmpmeta>", "<rdf:Description", "exif:UserComment=\"", "hello",
+                        "\"", "</rdf:Description>", "</x:xmpmeta>", "<!--", "-->", "<![CDATA[",
+                        "]]>", "<?xpacket", "?>", "é", "<dc:description>", "</dc:description>",
+                        "prompt='x>y'", "<", ">", " ", "&amp;", "</exif:UserComment>",
+                        "<exif:UserComment>", "'",
+                    ]),
+                    0..12usize,
+                )
+            ) {
+                let text = frags.concat();
+                let out = parse_xmp_packet(text.as_bytes());
+                for (k, v) in &out {
+                    prop_assert!(XMP_TARGETS.contains(&k.as_str()), "key {:?}", k);
+                    let s = v.as_str().unwrap();
+                    prop_assert!(!s.is_empty() && s.trim() == s, "value {:?}", s);
+                }
+            }
+
+            #[test]
+            fn xmp_attr_value_and_quoting(
+                v in chars_from(
+                    vec!['a', 'B', '1', '_', ' ', '>', '=', '/', '-', '.', ',', 'é', '初'],
+                    20,
+                ),
+                single in prop::bool::ANY,
+                unquoted_word in safe_tag(),
+            ) {
+                let q = if single { '\'' } else { '"' };
+                let xml = format!(
+                    "<rdf:Description exif:UserComment={}{}{}/>",
+                    q, v, q
+                );
+                let out = parse_xmp_packet(xml.as_bytes());
+                if v.trim().is_empty() {
+                    prop_assert!(out.get("UserComment").is_none(), "{:?} for {:?}", out, xml);
+                } else {
+                    prop_assert_eq!(
+                        out.get("UserComment").and_then(Value::as_str),
+                        Some(v.trim()),
+                        "xml {:?}",
+                        xml
+                    );
+                }
+                // Unquoted attribute form (parser tolerant path).
+                let xml2 = format!("<rdf:Description exif:UserComment={}/>", unquoted_word);
+                let out2 = parse_xmp_packet(xml2.as_bytes());
+                prop_assert_eq!(
+                    out2.get("UserComment").and_then(Value::as_str),
+                    Some(unquoted_word.as_str()),
+                    "{:?}",
+                    xml2
+                );
+            }
+
+            #[test]
+            fn xmp_attr_entity_decoding(
+                pre in safe_tag(),
+                post in safe_tag(),
+            ) {
+                let xml = format!(
+                    "<rdf:Description exif:UserComment=\"{} &amp; &#39;x&#x27; {}\"/>",
+                    pre, post
+                );
+                let out = parse_xmp_packet(xml.as_bytes());
+                let expected = format!("{} & 'x' {}", pre, post);
+                prop_assert_eq!(
+                    out.get("UserComment").and_then(Value::as_str),
+                    Some(expected.as_str()),
+                    "{:?}",
+                    xml
+                );
+            }
+
+            #[test]
+            fn xmp_document_order(
+                a in chars_from(vec!['a', '1', '_', ' ', '>', 'é'], 10),
+                b in chars_from(vec!['b', '2', '_', ' ', '>', 'é', '"'], 10),
+                mode in 0usize..2,
+            ) {
+                let (xml, expected) = if mode == 0 {
+                    (
+                        format!(
+                            "<rdf:Description exif:UserComment=\"{}\"><exif:UserComment>{}</exif:UserComment></rdf:Description>",
+                            a, b
+                        ),
+                        if !a.trim().is_empty() {
+                            Some(a.trim().to_string())
+                        } else if !b.trim().is_empty() {
+                            Some(b.trim().to_string())
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    (
+                        format!(
+                            "<exif:UserComment exif:UserComment=\"{}\">{}</exif:UserComment>",
+                            a, b
+                        ),
+                        if !b.trim().is_empty() {
+                            Some(b.trim().to_string())
+                        } else if !a.trim().is_empty() {
+                            Some(a.trim().to_string())
+                        } else {
+                            None
+                        },
+                    )
+                };
+                let out = parse_xmp_packet(xml.as_bytes());
+                prop_assert_eq!(
+                    out.get("UserComment").and_then(Value::as_str).map(|s| s.to_string()),
+                    expected,
+                    "mode {} xml {:?} out {:?}",
+                    mode,
+                    xml,
+                    out
+                );
+            }
+
+            #[test]
+            fn xmp_truncated_structured(tag in safe_tag(), cut in 0usize..120) {
+                let xml = format!(
+                    "<x:xmpmeta><rdf:RDF><rdf:Description exif:UserComment=\"{}\"><dc:description><rdf:Alt><rdf:li>desc {}</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>",
+                    tag, tag
+                );
+                let bytes = xml.as_bytes();
+                let truncated = &bytes[..cut.min(bytes.len())];
+                let out = parse_xmp_packet(truncated);
+                for (k, v) in &out {
+                    prop_assert!(XMP_TARGETS.contains(&k.as_str()), "key {:?}", k);
+                    let s = v.as_str().unwrap();
+                    prop_assert!(!s.is_empty() && s.trim() == s, "value {:?}", s);
+                }
+            }
+
+            #[test]
+            fn exif_user_comment_bytes_arbitrary(bytes in prop::collection::vec(0u8..=255, 0..128usize)) {
+                let out = decode_exif_user_comment_bytes(&bytes);
+                if let Some(s) = &out {
+                    prop_assert!(!s.is_empty(), "{:?}", bytes);
+                    prop_assert_eq!(s.trim(), s.as_str());
+                    prop_assert!(!s.contains('\0'), "{:?}", s);
+                }
+                prop_assert_eq!(decode_exif_user_comment_bytes(&bytes), out);
+            }
+
+            #[test]
+            fn exif_user_comment_all_zero_none(len in 0usize..64) {
+                let bytes = vec![0u8; len];
+                prop_assert!(decode_exif_user_comment_bytes(&bytes).is_none());
+            }
+
+            #[test]
+            fn exif_user_comment_roundtrips(
+                words in prop::collection::vec(safe_tag(), 1..4usize),
+                mode in 0usize..3,
+            ) {
+                let text = words.join(" ");
+                let out = match mode {
+                    0 => {
+                        let mut b = b"ASCII\0\0\0".to_vec();
+                        b.extend_from_slice(text.as_bytes());
+                        decode_exif_user_comment_bytes(&b)
+                    }
+                    1 => {
+                        let mut b = b"UNICODE\0".to_vec();
+                        b.extend_from_slice(&[0xFF, 0xFE]);
+                        for u in text.encode_utf16() {
+                            b.extend_from_slice(&u.to_le_bytes());
+                        }
+                        decode_exif_user_comment_bytes(&b)
+                    }
+                    _ => decode_exif_user_comment_bytes(text.as_bytes()),
+                };
+                prop_assert_eq!(out.as_deref(), Some(text.as_str()), "mode {}", mode);
+
+                // Str decoder: plain text passes through trimmed; UNICODE prefix stripped.
+                let hello_in = format!("hello {}", text);
+                let hello_got = decode_exif_user_comment_str(&hello_in);
+                prop_assert_eq!(hello_got.as_deref(), Some(hello_in.trim()));
+                let unicode_in = format!("UNICODE {}", text);
+                let unicode_got = decode_exif_user_comment_str(&unicode_in);
+                prop_assert_eq!(unicode_got.as_deref(), Some(text.as_str()));
+                prop_assert!(decode_exif_user_comment_str("").is_none());
+                prop_assert!(decode_exif_user_comment_str("   ").is_none());
+            }
+
+            #[test]
+            fn swarmui_truthiness(prompt in json_pool(), neg in json_pool(), seed in json_pool()) {
+                let raw = json!({
+                    "sui_image_params": {
+                        "prompt": prompt, "negativeprompt": neg, "seed": seed, "steps": "20"
+                    }
+                });
+                let out = parse_swarmui(&raw).expect("swarmui container present");
+                prop_assert_eq!(
+                    out.get("software").and_then(Value::as_str),
+                    Some("SwarmUI")
+                );
+                let expect_str = |v: &Value| -> Option<String> {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                prop_assert_eq!(
+                    out.get("prompt").and_then(Value::as_str).map(|s| s.to_string()),
+                    expect_str(&prompt),
+                    "prompt {:?} -> {:?}",
+                    prompt,
+                    out
+                );
+                prop_assert_eq!(
+                    out.get("negative_prompt").and_then(Value::as_str).map(|s| s.to_string()),
+                    expect_str(&neg),
+                    "neg {:?} -> {:?}",
+                    neg,
+                    out
+                );
+                let expected_seed = coerce(&seed);
+                prop_assert_eq!(out.get("seed"), Some(&expected_seed), "{:?}", out);
+                prop_assert_eq!(out.get("steps"), Some(&json!(20)), "{:?}", out);
+            }
+
+            #[test]
+            fn fooocus_object_truthiness(prompt in json_pool()) {
+                let raw = json!({"fooocus": {"prompt": prompt, "base_model": "m1"}});
+                let out = parse_fooocus(&raw).expect("fooocus container present");
+                prop_assert_eq!(
+                    out.get("software").and_then(Value::as_str),
+                    Some("Fooocus")
+                );
+                if value_truthy(&prompt) {
+                    let expected_prompt = py_str(&prompt).trim().to_string();
+                    prop_assert_eq!(
+                        out.get("prompt").and_then(Value::as_str),
+                        Some(expected_prompt.as_str()),
+                        "prompt {:?} -> {:?}",
+                        prompt,
+                        out
+                    );
+                } else {
+                    prop_assert!(out.get("prompt").is_none(), "{:?} -> {:?}", prompt, out);
+                }
+                if let Some(p) = out.get("prompt") {
+                    prop_assert!(p.is_string(), "{:?}", out);
+                }
+                prop_assert_eq!(out.get("model").and_then(Value::as_str), Some("m1"));
+            }
+
+            #[test]
+            fn fooocus_text_generated(
+                pos_words in prop::collection::vec(safe_tag(), 1..4usize),
+                neg_words in prop::collection::vec(safe_tag(), 1..3usize),
+                w in 1i64..4096,
+                h in 1i64..4096,
+                sep in prop::sample::select(vec!["x", "*", "X", ",", " x "]),
+                seed in 0i64..1_000_000_000,
+                steps in 1i64..200,
+            ) {
+                let pos = pos_words.join(" ");
+                let neg = neg_words.join(" ");
+                let text = format!(
+                    "{}\nNegative prompt: {}\nResolution: {}{}{}\nBase Model: juggernautXL\nSampler: dpmpp_2m\nSchedule type: karras\nSeed: {}\nSteps: {}\nGuidance Scale: 6.5\nFooocus V2 Expansion: glow",
+                    pos, neg, w, sep, h, seed, steps
+                );
+                let out = parse_fooocus_metadata(&json!(text));
+                prop_assert_eq!(out.get("prompt").and_then(Value::as_str), Some(pos.as_str()), "{:?}", out);
+                prop_assert_eq!(
+                    out.get("negative_prompt").and_then(Value::as_str),
+                    Some(neg.as_str()),
+                    "{:?}",
+                    out
+                );
+                prop_assert_eq!(out.get("width"), Some(&json!(w)), "{:?}", out);
+                prop_assert_eq!(out.get("height"), Some(&json!(h)), "{:?}", out);
+                prop_assert_eq!(out.get("seed"), Some(&json!(seed)), "{:?}", out);
+                prop_assert_eq!(out.get("steps"), Some(&json!(steps)), "{:?}", out);
+                prop_assert_eq!(out.get("cfg_scale"), Some(&json!(6.5)), "{:?}", out);
+            }
+
+            #[test]
+            fn comfyui_graph_structured(
+                text in uni_string(40),
+                seed in prop_oneof![Just(json!(42)), Just(json!("12345")), Just(json!(0))],
+            ) {
+                let graph_value = json!({
+                    "1": {"class_type": "CLIPTextEncode", "inputs": {"text": text}},
+                    "2": {"class_type": "KSampler", "inputs": {"positive": ["1", 0], "seed": seed, "steps": 20}},
+                    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}}
+                });
+                let graph = graph_value.as_object().unwrap().clone();
+                let out = parse_comfyui_graph(&graph, false, &Value::Null);
+                prop_assert_eq!(
+                    out.get("software").and_then(Value::as_str),
+                    Some("ComfyUI")
+                );
+                if text.trim().is_empty() {
+                    prop_assert!(out.get("prompt").is_none(), "{:?}", out);
+                } else {
+                    prop_assert_eq!(
+                        out.get("prompt").and_then(Value::as_str),
+                        Some(text.trim()),
+                        "text {:?} -> {:?}",
+                        text,
+                        out
+                    );
+                }
+                let expected_seed = coerce(&seed);
+                prop_assert_eq!(out.get("seed"), Some(&expected_seed), "{:?}", out);
+                prop_assert_eq!(out.get("steps"), Some(&json!(20)), "{:?}", out);
+                if let Some(p) = out.get("prompt") {
+                    prop_assert!(p.is_string(), "{:?}", out);
+                }
+            }
+
+            #[test]
+            fn comfyui_litegraph_structured(
+                pos in phrase(),
+                neg_word in safe_tag(),
+                sampler in prop::sample::select(vec!["euler", "dpmpp_2m", "ddim"]),
+                seed in 0i64..1_000_000,
+                steps in 1i64..200,
+            ) {
+                prop_assume!(!pos.trim().is_empty());
+                let neg = format!("bad {}", neg_word);
+                let nodes = json!([
+                    {"type": "CLIPTextEncode", "widgets_values": [pos]},
+                    {"type": "CLIPTextEncode", "widgets_values": [neg]},
+                    {"type": "KSampler", "widgets_values": [seed, 0, steps, 7.0, sampler, "normal", 1.0]},
+                ]);
+                let arr = nodes.as_array().unwrap().clone();
+                let out = parse_comfyui_litegraph(&arr, false, &Value::Null);
+                prop_assert_eq!(
+                    out.get("prompt").and_then(Value::as_str),
+                    Some(pos.trim()),
+                    "{:?}",
+                    out
+                );
+                prop_assert_eq!(
+                    out.get("negative_prompt").and_then(Value::as_str),
+                    Some(neg.as_str()),
+                    "{:?}",
+                    out
+                );
+                prop_assert_eq!(out.get("seed"), Some(&json!(seed)), "{:?}", out);
+                prop_assert_eq!(out.get("steps"), Some(&json!(steps)), "{:?}", out);
+                prop_assert_eq!(
+                    out.get("sampler").and_then(Value::as_str),
+                    Some(sampler),
+                    "{:?}",
+                    out
+                );
+            }
+
+            #[test]
+            fn normalize_arbitrary_json_prompt_stays_string(
+                entries in prop::collection::vec(
+                    (
+                        prop::sample::select(vec![
+                            "prompt", "parameters", "description", "Comment",
+                            "user_comment", "fooocus", "sui_image_params", "workflow",
+                            "sui_extra_data", "invokeai_metadata", "Description",
+                        ]),
+                        json_pool(),
+                    ),
+                    0..6usize,
+                )
+            ) {
+                let mut obj = Map::new();
+                for (k, v) in &entries {
+                    obj.insert(k.to_string(), v.clone());
+                }
+                let raw = Value::Object(obj);
+                let out = normalize_ai_metadata(&raw);
+                prop_assert!(out.is_object(), "{:?} -> {:?}", raw, out);
+                if let Some(p) = out.get("prompt") {
+                    prop_assert!(p.is_string(), "prompt not string: {:?} -> {:?}", raw, out);
+                }
+                if let Some(n) = out.get("negative_prompt") {
+                    prop_assert!(n.is_string(), "negative not string: {:?}", out);
+                }
+                if let Some(sw) = out.get("software") {
+                    prop_assert!(sw.is_string(), "{:?}", out);
+                }
+                let prompt_nonempty = out
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if prompt_nonempty {
+                    let tags = out.get("prompt_tags").and_then(Value::as_array);
+                    prop_assert!(tags.is_some(), "missing prompt_tags: {:?} -> {:?}", raw, out);
+                    let strs: Vec<String> = tags
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.as_str().map(|s| s.to_string()).expect("tag not string"))
+                        .collect();
+                    assert_tag_invariants(&strs);
+                }
+            }
+
+            #[test]
+            fn normalize_fallback_prompt_string(desc in uni_string(32)) {
+                let out = normalize_ai_metadata(&json!({"description": desc}));
+                if desc.trim().is_empty() {
+                    prop_assert!(
+                        out.as_object().map(|o| o.is_empty()).unwrap_or(false),
+                        "expected empty object for {:?}, got {:?}",
+                        desc,
+                        out
+                    );
+                } else {
+                    prop_assert_eq!(
+                        out.get("prompt").and_then(Value::as_str),
+                        Some(desc.trim()),
+                        "{:?}",
+                        desc
+                    );
+                }
+                if let Some(p) = out.get("prompt") {
+                    prop_assert!(p.is_string(), "{:?}", out);
+                }
+            }
+
+            #[test]
+            fn classify_pos_neg_keywords(
+                words in prop::collection::vec(safe_tag(), 1..4usize),
+                neg_mode in 0usize..3,
+            ) {
+                let joined = words.join(" ");
+                let (text, is_neg) = match neg_mode {
+                    0 => (joined, false),
+                    1 => (format!("{} bad {}", words[0], words[0]), true),
+                    _ => (format!("low quality {}", words[0]), true),
+                };
+                let (pos, neg) = classify_pos_neg(std::slice::from_ref(&text));
+                if is_neg {
+                    prop_assert!(pos.is_empty() && neg == vec![text.clone()], "{:?} {:?}", pos, neg);
+                } else {
+                    prop_assert!(neg.is_empty() && pos == vec![text.clone()], "{:?} {:?}", pos, neg);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression_property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn uni_chars(max: usize) -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::char::any(), 0..max).prop_map(|v| v.into_iter().collect())
+    }
+
+    fn expected_comment_str(s: &str) -> Option<String> {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.starts_with("UNICODE") || t.starts_with("ASCII") {
+            // Upstream Python character slice, never a byte-index slice.
+            let rest: String = t.chars().skip(7).collect();
+            let rest = rest.trim();
+            if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            }
+        } else {
+            Some(t.to_string())
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// Regression: `decode_exif_user_comment_str` used byte slicing at
+        /// index 7, panicking on `"ASCII"`/short strings and splitting UTF-8
+        /// after an ASCII/UNICODE prefix. It now matches Python's safe
+        /// character slice for every input.
+        #[test]
+        fn exif_user_comment_str_arbitrary_never_panics(s in uni_chars(64)) {
+            prop_assert_eq!(decode_exif_user_comment_str(&s), expected_comment_str(&s));
+        }
+
+        #[test]
+        fn exif_user_comment_str_prefix_short_and_unicode(tail in uni_chars(48)) {
+            for prefix in ["ASCII", "ASCII\0\0\0", "UNICODE", "UNICODE\0"] {
+                let s = format!("{prefix}{tail}");
+                prop_assert_eq!(decode_exif_user_comment_str(&s), expected_comment_str(&s));
+            }
+        }
     }
 }

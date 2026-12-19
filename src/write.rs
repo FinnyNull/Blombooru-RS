@@ -970,6 +970,8 @@ pub async fn delete_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Datelike, NaiveDate, TimeZone};
+    use proptest::prelude::*;
 
     #[test]
     fn write_custom_date_explicit_semantics() {
@@ -980,5 +982,236 @@ mod tests {
         assert!(parse_write_custom_date("2090-01-01").is_some());
         assert!(parse_write_custom_date("0000-00-00 00:00:00").is_none());
         assert!(parse_write_custom_date("not-a-date").is_none());
+    }
+
+    // --- proptest: PATCH custom_date explicit-vs-automatic semantics ---
+
+    fn expected_utc(
+        y: i32,
+        mo: u32,
+        d: u32,
+        h: u32,
+        mi: u32,
+        se: u32,
+        offset_minutes: i64,
+    ) -> DateTime<Utc> {
+        let naive = NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, se)
+            .unwrap()
+            - chrono::Duration::minutes(offset_minutes);
+        Utc.from_utc_datetime(&naive)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_write_explicit_formats_round_trip(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            variant in 0u8..9,
+        ) {
+            let (s, exp_naive) = match variant {
+                0 => (
+                    format!("{:04}-{:02}-{:02}", y, mo, d),
+                    (y, mo, d, 0, 0, 0),
+                ),
+                1 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}", y, mo, d, h, mi),
+                    (y, mo, d, h, mi, 0),
+                ),
+                2 => (
+                    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                3 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                4 => (
+                    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                5 => (format!("{:04}{:02}{:02}", y, mo, d), (y, mo, d, 0, 0, 0)),
+                6 => (
+                    format!("{:04}{:02}{:02}T{:02}{:02}{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+                7 => (format!("{:02}/{:02}/{:04}", mo, d, y), (y, mo, d, 0, 0, 0)),
+                _ => (
+                    format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+                    (y, mo, d, h, mi, se),
+                ),
+            };
+            let (ey, emo, ed, eh, emi, ese) = exp_naive;
+            let expected = expected_utc(ey, emo, ed, eh, emi, ese, 0);
+            prop_assert_eq!(parse_write_custom_date(&s), Some(expected), "input {:?}", s);
+            // The write parser is the explicit parser: identical results.
+            prop_assert_eq!(
+                parse_write_custom_date(&s),
+                crate::update_source::parse_explicit_date(&s)
+            );
+        }
+
+        #[test]
+        fn prop_write_explicit_offset_is_converted_to_utc(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            off_h in -12i32..13,
+            off_m in 0i32..60,
+        ) {
+            let sign = if off_h < 0 { -1 } else { 1 };
+            let off_minutes = sign * (off_h.abs() * 60 + off_m) as i64;
+            // Keep the UTC instant inside the same representable range.
+            let s = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{:+03}:{:02}",
+                y, mo, d, h, mi, se, off_h, off_m
+            );
+            let expected = expected_utc(y, mo, d, h, mi, se, off_minutes);
+            prop_assert_eq!(parse_write_custom_date(&s), Some(expected), "input {:?}", s);
+        }
+
+        #[test]
+        fn prop_write_explicit_epoch_seconds_and_millis(
+            secs in 1_000_000_000i64..2_000_000_000,
+            millis in any::<bool>(),
+        ) {
+            let s = if millis {
+                format!("{}", secs * 1000)
+            } else {
+                format!("{}", secs)
+            };
+            let dt = parse_write_custom_date(&s).expect("epoch string parses explicitly");
+            prop_assert_eq!(dt.timestamp(), secs, "input {:?}", s);
+        }
+
+        #[test]
+        fn prop_write_explicit_bounds_vs_candidate_bounds(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..4,
+        ) {
+            let now_year = Utc::now().year();
+            let (year, expect_candidate) = match kind {
+                0 => ((1800 + (y - 1800) % 170), false),          // pre-1970
+                1 => ((1970 + (y - 1800) % 55), true),            // 1970..2024
+                2 => (now_year + 1 + (y - 1800) % 10, false),     // > now + 24h
+                _ => (2090, false),                               // far future
+            };
+            let day = if year == 1970 && mo == 1 && d == 1 { 2 } else { d };
+            let s = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                year, mo, day, h, mi, se
+            );
+            let expected = expected_utc(year, mo, day, h, mi, se, 0);
+            // Explicit PATCH dates are unbounded...
+            prop_assert_eq!(parse_write_custom_date(&s), Some(expected), "input {:?}", s);
+            // ...automatic candidates are bounded.
+            let cand = crate::uploads::parse_candidate_ts(&s);
+            if expect_candidate {
+                prop_assert_eq!(cand, Some(expected), "input {:?}", s);
+            } else {
+                prop_assert_eq!(cand, None, "input {:?}", s);
+            }
+        }
+
+        #[test]
+        fn prop_write_epoch_zero_and_1904_are_explicit_only(choice in 0u8..5) {
+            let s = [
+                "1970-01-01",
+                "1970-01-01T00:00:00Z",
+                "1970-01-01 00:00:00",
+                "1904-01-01",
+                "1904-01-01T00:00:00Z",
+            ][choice as usize];
+            prop_assert!(parse_write_custom_date(s).is_some(), "{:?}", s);
+            prop_assert_eq!(crate::uploads::parse_candidate_ts(s), None, "{:?}", s);
+            // The all-zero epoch string is a zero date: rejected by both.
+            prop_assert_eq!(parse_write_custom_date("0000000000"), None);
+        }
+
+        #[test]
+        fn prop_write_invalid_components_rejected(
+            y in 1900i32..2101,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..7,
+        ) {
+            let s = match kind {
+                0 => format!("{:04}-{:02}-{:02}", y, 0, d),
+                1 => format!("{:04}-{:02}-{:02}", y, 13, d),
+                2 => format!("{:04}-{:02}-{:02}", y, mo, 0),
+                3 => format!("{:04}-{:02}-{:02}", y, mo, 32),
+                4 => format!("{:04}-{:02}-{:02}T24:{:02}:{:02}", y, mo, d, mi, se),
+                5 => format!("{:04}-{:02}-{:02}T{:02}:60:{:02}", y, mo, d, h, se),
+                _ => format!("{:04}-{:02}-{:02}T{:02}:{:02}:61", y, mo, d, h, mi),
+            };
+            prop_assert_eq!(parse_write_custom_date(&s), None, "input {:?}", s);
+            prop_assert_eq!(crate::uploads::parse_candidate_ts(&s), None);
+        }
+
+        #[test]
+        fn prop_write_zero_and_partial_dates_rejected(
+            y in 1000i32..10000,
+            t in 0u8..3,
+        ) {
+            let s = match t {
+                0 => format!("{:04}", y),
+                1 => "0000-00-00".to_string(),
+                _ => "0000-00-00 00:00:00".to_string(),
+            };
+            prop_assert_eq!(parse_write_custom_date(&s), None, "input {:?}", s);
+        }
+
+        #[test]
+        fn prop_write_whitespace_only_is_none(
+            pad in prop::collection::vec(prop::sample::select(vec![' ', '\t', '\n', '\r']), 0..24),
+        ) {
+            let s: String = pad.into_iter().collect();
+            prop_assert_eq!(parse_write_custom_date(&s), None, "input {:?}", s);
+        }
+
+        #[test]
+        fn prop_write_padded_valid_date_parses_like_unpadded(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            lead in 0usize..5,
+            trail in 0usize..5,
+        ) {
+            let bare = format!("{:04}-{:02}-{:02}", y, mo, d);
+            let padded = format!("{}{}{}", " ".repeat(lead), bare, "\t".repeat(trail));
+            let expected = expected_utc(y, mo, d, 0, 0, 0, 0);
+            prop_assert_eq!(parse_write_custom_date(&padded), Some(expected));
+        }
+
+        #[test]
+        fn prop_write_arbitrary_strings_never_panic_and_agree_with_explicit(
+            s in prop::collection::vec(any::<char>(), 0..40).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let write = parse_write_custom_date(&s);
+            prop_assert_eq!(write, crate::update_source::parse_explicit_date(&s));
+            // Any automatically-acceptable date is acceptable explicitly,
+            // with the same instant; the converse (bounds) is covered above.
+            if let Some(cand) = crate::uploads::parse_candidate_ts(&s) {
+                prop_assert_eq!(write, Some(cand));
+            }
+        }
     }
 }

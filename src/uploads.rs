@@ -4861,6 +4861,8 @@ pub(crate) fn spawn_cleanup(base: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Datelike, Timelike};
+    use proptest::prelude::*;
 
     #[test]
     fn ids_have_upstream_shape() {
@@ -5221,5 +5223,878 @@ mod tests {
         );
         assert!(sanitize_entry_rel("../evil").is_none());
         assert!(sanitize_entry_rel("/abs/path").is_none());
+    }
+
+    // --- proptest: filename sanitizing / truncation / traversal ---
+
+    fn prop_tmp_bytes(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blombooru-uploads-prop-{}-{}",
+            std::process::id(),
+            name.replace(['.', '/', '\\'], "_")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name.replace(['/', '\\'], "_"));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_sanitize_filename_invariants(
+            s in prop::collection::vec(any::<char>(), 0..80)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let out = media_helpers::sanitize_filename(&s, "file");
+            prop_assert!(!out.is_empty() && out != "." && out != "..", "input={:?} out={:?}", s, out);
+            prop_assert!(out.len() <= 240, "len={} out={:?}", out.len(), out);
+            prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            prop_assert!(out.chars().all(|c| c != '/' && c != '\\' && c != '\0'), "out={:?}", out);
+            prop_assert_eq!(
+                Path::new(&out).file_name().map(|f| f.to_string_lossy().into_owned()),
+                Some(out.clone())
+            );
+        }
+
+        #[test]
+        fn prop_sanitize_filename_truncation_respects_utf8_boundaries(
+            ch in prop::sample::select(vec!['é', 'λ', '漢', 'ß']),
+            count in 1usize..300,
+            with_ext in any::<bool>(),
+        ) {
+            let ext = if with_ext { ".png" } else { "" };
+            let input = format!("{}{}", ch.to_string().repeat(count), ext);
+            let out = media_helpers::sanitize_filename(&input, "file");
+            prop_assert!(out.len() <= 240, "out len={}", out.len());
+            prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            let stem = if with_ext {
+                prop_assert!(out.ends_with(".png"), "out={:?}", out);
+                &out[..out.len() - 4]
+            } else {
+                &out[..]
+            };
+            // No partial UTF-8 sequence: the stem is a whole number of
+            // copies of the (multi-byte) input char.
+            prop_assert_eq!(stem.len() % ch.len_utf8(), 0, "stem={:?}", stem);
+            prop_assert!(stem.chars().all(|c| c == ch), "stem={:?}", stem);
+            prop_assert!(!stem.contains("/"));
+        }
+
+        #[test]
+        fn prop_sanitize_filename_max_respects_limit(
+            ch in prop::sample::select(vec!['é', 'λ', '漢', 'ß']),
+            count in 1usize..300,
+            max_bytes in 32usize..301,
+        ) {
+            let input = format!("{}.png", ch.to_string().repeat(count));
+            let out = media_helpers::sanitize_filename_max(&input, "file", max_bytes);
+            prop_assert!(out.len() <= max_bytes, "len={} max={} out={:?}", out.len(), max_bytes, out);
+            prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            prop_assert!(out.ends_with(".png"));
+        }
+
+        #[test]
+        fn prop_clean_basename_has_no_directory_part(
+            s in prop::collection::vec(any::<char>(), 0..48)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let out = clean_basename(&s);
+            prop_assert!(!out.is_empty() && out != "." && out != "..", "input={:?} out={:?}", s, out);
+            prop_assert!(!out.contains('/'), "input={:?} out={:?}", s, out);
+            if cfg!(windows) {
+                prop_assert!(!out.contains('\\'), "input={:?} out={:?}", s, out);
+            }
+        }
+
+        #[test]
+        fn prop_bare_filename_ok_accepts_plain_names(
+            stem in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1', '_', '-']),
+                1..20,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            with_ext in any::<bool>(),
+        ) {
+            let name = if with_ext {
+                format!("{}.png", stem)
+            } else {
+                stem.clone()
+            };
+            prop_assert!(bare_filename_ok(&name), "name={:?}", name);
+        }
+
+        #[test]
+        fn prop_bare_filename_ok_rejects_separators_and_special(
+            stem in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1', '_', '-']),
+                1..16,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            bad in prop::sample::select(vec!['/', '\\', '\0']),
+            pos_seed in 0usize..64,
+        ) {
+            let mut chars: Vec<char> = stem.chars().collect();
+            let pos = pos_seed % (chars.len() + 1);
+            chars.insert(pos, bad);
+            let name: String = chars.into_iter().collect();
+            prop_assert!(!bare_filename_ok(&name), "name={:?}", name);
+            prop_assert!(!bare_filename_ok(""));
+            prop_assert!(!bare_filename_ok("."));
+            prop_assert!(!bare_filename_ok(".."));
+        }
+
+        #[test]
+        fn prop_sanitize_entry_rel_invariants(
+            s in prop::collection::vec(any::<char>(), 0..48)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            if let Some(rel) = sanitize_entry_rel(&s) {
+                prop_assert!(!rel.starts_with('/'), "rel={:?}", rel);
+                prop_assert!(!rel.contains('\\'), "rel={:?}", rel);
+                for comp in rel.split('/') {
+                    prop_assert!(!comp.is_empty() && comp != "." && comp != "..", "rel={:?}", rel);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_sanitize_entry_rel_accepts_relative_paths(
+            comps in prop::collection::vec(
+                prop::collection::vec(
+                    prop::sample::select(vec!['a', 'b', '1', '_', '-']),
+                    1..8,
+                ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+                1..5,
+            ),
+            backslash in any::<bool>(),
+        ) {
+            let sep = if backslash { "\\" } else { "/" };
+            let input = comps.join(sep);
+            let expected = comps.join("/");
+            prop_assert_eq!(sanitize_entry_rel(&input), Some(expected), "input={:?}", input);
+        }
+
+        #[test]
+        fn prop_sanitize_entry_rel_rejects_traversal(
+            rest in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1', '_', '-']),
+                1..8,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            prefix in prop::sample::select(vec!["../", "..\\", "/", "a/../../", "./../", "//"]),
+        ) {
+            let input = format!("{}{}", prefix, rest);
+            prop_assert_eq!(sanitize_entry_rel(&input), None, "input={:?}", input);
+        }
+
+        #[test]
+        fn prop_sanitize_entry_rel_drops_dot_segments(
+            a in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1']),
+                1..6,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            b in prop::collection::vec(
+                prop::sample::select(vec!['x', 'y', '2']),
+                1..6,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let input = format!("./{}/./{}", a, b);
+            prop_assert_eq!(
+                sanitize_entry_rel(&input),
+                Some(format!("{}/{}", a, b)),
+                "input={:?}",
+                input
+            );
+        }
+
+        #[test]
+        fn prop_archive_zip_extraction_never_escapes_dest(
+            seed in any::<u32>(),
+            payload in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "blombooru-prop-zip-{}-{}",
+                std::process::id(),
+                seed % 100_000
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dest = dir.join("extracted");
+            let evil_name = format!("evil{}.txt", seed % 100_000);
+            let good_rel = format!("sub{}/a.txt", seed % 100);
+            let make = |with_bad: bool| -> Result<PathBuf, String> {
+                let archive_path = dir.join("test.zip");
+                let file = std::fs::File::create(&archive_path).map_err(|e| e.to_string())?;
+                let mut zw = zip::ZipWriter::new(file);
+                let opts: zip::write::SimpleFileOptions =
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored);
+                {
+                    use std::io::Write as _;
+                    zw.start_file(&good_rel, opts).map_err(|e| e.to_string())?;
+                    zw.write_all(&payload).map_err(|e| e.to_string())?;
+                    if with_bad {
+                        for bad in [
+                            format!("../{}", evil_name),
+                            format!("../../{}", evil_name),
+                            format!("/abs/{}", evil_name),
+                            format!("a/../../{}", evil_name),
+                        ] {
+                            if zw.start_file(&bad, opts).is_ok() {
+                                let _ = zw.write_all(b"evil");
+                            }
+                        }
+                    }
+                }
+                zw.finish().map_err(|e| e.to_string())?;
+                Ok(archive_path)
+            };
+            // The zip writer may itself reject traversal names; in that
+            // case rebuild with only the good entry. Either way the
+            // extractor must only ever write inside dest.
+            let archive_path = match make(true) {
+                Ok(p) => p,
+                Err(_) => make(false).unwrap(),
+            };
+            extract_archive_file(&archive_path, &dest).unwrap();
+            for f in collect_extracted_files(&dest) {
+                prop_assert!(f.starts_with(&dest), "escaped: {:?}", f);
+            }
+            let good = std::fs::read(dest.join(&good_rel)).unwrap_or_default();
+            prop_assert_eq!(&good, &payload);
+            prop_assert!(!dir.join(&evil_name).exists(), "evil escaped to {:?}", dir.join(&evil_name));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_hash_file_md5_format_and_determinism(
+            seed in any::<u32>(),
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+            other in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let path = prop_tmp_bytes(&format!("md5-{}.bin", seed % 100_000), &bytes);
+            let h1 = crate::media::hash_file_md5(&path).unwrap();
+            let h2 = crate::media::hash_file_md5(&path).unwrap();
+            prop_assert_eq!(&h1, &h2);
+            prop_assert_eq!(h1.len(), 32);
+            prop_assert!(h1.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)), "hash={}", h1);
+            if bytes != other {
+                let path2 = prop_tmp_bytes(&format!("md5b-{}.bin", seed % 100_000), &other);
+                let h3 = crate::media::hash_file_md5(&path2).unwrap();
+                prop_assert_ne!(&h1, &h3);
+            }
+        }
+
+        #[test]
+        fn prop_hash_file_md5_known_vectors(choice in 0u8..3) {
+            let (data, expected): (&[u8], &str) = match choice {
+                0 => (b"", "d41d8cd98f00b204e9800998ecf8427e"),
+                1 => (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+                _ => (
+                    b"The quick brown fox jumps over the lazy dog",
+                    "9e107d9d372bb6826bd81d3542a419d6",
+                ),
+            };
+            let path = prop_tmp_bytes(&format!("md5vec-{}.bin", choice), data);
+            let got = crate::media::hash_file_md5(&path).unwrap();
+            prop_assert_eq!(got.as_str(), expected);
+        }
+
+        #[test]
+        fn prop_valid_chunk_id_matches_spec(
+            s in prop::collection::vec(any::<char>(), 0..40)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            let expected = s.len() == 36
+                && s.chars()
+                    .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c));
+            prop_assert_eq!(valid_chunk_id(&s), expected, "s={:?}", s);
+        }
+
+        #[test]
+        fn prop_valid_chunk_id_generated_and_mutated(length_delta in -2i32..3, uppercase in any::<bool>()) {
+            let bytes: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(37)).collect();
+            let h: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            let id = format!(
+                "{}-{}-{}-{}-{}",
+                &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]
+            );
+            prop_assert!(valid_chunk_id(&id));
+            if uppercase {
+                let mut chars: Vec<char> = id.chars().collect();
+                if let Some(pos) = chars.iter().position(|c| ('a'..='f').contains(c)) {
+                    chars[pos] = chars[pos].to_ascii_uppercase();
+                    let mutated: String = chars.into_iter().collect();
+                    prop_assert!(!valid_chunk_id(&mutated), "mutated={}", mutated);
+                }
+            }
+            let mut sized = id.clone();
+            if length_delta > 0 {
+                for _ in 0..length_delta {
+                    sized.push('a');
+                }
+            } else {
+                for _ in 0..(-length_delta) {
+                    sized.pop();
+                }
+            }
+            if length_delta != 0 {
+                prop_assert!(!valid_chunk_id(&sized), "sized={}", sized);
+            }
+        }
+
+        #[test]
+        fn prop_fnmatch_glob_invariants(
+            name in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', '1', '_']),
+                0..12,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            digit in 0u8..10,
+            letter in prop::sample::select(vec!['a', 'x', 'Z']),
+        ) {
+            let pat_star_prefix = format!("*{}", name);
+            let pat_star_suffix = format!("{}*", name);
+            let pat_star_both = format!("*{}*", name);
+            let pat_questions = "?".repeat(name.chars().count());
+            let dch = (b'0' + digit) as char;
+            let x_digit = format!("x_{}", dch);
+            let x_letter = format!("x_{}", letter);
+            prop_assert!(fnmatch_name(&name, &name));
+            prop_assert!(fnmatch_name("*", &name));
+            prop_assert!(fnmatch_name(&pat_star_prefix, &name));
+            prop_assert!(fnmatch_name(&pat_star_suffix, &name));
+            prop_assert!(fnmatch_name(&pat_star_both, &name));
+            prop_assert!(fnmatch_name(&pat_questions, &name));
+            prop_assert!(fnmatch_name(&x_digit, &x_digit));
+            prop_assert!(fnmatch_name("x_[0-9]", &x_digit));
+            prop_assert!(!fnmatch_name("x_[0-9]", &x_letter));
+            prop_assert!(fnmatch_name("x_[!0-9]", &x_letter));
+            prop_assert!(!fnmatch_name("x_[!0-9]", &x_digit));
+            if !name.is_empty() {
+                let wrong_first = if name.starts_with('~') { '#' } else { '~' };
+                let mutated = format!("{}{}", wrong_first, &name[name.char_indices().nth(1).map(|(i, _)| i).unwrap_or(name.len())..]);
+                prop_assert!(!fnmatch_name(&mutated, &name), "mutated={:?} name={:?}", mutated, name);
+            }
+        }
+    }
+
+    // --- proptest: implication expansion closure / cycles / seeding ---
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_implication_expansion_closure_and_cycles(
+            specs in prop::collection::vec((0u8..7, 0u8..6, 1u8..7), 0..7),
+            mask in any::<u32>(),
+            extra_ears in any::<bool>(),
+        ) {
+            let name_by_id: HashMap<i32, String> = [
+                (1, "cat_ears"),
+                (2, "human"),
+                (3, "animal_humanoid"),
+                (4, "striped_socks"),
+                (5, "nekomimi"),
+                (6, "new_ears"),
+            ]
+            .iter()
+            .map(|(id, n)| (*id, n.to_string()))
+            .collect();
+            let rules: Vec<PreviewImplicationRule> = specs
+                .iter()
+                .map(|(tc, pc, imp)| {
+                    let target_ids = match tc {
+                        1 => vec![1],
+                        2 => vec![2],
+                        3 => vec![3],
+                        4 => vec![4],
+                        5 => vec![5],
+                        6 => vec![6],
+                        _ => vec![],
+                    };
+                    let patterns = match pc {
+                        1 => vec!["*_ears".to_string()],
+                        2 => vec!["*_socks".to_string()],
+                        3 => vec!["human".to_string()],
+                        4 => vec!["*".to_string()],
+                        5 => vec!["*_tag".to_string()],
+                        _ => vec![],
+                    };
+                    PreviewImplicationRule {
+                        target_ids,
+                        patterns,
+                        implied_ids: vec![*imp as i32],
+                    }
+                })
+                .collect();
+            let initial_ids: HashSet<i32> = (1..=6)
+                .filter(|id| mask & (1u32 << (id - 1)) != 0)
+                .collect();
+            let mut initial_names: HashSet<String> = initial_ids
+                .iter()
+                .filter_map(|id| name_by_id.get(id).cloned())
+                .collect();
+            if extra_ears {
+                initial_names.insert("fresh_ears".to_string());
+            }
+
+            // Preview (name-aware) expansion.
+            let add = expand_preview_implications(&initial_ids, &initial_names, &rules, &name_by_id);
+            let add_ids: Vec<i32> = add.iter().map(|(id, _)| *id).collect();
+            let add_set: HashSet<i32> = add_ids.iter().copied().collect();
+            prop_assert_eq!(add_set.len(), add_ids.len(), "preview additions must be unique: {:?}", add_ids);
+            prop_assert!(add_set.is_disjoint(&initial_ids), "preview re-added initial {:?}", add_ids);
+            for (id, groups) in &add {
+                prop_assert!(name_by_id.contains_key(id));
+                prop_assert!(!initial_names.contains(&name_by_id[id].to_lowercase()));
+                prop_assert!(!groups.is_empty());
+                prop_assert!(groups.iter().all(|g| !g.is_empty()));
+            }
+            // Closure: re-expanding from initial+additions adds nothing new.
+            let ids2: HashSet<i32> = initial_ids.union(&add_set).copied().collect();
+            let mut names2 = initial_names.clone();
+            for id in &add_set {
+                names2.insert(name_by_id[id].to_lowercase());
+            }
+            let add2 = expand_preview_implications(&ids2, &names2, &rules, &name_by_id);
+            prop_assert!(
+                add2.iter().all(|(id, _)| !ids2.contains(id)),
+                "preview closure additions: {:?}",
+                add2
+            );
+
+            // Commit (two-phase) expansion, unseeded.
+            let cadd = expand_implications_with_sources(
+                &initial_ids,
+                &HashSet::new(),
+                None,
+                &rules,
+                &name_by_id,
+            );
+            let cids: Vec<i32> = cadd.iter().map(|(id, _)| *id).collect();
+            let cset: HashSet<i32> = cids.iter().copied().collect();
+            prop_assert_eq!(cset.len(), cids.len(), "commit additions must be unique: {:?}", cids);
+            prop_assert!(cset.is_disjoint(&initial_ids));
+            let cids2: HashSet<i32> = initial_ids.union(&cset).copied().collect();
+            let cadd2 = expand_implications_with_sources(
+                &cids2,
+                &HashSet::new(),
+                None,
+                &rules,
+                &name_by_id,
+            );
+            prop_assert!(
+                cadd2.iter().all(|(id, _)| !cids2.contains(id)),
+                "commit closure additions: {:?}",
+                cadd2
+            );
+        }
+
+        #[test]
+        fn prop_new_proposed_name_triggers_pattern_rules(
+            suffix in prop::sample::select(vec!["ears", "socks", "tail"]),
+            with_new in any::<bool>(),
+            target_mode in any::<bool>(),
+        ) {
+            let name_by_id: HashMap<i32, String> = [
+                (1, "plain_tag".to_string()),
+                (5, "nekomimi".to_string()),
+            ]
+            .into_iter()
+            .collect();
+            let pattern = format!("*_{}", suffix);
+            let rules = vec![PreviewImplicationRule {
+                target_ids: if target_mode { vec![1] } else { vec![] },
+                patterns: vec![pattern],
+                implied_ids: vec![5],
+            }];
+            let initial_ids: HashSet<i32> = [1].into_iter().collect();
+            let mut initial_names: HashSet<String> = ["plain_tag".to_string()].into_iter().collect();
+            if with_new {
+                initial_names.insert(format!("new_{}", suffix));
+            }
+            let expected: Vec<i32> = if with_new { vec![5] } else { vec![] };
+            let preview = expand_preview_implications(&initial_ids, &initial_names, &rules, &name_by_id);
+            prop_assert_eq!(
+                preview.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expected.clone(),
+                "preview with_new={} target_mode={}",
+                with_new,
+                target_mode
+            );
+            // Commit-time: the proposed tag has just been created (id 1 is
+            // the base tag; the pattern name arrives via extra_names).
+            let extra: HashSet<String> = if with_new {
+                [format!("new_{}", suffix)].into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            let commit = expand_implications_with_sources(
+                &initial_ids,
+                &extra,
+                None,
+                &rules,
+                &name_by_id,
+            );
+            prop_assert_eq!(
+                commit.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expected,
+                "commit with_new={} target_mode={}",
+                with_new,
+                target_mode
+            );
+        }
+
+        #[test]
+        fn prop_seed_chain_phase_behavior(
+            chain_extra in 0i32..5,
+            seed_choice in 0u8..4,
+        ) {
+            let chain_len = (chain_extra + 2) as usize;
+            let seed_id = 1i32;
+            let chain: Vec<i32> = (0..chain_len).map(|i| 10 + i as i32).collect();
+            let other_id = 20i32;
+            let other_implied = 21i32;
+            let mut name_by_id: HashMap<i32, String> = HashMap::new();
+            for id in std::iter::once(seed_id)
+                .chain(chain.iter().copied())
+                .chain([other_id, other_implied])
+            {
+                name_by_id.insert(id, format!("t{}", id));
+            }
+            let mut rules = vec![PreviewImplicationRule {
+                target_ids: vec![seed_id],
+                patterns: vec![],
+                implied_ids: vec![chain[0]],
+            }];
+            for w in chain.windows(2) {
+                rules.push(PreviewImplicationRule {
+                    target_ids: vec![w[0]],
+                    patterns: vec![],
+                    implied_ids: vec![w[1]],
+                });
+            }
+            rules.push(PreviewImplicationRule {
+                target_ids: vec![other_id],
+                patterns: vec![],
+                implied_ids: vec![other_implied],
+            });
+            let initial_ids: HashSet<i32> = [seed_id, other_id].into_iter().collect();
+
+            let seed_names = |id: i32| -> HashSet<String> {
+                [name_by_id[&id].clone()].into_iter().collect()
+            };
+            let (seed, expected): (Option<HashSet<String>>, Vec<i32>) = match seed_choice {
+                0 => (Some(seed_names(seed_id)), chain.clone()),
+                1 => (Some(seed_names(other_id)), vec![other_implied]),
+                2 => (Some(HashSet::new()), vec![]),
+                _ => (Some(["t999".to_string()].into_iter().collect()), vec![]),
+            };
+            let seeded = expand_implications_with_sources(
+                &initial_ids,
+                &HashSet::new(),
+                seed.as_ref(),
+                &rules,
+                &name_by_id,
+            );
+            prop_assert_eq!(
+                seeded.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expected,
+                "seed_choice={}",
+                seed_choice
+            );
+            // Unseeded, every rule fires. The chain advances one phase per
+            // depth pass and the unrelated rule fires in the first pass,
+            // so the order is [chain0, other, chain1, chain2, ...].
+            let plain = expand_implications_with_sources(
+                &initial_ids,
+                &HashSet::new(),
+                None,
+                &rules,
+                &name_by_id,
+            );
+            let mut expect_all = vec![chain[0], other_implied];
+            expect_all.extend(chain[1..].iter().copied());
+            prop_assert_eq!(
+                plain.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expect_all
+            );
+        }
+    }
+
+    // --- proptest: date bounds / automatic fallback (resolve_date) ---
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_candidate_implies_explicit_for_arbitrary_strings(
+            s in prop::collection::vec(any::<char>(), 0..40)
+                .prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+        ) {
+            if let Some(cand) = parse_candidate_ts(&s) {
+                prop_assert_eq!(parse_ts(&s), Some(cand), "input={:?}", s);
+            }
+        }
+
+        #[test]
+        fn prop_candidate_bounds_by_year_category(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..4,
+        ) {
+            let now_year = Utc::now().year();
+            let (year, expect_candidate) = match kind {
+                0 => (1800 + (y - 1800) % 170, false),
+                1 => (1970 + (y - 1800) % 55, true),
+                2 => (now_year + 1 + (y - 1800) % 10, false),
+                _ => (2090, false),
+            };
+            let day = if year == 1970 && mo == 1 && d == 1 && h == 0 && mi == 0 && se == 0 {
+                2
+            } else {
+                d
+            };
+            let s = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, mo, day, h, mi, se);
+            let explicit = parse_ts(&s).expect("valid components parse explicitly");
+            prop_assert_eq!(explicit.year(), year);
+            prop_assert_eq!(explicit.month(), mo);
+            prop_assert_eq!(explicit.day(), day);
+            let cand = parse_candidate_ts(&s);
+            if expect_candidate {
+                prop_assert_eq!(cand, Some(explicit), "input={}", s);
+            } else {
+                prop_assert_eq!(cand, None, "input={}", s);
+            }
+        }
+
+        #[test]
+        fn prop_parse_ts_generated_formats(
+            y in 1800i32..2201,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            variant in 0u8..6,
+        ) {
+            let (s, time) = match variant {
+                0 => (format!("{:04}-{:02}-{:02}", y, mo, d), (0, 0, 0)),
+                1 => (format!("{:04}-{:02}-{:02}T{:02}:{:02}", y, mo, d, h, mi), (h, mi, 0)),
+                2 => (
+                    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+                    (h, mi, se),
+                ),
+                3 => (format!("{:04}{:02}{:02}", y, mo, d), (0, 0, 0)),
+                4 => (
+                    format!("{:04}{:02}{:02}T{:02}{:02}{:02}", y, mo, d, h, mi, se),
+                    (h, mi, se),
+                ),
+                _ => (format!("{:02}/{:02}/{:04}", mo, d, y), (0, 0, 0)),
+            };
+            let (eh, emi, ese) = time;
+            let dt = parse_ts(&s).expect("generated format parses");
+            prop_assert_eq!((dt.year(), dt.month(), dt.day()), (y, mo, d), "input={}", s);
+            prop_assert_eq!((dt.hour(), dt.minute(), dt.second()), (eh, emi, ese), "input={}", s);
+        }
+
+        #[test]
+        fn prop_parse_ts_invalid_components_rejected(
+            y in 1900i32..2101,
+            mo in 1u32..13,
+            d in 1u32..29,
+            h in 0u32..24,
+            mi in 0u32..60,
+            se in 0u32..60,
+            kind in 0u8..6,
+        ) {
+            let s = match kind {
+                0 => format!("{:04}-00-{:02}", y, d),
+                1 => format!("{:04}-13-{:02}", y, d),
+                2 => format!("{:04}-{:02}-00", y, mo),
+                3 => format!("{:04}-{:02}-32", y, mo),
+                4 => format!("{:04}-{:02}-{:02}T24:{:02}:{:02}", y, mo, d, mi, se),
+                _ => format!("{:04}-{:02}-{:02}T{:02}:60:{:02}", y, mo, d, h, se),
+            };
+            prop_assert_eq!(parse_ts(&s), None, "input={}", s);
+            prop_assert_eq!(parse_candidate_ts(&s), None, "input={}", s);
+        }
+
+        #[test]
+        fn prop_resolve_date_priority_and_fallback(
+            explicit_c in 0u8..5,
+            booru_c in 0u8..5,
+            sidecar_c in 0u8..5,
+            client_c in 0u8..5,
+            embedded in any::<bool>(),
+            oob_future in any::<bool>(),
+            vy in 1971i32..2025,
+            vmo in 1u32..13,
+            vd in 1u32..29,
+        ) {
+            let valid_s = format!("{:04}-{:02}-{:02}T12:30:45Z", vy, vmo, vd);
+            let oob_year = if oob_future { 2099 } else { 1890 };
+            let oob_s = format!("{:04}-01-15T12:00:00Z", oob_year);
+            let pick = |c: u8| -> Option<String> {
+                match c {
+                    0 => None,
+                    1 => Some("   ".to_string()),
+                    2 => Some("garbage".to_string()),
+                    3 => Some(oob_s.clone()),
+                    _ => Some(valid_s.clone()),
+                }
+            };
+            let (explicit, booru, sidecar, client) = (
+                pick(explicit_c),
+                pick(booru_c),
+                pick(sidecar_c),
+                pick(client_c),
+            );
+            let embedded_dt = if embedded {
+                Some(parse_candidate_ts(&valid_s).unwrap())
+            } else {
+                None
+            };
+            let result = resolve_date(
+                explicit.as_deref(),
+                booru.as_deref(),
+                sidecar.as_deref(),
+                embedded_dt,
+                client.as_deref(),
+            );
+            // Expected origin under the documented priority.
+            let expected: Result<&str, ()> = if explicit_c == 2 {
+                Err(())
+            } else if explicit_c == 3 || explicit_c == 4 {
+                Ok("explicit")
+            } else if booru_c == 4 {
+                Ok("booru")
+            } else if sidecar_c == 4 {
+                Ok("sidecar")
+            } else if embedded {
+                Ok("exif")
+            } else if client_c == 4 {
+                Ok("client")
+            } else {
+                Ok("default")
+            };
+            match (result, expected) {
+                (Err((status, _detail)), Err(())) => {
+                    prop_assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                }
+                (Ok((iso, origin)), Ok(exp_origin)) => {
+                    prop_assert_eq!(origin.as_str(), exp_origin);
+                    if exp_origin == "default" {
+                        prop_assert!(parse_ts(&iso).is_some());
+                    } else {
+                        let exp_dt = match exp_origin {
+                            "explicit" => {
+                                if explicit_c == 3 {
+                                    parse_ts(&oob_s).unwrap()
+                                } else {
+                                    parse_ts(&valid_s).unwrap()
+                                }
+                            }
+                            "exif" => embedded_dt.unwrap(),
+                            _ => parse_candidate_ts(&valid_s).unwrap(),
+                        };
+                        prop_assert_eq!(iso, iso_of(&exp_dt), "origin={}", exp_origin);
+                    }
+                }
+                (got, exp) => {
+                    prop_assert!(false, "got={:?} exp={:?} choices e{} b{} s{} c{} emb{}",
+                        got.map(|(i, o)| (i.len(), o)), exp,
+                        explicit_c, booru_c, sidecar_c, client_c, embedded);
+                }
+            }
+        }
+    }
+
+    // --- proptest: sidecar matching rules (via parse_sidecars) ---
+
+    fn prop_settings(seed: u32) -> crate::config::Settings {
+        let dir = std::env::temp_dir().join(format!(
+            "blombooru-prop-settings-{}-{}",
+            std::process::id(),
+            seed % 100_000
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::config::Settings::load_at(dir)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        #[test]
+        fn prop_sidecar_exact_beats_stem_case_insensitive(
+            seed in any::<u32>(),
+            base in prop::collection::vec(
+                prop::sample::select(vec!['a', 'b', 'c', '1', '2', '_']),
+                3..12,
+            ).prop_map(|v: Vec<char>| v.into_iter().collect::<String>()),
+            case_mode in 0u8..3,
+            stem_first in any::<bool>(),
+            present in 0u8..4,
+        ) {
+            let apply_case = |s: &str| -> String {
+                match case_mode {
+                    0 => s.to_lowercase(),
+                    1 => s.to_uppercase(),
+                    _ => {
+                        let mut cs = s.chars();
+                        match cs.next() {
+                            Some(f) => f.to_uppercase().collect::<String>() + cs.as_str(),
+                            None => String::new(),
+                        }
+                    }
+                }
+            };
+            let exact_desc = format!("exact{}", seed % 100_000);
+            let stem_desc = format!("stem{}", seed % 100_000);
+            let sib = |name: String, desc: &str| -> (String, Vec<u8>) {
+                (
+                    name,
+                    serde_json::to_vec(&json!({"category": "danbooru", "description": desc})).unwrap(),
+                )
+            };
+            let exact = sib(apply_case(&format!("{}.png.json", base)), &exact_desc);
+            let stem = sib(apply_case(&format!("{}.json", base)), &stem_desc);
+            let wrong = sib(
+                apply_case(&format!("{}_other.json", base)),
+                "wrongdesc",
+            );
+            let mut siblings: Vec<(String, Vec<u8>)> = match present {
+                0 => vec![exact.clone(), stem.clone()],
+                1 => vec![exact.clone()],
+                2 => vec![stem.clone()],
+                _ => vec![wrong],
+            };
+            if stem_first {
+                siblings.reverse();
+            }
+            let settings = prop_settings(seed);
+            let media_name = format!("{}.png", base);
+            let media = Path::new(&media_name);
+            let parsed = crate::sidecar_parsers::parse_sidecars(media, &siblings, &settings);
+            match present {
+                0 | 1 => {
+                    prop_assert_eq!(parsed.parser_name.as_deref(), Some("gallery-dl"));
+                    prop_assert_eq!(parsed.description.as_deref(), Some(exact_desc.as_str()));
+                }
+                2 => {
+                    prop_assert_eq!(parsed.parser_name.as_deref(), Some("gallery-dl"));
+                    prop_assert_eq!(parsed.description.as_deref(), Some(stem_desc.as_str()));
+                }
+                _ => {
+                    prop_assert_ne!(parsed.parser_name.as_deref(), Some("gallery-dl"));
+                    prop_assert!(parsed.description.as_deref() != Some("wrongdesc"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&settings.base_dir);
+        }
     }
 }

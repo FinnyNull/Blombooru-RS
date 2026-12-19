@@ -2292,3 +2292,243 @@ mod tests {
         assert_eq!(out, vec![json!([1, 9]), json!([9]), json!([3])]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Property tests (historical bug fixes as invariants; bounded strategies)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const FIELD_CHARS: &[char] = &[
+        'a', 'b', '1', ' ', ',', '"', '\n', '\r', '_', '-', 'é', '\t',
+    ];
+
+    fn text_from(alphabet: &'static [char], max: u32) -> impl Strategy<Value = String> {
+        prop::collection::vec(0..alphabet.len(), 0..=max as usize)
+            .prop_map(move |idx| idx.into_iter().map(|i| alphabet[i]).collect())
+    }
+
+    /// CSV-encode one field the way a standards-compliant writer would.
+    fn csv_encode_field(f: &str) -> String {
+        if f.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", f.replace('"', "\"\""))
+        } else {
+            f.to_string()
+        }
+    }
+
+    fn csv_encode(rows: &[Vec<String>]) -> String {
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|f| csv_encode_field(f))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn csv_quote_comma_newline_roundtrip(
+            rows_in in prop::collection::vec(
+                prop::collection::vec(text_from(FIELD_CHARS, 10), 1..5),
+                0..5,
+            ),
+            trailing_newline in any::<bool>(),
+        ) {
+            // parse_csv drops all-empty rows; normalise the expectation accordingly.
+            let mut expected_rows: Vec<Vec<String>> = Vec::new();
+            for row in &rows_in {
+                if row.iter().any(|f| !f.is_empty()) {
+                    expected_rows.push(row.clone());
+                }
+            }
+            let mut text = csv_encode(&rows_in);
+            if trailing_newline && !text.is_empty() {
+                text.push('\n');
+            }
+            assert_eq!(parse_csv(&text), expected_rows);
+            // CRLF line endings encode identically for plain fields
+            let plain_rows: Vec<Vec<String>> = rows_in.iter()
+                .filter(|r| r.iter().all(|f| !f.contains(['\n', '"'])))
+                .cloned().collect();
+            if plain_rows.iter().all(|r| r.iter().any(|f| !f.is_empty())) {
+                let crlf = plain_rows.iter()
+                    .map(|r| r.iter().map(|f| csv_encode_field(f)).collect::<Vec<_>>().join(","))
+                    .collect::<Vec<_>>().join("\r\n");
+                assert_eq!(parse_csv(&crlf), plain_rows);
+            }
+        }
+
+        #[test]
+        fn csv_arbitrary_text_never_panics_and_rows_wellformed(
+            s in text_from(&['a', ',', '"', '\n', '\r', '\\', ' ', 'é', '\u{0}'], 96),
+        ) {
+            let rows = parse_csv(&s);
+            for row in &rows {
+                assert!(!row.is_empty());
+                assert!(row.iter().any(|f| !f.is_empty()));
+            }
+            // re-encoding then re-parsing is a fixed point
+            let reencoded = csv_encode(&rows);
+            assert_eq!(parse_csv(&reencoded), rows);
+        }
+
+        #[test]
+        fn tag_rating_normalization_values(
+            s in text_from(&['s', 'a', 'f', 'e', 'n', 'o', ' ', 'S', 'N', 'x', 'q', 'u', 't', 'i', 'l', 'p', 'c', 'r'], 18),
+            canon_idx in 0..4usize,
+            kind in 0..6usize,
+        ) {
+            let norm = s.trim().to_lowercase();
+            let val = json!(s.clone());
+            let res = normalize_tag_rating(Some(&val));
+            match norm.as_str() {
+                "" | "none" => assert!(res.is_ok() && res.unwrap().is_none()),
+                "safe" | "questionable" | "explicit" => {
+                    assert_eq!(res.unwrap(), Some(match norm.as_str() {
+                        "safe" => "safe", "questionable" => "questionable", _ => "explicit",
+                    }))
+                }
+                _ => assert!(res.is_err()),
+            }
+            assert!(normalize_tag_rating(None).unwrap().is_none());
+            assert!(normalize_tag_rating(Some(&Value::Null)).unwrap().is_none());
+            let canons = ["safe", "questionable", "explicit", "none"];
+            let canon = canons[canon_idx];
+            let padded = json!(format!(" {} ", canon.to_uppercase()));
+            if canon == "none" {
+                assert!(normalize_tag_rating(Some(&padded)).unwrap().is_none());
+            } else {
+                assert_eq!(normalize_tag_rating(Some(&padded)).unwrap(), Some(canon));
+            }
+            // non-string, non-null values are rejected
+            let others = [json!(1), json!(1.5), json!(true), json!([1]), json!({"a": 1}), json!(0)];
+            assert!(normalize_tag_rating(Some(&others[kind])).is_err());
+        }
+
+        #[test]
+        fn replace_in_groups_oracle(
+            groups_in in prop::collection::vec(
+                prop::collection::vec(text_from(&['a', '1', '2', '9', ' ', '-'], 4), 0..5),
+                0..5,
+            ),
+            src in 1..20i32,
+            tgt in 1..20i32,
+            row in 1..20i32,
+        ) {
+            // Build a JSON group list mixing ints, numeric strings and junk.
+            let src_name = "src_tag";
+            let json_groups: Vec<Value> = groups_in.iter().map(|g| {
+                let items: Vec<Value> = g.iter().enumerate().map(|(k, tok)| {
+                    match k % 4 {
+                        0 => json!(src),
+                        1 => json!(src_name),
+                        2 => json!(tok.trim().parse::<i32>().unwrap_or(3)),
+                        _ => json!(tok.clone()),
+                    }
+                }).collect();
+                json!(items)
+            }).collect();
+            let groups = json!(json_groups);
+            let out = replace_in_groups(&groups, src, src_name, tgt, row);
+            // Independent oracle implementing the documented semantics.
+            let mut expected: Vec<Value> = Vec::new();
+            for grp in &json_groups {
+                let mut new_grp: Vec<i32> = Vec::new();
+                for item in grp.as_array().unwrap() {
+                    let tid: Option<i32> = if let Some(n) = item.as_i64() {
+                        Some(if n as i32 == src { tgt } else { n as i32 })
+                    } else if let Some(st) = item.as_str() {
+                        let st = st.trim().to_lowercase();
+                        if st == src_name { Some(tgt) }
+                        else { st.parse::<i32>().ok().map(|n| if n == src { tgt } else { n }) }
+                    } else { None };
+                    if let Some(t) = tid {
+                        if t != row && !new_grp.contains(&t) { new_grp.push(t); }
+                    }
+                }
+                if !new_grp.is_empty() {
+                    new_grp.sort_unstable();
+                    let v = json!(new_grp);
+                    if !expected.contains(&v) { expected.push(v); }
+                }
+            }
+            assert_eq!(out, expected);
+            // structural invariants of the output itself
+            let mut seen_groups: Vec<Value> = Vec::new();
+            for g in &out {
+                let arr = g.as_array().unwrap();
+                assert!(!arr.is_empty());
+                let ids: Vec<i32> = arr.iter().map(|v| v.as_i64().unwrap() as i32).collect();
+                let mut sorted = ids.clone(); sorted.sort_unstable();
+                assert_eq!(&ids, &sorted);
+                let dedup: std::collections::HashSet<i32> = ids.iter().copied().collect();
+                assert_eq!(dedup.len(), ids.len());
+                assert!(!ids.contains(&row));
+                if src != tgt { assert!(!ids.contains(&src)); }
+                assert!(!seen_groups.contains(g));
+                seen_groups.push(g.clone());
+            }
+        }
+
+        #[test]
+        fn replace_in_groups_name_variants_and_malformed(
+            other in 1..50i32,
+            junk in text_from(&['a', ' ', '"', 'x'], 8),
+        ) {
+            // source name matching is trim + case-insensitive; numeric strings of the source id also map.
+            let groups = json!([[2, " SRC_TAG "], [2, "src_tag"], [" 2 "], [other, 2]]);
+            let out = replace_in_groups(&groups, 2, "src_tag", 9, 7);
+            // Groups 1-3 all collapse to [9] after replacement (name matching is
+            // trim + case-insensitive, and " 2 " parses to the source id).
+            assert!(out.contains(&json!([9])));
+            if other != 9 && other != 7 && other != 2 {
+                let mut expect = vec![other, 9]; expect.sort_unstable();
+                assert!(out.contains(&json!(expect)));
+            }
+            // malformed group containers yield no groups
+            for bad in [json!("x"), json!(3), Value::Null, json!({"a": 1})] {
+                assert!(replace_in_groups(&bad, 2, "src_tag", 9, 7).is_empty());
+            }
+            let mixed = json!([42, "nope", [true, null, 1.5, other], []]);
+            let out2 = replace_in_groups(&mixed, 2, "src_tag", 9, 7);
+            if other == 7 {
+                assert!(out2.is_empty(), "row-tag id must be dropped everywhere: {:?}", out2);
+            } else {
+                let mapped = if other == 2 { 9 } else { other };
+                assert_eq!(out2, vec![json!([mapped])]);
+            }
+            let _ = junk;
+        }
+
+        #[test]
+        fn id_list_helpers_and_rating_priority(
+            ids in prop::collection::vec(-1000..1000i64, 0..8),
+            ratings in prop::collection::vec(text_from(&['s', 'a', 'f', 'e', 'E', 'x', ' '], 10), 0..6),
+        ) {
+            let mixed: Vec<Value> = ids.iter().map(|n| json!(n)).chain([json!("s"), json!(1.5), json!(true), Value::Null]).collect();
+            assert_eq!(tag_ids(&json!({"tag_ids": mixed.clone()})), ids.iter().map(|n| *n as i32).collect::<Vec<_>>());
+            assert_eq!(media_ids_of(&json!({"media_ids": mixed})), ids.iter().map(|n| *n as i32).collect::<Vec<_>>());
+            assert!(tag_ids(&json!({})).is_empty());
+            assert!(tag_ids(&json!({"tag_ids": "nope"})).is_empty());
+            assert!(media_ids_of(&json!({"media_ids": 5})).is_empty());
+            for r in &ratings {
+                let expected = match r.as_str() { "explicit" => 2, "questionable" => 1, _ => 0 };
+                assert_eq!(rating_priority(r), expected);
+            }
+            assert!(rating_priority("explicit") > rating_priority("questionable"));
+            assert!(rating_priority("questionable") > rating_priority("safe"));
+            assert_eq!(rating_priority("Explicit"), 0);
+            // category constants used by the tag writes are the canonical five
+            assert_eq!(CATEGORIES, &["general", "artist", "character", "copyright", "meta"]);
+        }
+    }
+}

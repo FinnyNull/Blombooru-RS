@@ -928,13 +928,21 @@ pub async fn tags_list_paginated(
         .get("q")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
+    // Tag names and aliases are stored lowercase (upstream invariant), so a
+    // plain LIKE on the lowercased query can use the trigram/pattern indexes.
+    // For 2+ character searches, drive the lookup from those indexes; 1-char
+    // searches match most of the table and are better served by the existing
+    // OR shape (still using LIKE + the alias trigram index).
+    let use_indexed_q = q.as_ref().map(|t| t.chars().count() >= 2).unwrap_or(false);
     if let Some(term) = &q {
         binds.push(Bind::Text(format!("%{}%", escape_like(term))));
         let p = binds.len();
-        clauses.push(format!(
-            "(name ILIKE ${0} ESCAPE '\\' OR EXISTS (SELECT 1 FROM blombooru_tag_aliases a WHERE a.target_tag_id = blombooru_tags.id AND a.alias_name ILIKE ${0} ESCAPE '\\'))",
-            p
-        ));
+        if !use_indexed_q {
+            clauses.push(format!(
+                "(name LIKE ${0} ESCAPE '\\' OR id IN (SELECT target_tag_id FROM blombooru_tag_aliases WHERE alias_name LIKE ${0} ESCAPE '\\'))",
+                p
+            ));
+        }
     }
     if let Some(cats) = params.get("categories").filter(|s| !s.trim().is_empty()) {
         let valid: Vec<String> = cats
@@ -961,7 +969,34 @@ pub async fn tags_list_paginated(
     } else {
         format!("WHERE {} ", clauses.join(" AND "))
     };
-    let count_sql = format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part);
+    // Indexed q path: compute the matching id set once via the name/alias
+    // trigram indexes and materialize it, so ordering/pagination never falls
+    // back to a full scan of the post_count index.
+    let matched_cte: Option<String> = if use_indexed_q {
+        let extra = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", clauses.join(" AND "))
+        };
+        Some(format!(
+            "SELECT id, name, category, rating, post_count, created_at FROM blombooru_tags \
+             WHERE id IN (\
+                 SELECT id FROM blombooru_tags WHERE name LIKE $1 ESCAPE '\\' \
+                 UNION \
+                 SELECT target_tag_id FROM blombooru_tag_aliases WHERE alias_name LIKE $1 ESCAPE '\\'\
+             ){}",
+            extra
+        ))
+    } else {
+        None
+    };
+    let count_sql = match &matched_cte {
+        Some(inner) => format!(
+            "WITH matched AS MATERIALIZED ({}) SELECT COUNT(*) FROM matched",
+            inner
+        ),
+        None => format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part),
+    };
     let total: i64 = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
         .fetch_one(&pool)
         .await
@@ -998,10 +1033,16 @@ pub async fn tags_list_paginated(
     let limit_ph = binds.len();
     binds.push(Bind::Int(offset));
     let offset_ph = binds.len();
-    let sql = format!(
-        "SELECT {} FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
-        TAG_COLS, where_part, sort_col, dir, dir, limit_ph, offset_ph
-    );
+    let sql = match &matched_cte {
+        Some(inner) => format!(
+            "WITH matched AS MATERIALIZED ({}) SELECT {} FROM matched ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
+            inner, TAG_COLS, sort_col, dir, dir, limit_ph, offset_ph
+        ),
+        None => format!(
+            "SELECT {} FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
+            TAG_COLS, where_part, sort_col, dir, dir, limit_ph, offset_ph
+        ),
+    };
     let rows: Vec<TagRow> = match bind_all!(sqlx::query_as(&sql), &binds)
         .fetch_all(&pool)
         .await
@@ -1098,53 +1139,102 @@ pub async fn tags_autocomplete(
             return Json(v).into_response();
         }
     }
-    let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses: Vec<String> = Vec::new();
-    if let Some(frag) = rating_filter_fragment(params.get("rating").map(|s| s.as_str()), &mut binds)
-    {
-        clauses.push(frag);
-    }
-    binds.push(Bind::Text(q.clone()));
-    let exact_ph = binds.len();
-    binds.push(Bind::Text(format!("{}%", escape_like(&q))));
-    let prefix_ph = binds.len();
-    binds.push(Bind::Text(format!("%{}%", escape_like(&q))));
-    let contains_ph = binds.len();
-    clauses.push(format!("name ILIKE ${} ESCAPE '\\'", contains_ph));
-    binds.push(Bind::Int(50));
-    let limit_ph = binds.len();
-    let sql = format!(
-        "SELECT {} FROM blombooru_tags WHERE {} ORDER BY CASE WHEN lower(name) = ${} THEN 1 WHEN name ILIKE ${} ESCAPE '\\' THEN 2 ELSE 3 END, post_count DESC NULLS LAST, length(name), name LIMIT ${}",
-        TAG_COLS,
-        clauses.join(" AND "),
-        exact_ph,
-        prefix_ph,
-        limit_ph
-    );
-    let rows: Vec<TagRow> = match bind_all!(sqlx::query_as(&sql), &binds)
-        .fetch_all(&pool)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("autocomplete failed: {}", e);
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Autocomplete failed");
-        }
-    };
-    let mut results: Vec<Value> = rows
-        .iter()
-        .map(|t| {
-            json!({
+    // Star rating / none filter applies to every phase; parameter 1 (if
+    // present) is the rating bind. Each phase appends its own text binds.
+    let mut base_binds: Vec<Bind> = Vec::new();
+    let rating_clause =
+        rating_filter_fragment(params.get("rating").map(|s| s.as_str()), &mut base_binds)
+            .map(|frag| format!(" AND {}", frag))
+            .unwrap_or_default();
+
+    // Preserve upstream ordering exactly (exact -> prefix -> contains, then
+    // post_count/length/name) while letting each phase use the right index
+    // instead of forcing a full scan + sort on common short prefixes.
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let push_rows = |rows: Vec<TagRow>, results: &mut Vec<Value>, seen: &mut HashSet<String>| {
+        for t in rows {
+            if results.len() >= 50 || seen.contains(&t.name) {
+                continue;
+            }
+            seen.insert(t.name.clone());
+            results.push(json!({
                 "id": t.id,
                 "name": t.name,
                 "category": t.category,
                 "count": t.post_count.unwrap_or(0),
                 "rating": t.rating.clone().unwrap_or_else(|| "none".into()),
-            })
-        })
-        .collect();
+            }));
+        }
+    };
+
+    // Phase 1: exact match (unique lower(name) index; tags are lowercase).
+    {
+        let mut b = base_binds.clone();
+        b.push(Bind::Text(q.clone()));
+        let ph = b.len();
+        let sql = format!(
+            "SELECT {} FROM blombooru_tags WHERE lower(name) = lower(${}){} LIMIT 50",
+            TAG_COLS, ph, rating_clause
+        );
+        match bind_all!(sqlx::query_as(&sql), &b).fetch_all(&pool).await {
+            Ok(rows) => push_rows(rows, &mut results, &mut seen),
+            Err(e) => {
+                tracing::error!("autocomplete exact failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Autocomplete failed");
+            }
+        }
+    }
+
+    // Phase 2: prefix matches (name pattern index; excludes the exact match).
     if results.len() < 50 {
-        let seen: HashSet<String> = rows.iter().map(|t| t.name.clone()).collect();
+        let exact = q.clone();
+        let prefix = format!("{}%", escape_like(&q));
+        let mut b = base_binds.clone();
+        b.push(Bind::Text(exact));
+        let exact_ph = b.len();
+        b.push(Bind::Text(prefix));
+        let prefix_ph = b.len();
+        let remaining = (50 - results.len()) as i64;
+        let sql = format!(
+            "SELECT {} FROM blombooru_tags WHERE name LIKE ${} ESCAPE '\\' AND name <> ${}{} \
+             ORDER BY post_count DESC NULLS LAST, length(name), name LIMIT {}",
+            TAG_COLS, prefix_ph, exact_ph, rating_clause, remaining
+        );
+        match bind_all!(sqlx::query_as(&sql), &b).fetch_all(&pool).await {
+            Ok(rows) => push_rows(rows, &mut results, &mut seen),
+            Err(e) => {
+                tracing::error!("autocomplete prefix failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Autocomplete failed");
+            }
+        }
+    }
+
+    // Phase 3: substring matches (trigram index) only when phases 1+2 did not
+    // fill the 50-item limit; excludes prefix rows already returned.
+    if results.len() < 50 {
+        let prefix = format!("{}%", escape_like(&q));
+        let contains = format!("%{}%", escape_like(&q));
+        let mut b = base_binds.clone();
+        b.push(Bind::Text(prefix));
+        let prefix_ph = b.len();
+        b.push(Bind::Text(contains));
+        let contains_ph = b.len();
+        let remaining = (50 - results.len()) as i64;
+        let sql = format!(
+            "SELECT {} FROM blombooru_tags WHERE name LIKE ${} ESCAPE '\\' AND name NOT LIKE ${} ESCAPE '\\'{} \
+             ORDER BY post_count DESC NULLS LAST, length(name), name LIMIT {}",
+            TAG_COLS, contains_ph, prefix_ph, rating_clause, remaining
+        );
+        match bind_all!(sqlx::query_as(&sql), &b).fetch_all(&pool).await {
+            Ok(rows) => push_rows(rows, &mut results, &mut seen),
+            Err(e) => {
+                tracing::error!("autocomplete contains failed: {}", e);
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Autocomplete failed");
+            }
+        }
+    }
+    if results.len() < 50 {
         let mut alias_binds: Vec<Bind> = Vec::new();
         let mut alias_clauses: Vec<String> = Vec::new();
         if let Some(frag) =
@@ -1154,7 +1244,7 @@ pub async fn tags_autocomplete(
         }
         alias_binds.push(Bind::Text(format!("{}%", escape_like(&q))));
         let p = alias_binds.len();
-        alias_clauses.push(format!("a.alias_name ILIKE ${} ESCAPE '\\'", p));
+        alias_clauses.push(format!("a.alias_name LIKE ${} ESCAPE '\\'", p));
         let remaining = (50 - results.len()) as i64;
         alias_binds.push(Bind::Int(remaining));
         let lp = alias_binds.len();
@@ -2150,4 +2240,92 @@ pub async fn admin_settings(
         obj.insert("custom_background".into(), s.custom_background());
     }
     Json(safe).into_response()
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn like_pat() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::char::any(), 0..64).prop_map(|c| c.into_iter().collect())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Regression: LIKE wildcards in tag queries must be escaped so `%`
+        /// and `_` search literally and never act as wildcards.
+        #[test]
+        fn prop_escape_like_quotes_every_wildcard(s in like_pat()) {
+            let escaped = escape_like(&s);
+            let mut unescaped = String::new();
+            let mut chars = escaped.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    let next = chars.next().expect("trailing escape produced by escape_like");
+                    prop_assert!(matches!(next, '\\' | '%' | '_'));
+                    unescaped.push(next);
+                } else {
+                    prop_assert!(ch != '%' && ch != '_', "unescaped LIKE wildcard in {escaped:?}");
+                    unescaped.push(ch);
+                }
+            }
+            prop_assert_eq!(unescaped, s);
+        }
+
+        /// Regression: query canonicalization/tokenization must tolerate any
+        /// query text (including quotes, negation and Unicode) without panic,
+        /// and remain stable when re-run on its own output.
+        #[test]
+        fn prop_canonicalize_never_panics(q in like_pat()) {
+            let out = canonicalize(&q);
+            let again = canonicalize(&out);
+            prop_assert_eq!(canonicalize(&again), again);
+        }
+
+        /// Regression: malformed / heterogeneous `implied_by` JSON (legacy
+        /// ids, names, arrays, numbers, nested junk) must resolve safely and
+        /// deterministically, deduplicating groups and sorting names.
+        #[test]
+        fn prop_resolve_implied_by_safe(
+            groups in prop::collection::vec(
+                prop::collection::vec(
+                    prop_oneof![
+                        any::<i32>().prop_map(|n| json!(n)),
+                        like_pat().prop_map(|s| json!(format!("  {s}  "))),
+                        any::<bool>().prop_map(|b| json!(b)),
+                        Just(Value::Null),
+                    ],
+                    0..6,
+                ),
+                0..4,
+            ),
+            implied in any::<bool>(),
+            names in prop::collection::hash_map(any::<i32>(), like_pat(), 0..8),
+        ) {
+            let map: HashMap<i32, String> = names.into_iter().collect();
+            let value = Some(json!(groups));
+            let resolved = resolve_implied_by(&value, implied, &map);
+            if !implied {
+                prop_assert!(resolved.is_empty());
+            } else {
+                for group in &resolved {
+                    prop_assert!(!group.is_empty());
+                    let mut sorted = group.clone();
+                    sorted.sort();
+                    sorted.dedup();
+                    prop_assert_eq!(&sorted, group);
+                }
+                let mut unique = resolved.clone();
+                unique.sort();
+                unique.dedup();
+                prop_assert_eq!(unique.len(), resolved.len());
+            }
+            // None / non-array payloads must also be safe.
+            let object_payload = Some(json!({"x": 1}));
+            prop_assert!(resolve_implied_by(&None, true, &map).is_empty());
+            prop_assert!(resolve_implied_by(&object_payload, true, &map).is_empty());
+        }
+    }
 }

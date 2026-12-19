@@ -8545,4 +8545,2978 @@ mod tests {
         assert!(external.contains_key(&2));
         unregister_foreground_stream(&sid);
     }
+
+    // -----------------------------------------------------------------------
+    // Property tests: historical invariants over generated inputs.
+    // All strategies are bounded and configs use 32-64 cases so these stay
+    // fast and never touch a model, the network, or a GPU.
+    // -----------------------------------------------------------------------
+    use proptest::prelude::*;
+
+    fn prop_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blom-prop-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn prop_text(alphabet: Vec<char>, max_len: usize) -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(alphabet), 0..=max_len)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn prop_scaled(lo: i64, hi: i64, div: f64) -> impl Strategy<Value = f64> {
+        (lo..=hi).prop_map(move |n| n as f64 / div)
+    }
+
+    fn prop_score_f64() -> impl Strategy<Value = f64> {
+        prop_scaled(0, 1200, 1000.0)
+    }
+
+    fn prop_score_f32() -> impl Strategy<Value = f32> {
+        (0i64..=1200).prop_map(|n| n as f32 / 1000.0)
+    }
+
+    fn prop_token(tokens: Vec<&'static str>) -> impl Strategy<Value = &'static str> {
+        prop::sample::select(tokens)
+    }
+
+    fn prop_close(a: f64, b: f64) {
+        assert!((a - b).abs() <= 1e-6, "{a} vs {b}");
+    }
+
+    fn prop_expected_category_code(n: i64) -> &'static str {
+        match n {
+            0 => "general",
+            1 => "artist",
+            3 => "copyright",
+            4 => "character",
+            5 => "meta",
+            9 => "rating",
+            _ => "general",
+        }
+    }
+
+    fn prop_expected_category_string(raw: &str) -> &'static str {
+        let t = raw.trim().to_lowercase();
+        if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = t.parse::<i64>() {
+                return prop_expected_category_code(n);
+            }
+        }
+        match t.as_str() {
+            "general" | "gen" => "general",
+            "character" | "char" | "characters" => "character",
+            "copyright" | "series" | "ip" | "copyrights" => "copyright",
+            "artist" | "style" | "creator" | "artists" => "artist",
+            "meta" | "metadata" | "year" => "meta",
+            "rating" | "ratings" => "rating",
+            _ => "general",
+        }
+    }
+
+    fn prop_expected_enum(token: &str, allowed: &[&str], default: &str) -> String {
+        let lowered = token.trim().to_lowercase();
+        if allowed.contains(&lowered.as_str()) {
+            lowered
+        } else if allowed.contains(&default) {
+            default.to_string()
+        } else {
+            allowed[0].to_string()
+        }
+    }
+
+    /// Independent recursive wildcard oracle ('*' = any run, '?' = one char,
+    /// everything else literal, including '[' and '\\').
+    fn prop_ref_wildcard_match(pattern: &str, text: &str) -> bool {
+        fn rec(p: &[char], t: &[char]) -> bool {
+            if p.is_empty() {
+                return t.is_empty();
+            }
+            if p[0] == '*' {
+                return rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]));
+            }
+            if t.is_empty() {
+                return false;
+            }
+            (p[0] == '?' || p[0] == t[0]) && rec(&p[1..], &t[1..])
+        }
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        rec(&p, &t)
+    }
+
+    fn prop_tag_data(names: Vec<String>, cats: Vec<String>) -> TagData {
+        TagData {
+            names,
+            categories: cats,
+            is_pixai: false,
+            label_format: "csv".into(),
+        }
+    }
+
+    fn prop_assert_descending(tags: &[PredictedTag]) {
+        for w in tags.windows(2) {
+            assert!(
+                w[0].confidence >= w[1].confidence - 1e-12,
+                "not descending: {w:?}"
+            );
+        }
+    }
+
+    fn prop_assert_category_blocks(tags: &[PredictedTag], order: &[&str]) {
+        let mut last_idx = 0usize;
+        let mut last_conf = f64::INFINITY;
+        for t in tags {
+            let idx = order
+                .iter()
+                .position(|c| *c == t.category)
+                .unwrap_or_else(|| panic!("unexpected category {}", t.category));
+            assert!(idx >= last_idx, "category blocks out of order: {tags:?}");
+            if idx == last_idx {
+                assert!(t.confidence <= last_conf + 1e-12, "block not descending");
+            }
+            last_idx = idx;
+            last_conf = t.confidence;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_clamp_threshold_bounds(
+            raw_scaled in prop_scaled(-2000, 3000, 100.0),
+            default_scaled in prop_scaled(-1000, 2000, 100.0),
+            kind in 0..4usize,
+        ) {
+            let value = match kind {
+                0 => json!(raw_scaled),
+                1 => json!(true),
+                2 => json!("0.5"),
+                _ => Value::Null,
+            };
+            let got = clamp_threshold(Some(&value), default_scaled);
+            assert!((0.0..=1.0).contains(&got), "got {got}");
+            let expected = if kind == 0 {
+                raw_scaled.clamp(0.0, 1.0)
+            } else {
+                default_scaled.clamp(0.0, 1.0)
+            };
+            prop_close(got, expected);
+            // Missing value clamps the default itself.
+            prop_close(
+                clamp_threshold(None, default_scaled),
+                default_scaled.clamp(0.0, 1.0),
+            );
+        }
+
+        #[test]
+        fn prop_clamp_model_config_ranges_and_enums(
+            batch_int in -100i64..10000,
+            batch_kind in 0..4usize,
+            temp_scaled in prop_scaled(-500, 2000, 100.0),
+            temp_kind in 0..3usize,
+            input_size in -100i64..5000,
+            output_index in -20i64..100,
+            layout_tok in prop_token(vec!["nhwc", " NCHW ", "auto", "AUTO", "bogus", "", "nhw"]),
+            color_tok in prop_token(vec!["bgr", "RGB", "rgb", "cmyk", ""]),
+            resize_tok in prop_token(vec!["pad_white", "PAD_BLACK", "stretch", "squash", ""]),
+            interp_tok in prop_token(vec!["bicubic", "Bilinear", "lanczos", "cubic", ""]),
+            norm_tok in prop_token(vec!["none_255", "ZERO_TO_ONE", "minus_one_to_one", "imagenet", "custom", "bogus"]),
+            act_tok in prop_token(vec!["auto", "SIGMOID", "none", "relu", ""]),
+            mean_vec in prop::collection::vec(prop_scaled(-2000, 2000, 100.0), 0..=4usize),
+            std_vec in prop::collection::vec(prop_scaled(-100, 2000, 100.0), 0..=4usize),
+        ) {
+            let base = ModelInferenceConfig {
+                batch_size: 7,
+                temperature: 2.0,
+                input_layout: "nchw".into(),
+                color_space: "rgb".into(),
+                resize_mode: "stretch".into(),
+                interpolation: "lanczos".into(),
+                normalization: "imagenet".into(),
+                norm_mean: [0.1, 0.2, 0.3],
+                norm_std: [1.0, 2.0, 3.0],
+                output_activation: "sigmoid".into(),
+                ..ModelInferenceConfig::default()
+            };
+            let batch_value = match batch_kind {
+                0 => json!(batch_int),
+                1 => json!(true),
+                2 => json!("12"),
+                _ => Value::Null,
+            };
+            let temp_value = match temp_kind {
+                0 => json!(temp_scaled),
+                1 => json!(false),
+                _ => Value::Null,
+            };
+            let raw = json!({
+                "batch_size": batch_value,
+                "temperature": temp_value,
+                "input_size": input_size,
+                "input_layout": layout_tok,
+                "color_space": color_tok,
+                "resize_mode": resize_tok,
+                "interpolation": interp_tok,
+                "normalization": norm_tok,
+                "norm_mean": mean_vec,
+                "norm_std": std_vec,
+                "output_activation": act_tok,
+                "output_index": output_index,
+            });
+            let c = clamp_model_config(Some(&raw), Some(&base));
+            assert!((1..=64).contains(&c.batch_size), "{c:?}");
+            if batch_kind == 0 {
+                assert_eq!(c.batch_size, batch_int.clamp(1, 64));
+            } else {
+                assert_eq!(c.batch_size, 7);
+            }
+            assert!((0.05..=5.0).contains(&c.temperature), "{c:?}");
+            if temp_kind == 0 {
+                prop_close(c.temperature, temp_scaled.clamp(0.05, 5.0));
+            } else {
+                prop_close(c.temperature, 2.0);
+            }
+            assert_eq!(c.input_size, input_size.clamp(64, 2048));
+            assert_eq!(c.output_index, output_index.clamp(0, 15));
+            assert_eq!(c.input_layout, prop_expected_enum(layout_tok, VALID_INPUT_LAYOUTS, "nchw"));
+            assert_eq!(c.color_space, prop_expected_enum(color_tok, VALID_COLOR_SPACES, "rgb"));
+            assert_eq!(c.resize_mode, prop_expected_enum(resize_tok, VALID_RESIZE_MODES, "stretch"));
+            assert_eq!(c.interpolation, prop_expected_enum(interp_tok, VALID_INTERPOLATIONS, "lanczos"));
+            assert_eq!(c.normalization, prop_expected_enum(norm_tok, VALID_NORMALIZATIONS, "imagenet"));
+            assert_eq!(c.output_activation, prop_expected_enum(act_tok, VALID_OUTPUT_ACTIVATIONS, "sigmoid"));
+            // Vector fields: exactly-3 arrays clamp elementwise, anything
+            // else falls back to the (already in-range) base defaults.
+            if mean_vec.len() == 3 {
+                for (got, raw_v) in c.norm_mean.iter().zip(&mean_vec) {
+                    prop_close(*got, raw_v.clamp(-10.0, 10.0));
+                }
+            } else {
+                assert_eq!(c.norm_mean, [0.1, 0.2, 0.3]);
+            }
+            if std_vec.len() == 3 {
+                for (got, raw_v) in c.norm_std.iter().zip(&std_vec) {
+                    prop_close(*got, raw_v.clamp(0.001, 10.0));
+                }
+            } else {
+                assert_eq!(c.norm_std, [1.0, 2.0, 3.0]);
+            }
+        }
+
+        #[test]
+        fn prop_normalize_category_codes_aliases_and_junk(
+            code in -5i64..15,
+            alias_tok in prop_token(vec![
+                "general", " GeN ", "character", "CHAR", "characters", "copyright",
+                "Series", "ip", "artist", "style", "creator", "meta", "metadata",
+                "year", "rating", "RATINGS", "bogus", "", "0", "04", "9", "2",
+                "99999999999999999999999999", "generalx",
+            ]),
+            value_kind in 0..6usize,
+        ) {
+            let (value, expected): (Value, &'static str) = match value_kind {
+                0 => (json!(code), prop_expected_category_code(code)),
+                1 => (json!(alias_tok), prop_expected_category_string(alias_tok)),
+                2 => (json!(true), "general"),
+                3 => (Value::Null, "general"),
+                4 => (json!([code, "character"]), "general"),
+                _ => (json!({"category": code}), "general"),
+            };
+            let got = normalize_category_name(Some(&value));
+            assert_eq!(got, expected, "value={value}");
+            assert!(["general", "artist", "copyright", "character", "meta", "rating"].contains(&got.as_str()));
+            assert_eq!(normalize_category_name(None), "general");
+        }
+
+        #[test]
+        fn prop_extract_tags_thresholds_and_ordering(
+            cats in prop::collection::vec(
+                prop_token(vec!["general", "character", "copyright", "artist", "meta", "rating", "bogus"]),
+                0..=8usize,
+            ),
+            empty_mask in prop::collection::vec(any::<bool>(), 8usize),
+            scores10 in prop::collection::vec(prop_score_f32(), 10usize),
+            scores_len in 0..=10usize,
+            gen_thr in prop_score_f64(),
+            char_thr in prop_score_f64(),
+            hide_rating in any::<bool>(),
+            chars_first in any::<bool>(),
+        ) {
+            let names: Vec<String> = (0..cats.len())
+                .map(|i| {
+                    if empty_mask.get(i).copied().unwrap_or(false) {
+                        String::new()
+                    } else {
+                        format!("t{i}")
+                    }
+                })
+                .collect();
+            let td = prop_tag_data(names.clone(), cats.iter().map(|s| s.to_string()).collect());
+            let scores: Vec<f32> = scores10[..scores_len].to_vec();
+            let tags = extract_tags_from_scores(&td, &scores, gen_thr, char_thr, hide_rating, chars_first);
+
+            // Oracle: expected (name, category) set.
+            let mut expected: Vec<(String, String, f64)> = Vec::new();
+            for (i, cat) in cats.iter().enumerate() {
+                if i >= scores.len() || names[i].is_empty() {
+                    continue;
+                }
+                let s = scores[i] as f64;
+                let keep = match *cat {
+                    "character" => s >= char_thr,
+                    "copyright" | "artist" | "general" | "meta" => s >= gen_thr,
+                    "rating" => !hide_rating && s > 0.5,
+                    _ => false,
+                };
+                if keep {
+                    expected.push((names[i].clone(), cat.to_string(), s));
+                }
+            }
+            let mut got_pairs: Vec<(String, String)> =
+                tags.iter().map(|t| (t.name.clone(), t.category.clone())).collect();
+            let mut exp_pairs: Vec<(String, String)> =
+                expected.iter().map(|(n, c, _)| (n.clone(), c.clone())).collect();
+            got_pairs.sort();
+            exp_pairs.sort();
+            assert_eq!(got_pairs, exp_pairs, "cats={cats:?} scores={scores:?}");
+            for t in &tags {
+                assert!(!t.name.is_empty());
+                let exp = expected.iter().find(|(n, c, _)| n == &t.name && c == &t.category).unwrap();
+                prop_close(t.confidence, exp.2);
+            }
+            if hide_rating {
+                assert!(tags.iter().all(|t| t.category != "rating"));
+            }
+            let mut order: Vec<&str> = vec!["character", "copyright", "artist", "general", "meta"];
+            if !hide_rating {
+                order.push("rating");
+            }
+            if chars_first {
+                prop_assert_category_blocks(&tags, &order);
+            } else {
+                prop_assert_descending(&tags);
+            }
+        }
+
+        #[test]
+        fn prop_extract_top_raw_tags_ranking(
+            cats in prop::collection::vec(
+                prop_token(vec!["general", "character", "rating"]),
+                0..=8usize,
+            ),
+            empty_mask in prop::collection::vec(any::<bool>(), 8usize),
+            scores10 in prop::collection::vec(prop_score_f32(), 10usize),
+            scores_len in 0..=10usize,
+            limit in 0..12usize,
+        ) {
+            let names: Vec<String> = (0..cats.len())
+                .map(|i| {
+                    if empty_mask.get(i).copied().unwrap_or(false) {
+                        String::new()
+                    } else {
+                        format!("t{i}")
+                    }
+                })
+                .collect();
+            let td = prop_tag_data(names.clone(), cats.iter().map(|s| s.to_string()).collect());
+            let scores: Vec<f32> = scores10[..scores_len].to_vec();
+            let got = extract_top_raw_tags(&td, &scores, limit);
+            assert!(got.len() <= limit.min(names.len().min(scores.len())));
+            // Oracle mirrors the documented quirk: empty-name slots consume
+            // the limit *before* filtering, so exclude them after truncation.
+            let n = names.len().min(scores.len());
+            let mut idxs: Vec<usize> = (0..n).collect();
+            idxs.sort_by(|a, b| scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal));
+            let expected: Vec<usize> = idxs
+                .into_iter()
+                .take(limit.min(n))
+                .filter(|i| !names[*i].is_empty())
+                .collect();
+            let got_desc: Vec<(String, String, f64)> =
+                got.iter().map(|t| (t.name.clone(), t.category.clone(), t.confidence)).collect();
+            let exp_desc: Vec<(String, String, f64)> = expected
+                .iter()
+                .map(|i| (names[*i].clone(), cats[*i].to_string(), scores[*i] as f64))
+                .collect();
+            assert_eq!(got_desc.len(), exp_desc.len(), "limit={limit} scores={scores:?} names={names:?}");
+            for (g, e) in got_desc.iter().zip(&exp_desc) {
+                assert_eq!(g.0, e.0);
+                assert_eq!(g.1, e.1);
+                prop_close(g.2, e.2);
+            }
+            prop_assert_descending(&got);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_aggregate_frame_scores_consistency(
+            empty_idx in 0..=6usize,
+            frames5 in prop::collection::vec(prop::collection::vec(prop_score_f32(), 6usize), 5usize),
+            frame_count in 1..=5usize,
+            frame_len in 0..=8usize,
+            consistency in prop_scaled(0, 1000, 1000.0),
+            gen_thr in prop_score_f64(),
+            char_thr in prop_score_f64(),
+            hide_rating in any::<bool>(),
+            chars_first in any::<bool>(),
+        ) {
+            let mut names: Vec<String> = ["g1", "g2", "char1", "rating:general", "rating:questionable", "rating:explicit"]
+                .iter().map(|s| s.to_string()).collect();
+            if empty_idx < names.len() {
+                names[empty_idx] = String::new();
+            }
+            let cats: Vec<String> = ["general", "general", "character", "rating", "rating", "rating"]
+                .iter().map(|s| s.to_string()).collect();
+            let td = prop_tag_data(names.clone(), cats.clone());
+            let frames: Vec<Vec<f32>> = frames5[..frame_count]
+                .iter()
+                .map(|f| f.iter().take(frame_len).copied().collect())
+                .collect();
+            let got = aggregate_frame_scores(&td, &frames, gen_thr, char_thr, consistency, hide_rating, chars_first);
+
+            // Oracle set of (name, category, mean-of-passing confidence).
+            let mut expected: Vec<(String, String, f64)> = Vec::new();
+            if frame_count == 1 {
+                for (i, cat) in cats.iter().enumerate() {
+                    if i >= frames[0].len() || names[i].is_empty() { continue; }
+                    let s = frames[0][i] as f64;
+                    let keep = match cat.as_str() {
+                        "character" => s >= char_thr,
+                        "rating" => !hide_rating && s > 0.5,
+                        _ => s >= gen_thr,
+                    };
+                    if keep { expected.push((names[i].clone(), cat.clone(), s)); }
+                }
+            } else {
+                let num_scores = frames.iter().map(|f| f.len()).min().unwrap_or(0);
+                let min_hits = required_frame_hits(frame_count, consistency);
+                for i in 0..3 {
+                    if i >= num_scores || names[i].is_empty() { continue; }
+                    let (thr, need) = if cats[i] == "character" { (char_thr, 1usize) } else { (gen_thr, min_hits) };
+                    let passing: Vec<f64> = frames.iter().map(|f| f[i] as f64).filter(|s| *s >= thr).collect();
+                    if passing.len() >= need && !passing.is_empty() {
+                        expected.push((names[i].clone(), cats[i].clone(), passing.iter().sum::<f64>() / passing.len() as f64));
+                    }
+                }
+                if !hide_rating {
+                    let mut best: Option<(i64, f64, usize, f64)> = None;
+                    for i in 3..6 {
+                        if i >= num_scores || names[i].is_empty() { continue; }
+                        let passing: Vec<f64> = frames.iter().map(|f| f[i] as f64).filter(|s| *s > 0.5).collect();
+                        if passing.is_empty() { continue; }
+                        let peak = frames.iter().map(|f| f[i] as f64).fold(f64::NEG_INFINITY, f64::max);
+                        let sev = rating_severity(&names[i]).unwrap_or(-1);
+                        let cand = (sev, peak, i, passing.iter().sum::<f64>() / passing.len() as f64);
+                        if best.map(|b| (cand.0, cand.1) > (b.0, b.1)).unwrap_or(true) { best = Some(cand); }
+                    }
+                    if let Some((_, _, i, conf)) = best {
+                        expected.push((names[i].clone(), "rating".into(), conf));
+                    }
+                }
+            }
+            let mut got_pairs: Vec<(String, String)> = got.iter().map(|t| (t.name.clone(), t.category.clone())).collect();
+            let mut exp_pairs: Vec<(String, String)> = expected.iter().map(|e| (e.0.clone(), e.1.clone())).collect();
+            got_pairs.sort();
+            exp_pairs.sort();
+            assert_eq!(got_pairs, exp_pairs, "frames={frames:?} cons={consistency} gen={gen_thr} char={char_thr} hide={hide_rating}");
+            for t in &got {
+                let e = expected.iter().find(|e| e.0 == t.name && e.1 == t.category).unwrap();
+                prop_close(t.confidence, e.2);
+            }
+            if hide_rating {
+                assert!(got.iter().all(|t| t.category != "rating"));
+            }
+            // Multi-frame picks at most one rating tag.
+            if frame_count > 1 {
+                assert!(got.iter().filter(|t| t.category == "rating").count() <= 1);
+            }
+            if chars_first {
+                prop_assert_category_blocks(&got, &["character", "copyright", "artist", "general", "meta", "rating"]);
+            } else {
+                prop_assert_descending(&got);
+            }
+        }
+
+        #[test]
+        fn prop_required_frame_hits_and_multiframe_clamps(
+            n in 0..20usize,
+            extra_n in 0..=10usize,
+            cons in prop_scaled(-500, 1500, 1000.0),
+            extra_cons in prop_scaled(0, 1000, 1000.0),
+            max_frames_raw in -20i64..80,
+            cons_pct_raw in -50i64..200,
+            dedup_raw in -100i64..100,
+            enabled_kind in 0..5usize,
+            clamp_kind in 0..3usize,
+            clamp_val in -50i64..200,
+        ) {
+            let expected_hits = |frames: usize, c: f64| -> usize {
+                (((c * frames as f64) - 1e-9).ceil() as usize).max(1)
+            };
+            assert_eq!(required_frame_hits(n, cons), expected_hits(n, cons));
+            assert!(required_frame_hits(n, cons) >= 1);
+            if n >= 1 && (0.0..=1.0).contains(&cons) {
+                assert!(required_frame_hits(n, cons) <= n);
+            }
+            assert!(required_frame_hits(n, cons) <= required_frame_hits(n + extra_n, cons));
+            assert!(required_frame_hits(n, cons) <= required_frame_hits(n, cons + extra_cons));
+
+            let m = MultiFrameSettings {
+                enabled: true,
+                max_frames: max_frames_raw,
+                consistency_percent: cons_pct_raw,
+                dedup_max_distance: dedup_raw.max(0),
+            };
+            assert_eq!(m.effective_max_frames(), max_frames_raw.clamp(1, 32) as usize);
+            prop_close(m.consistency(), cons_pct_raw.clamp(1, 100) as f64 / 100.0);
+            let disabled = MultiFrameSettings { enabled: false, ..m.clone() };
+            assert_eq!(disabled.effective_max_frames(), 1);
+
+            let clamp_value = match clamp_kind {
+                0 => json!(clamp_val),
+                1 => json!("7"),
+                _ => json!(true),
+            };
+            let expected_clamp = |lo: i64, hi: i64, dflt: i64| -> i64 {
+                if clamp_kind == 0 { clamp_val.clamp(lo, hi) } else { dflt.clamp(lo, hi) }
+            };
+            assert_eq!(clamp_multi_frame_max_frames(Some(&clamp_value), 12), expected_clamp(1, 32, 12));
+            assert_eq!(clamp_multi_frame_consistency(Some(&clamp_value), 30), expected_clamp(1, 100, 30));
+
+            let mut wd = json!({
+                "multi_frame_max_frames": max_frames_raw,
+                "multi_frame_consistency": cons_pct_raw,
+            });
+            match enabled_kind {
+                0 => {}
+                1 => { wd["multi_frame_enabled"] = json!(true); }
+                2 => { wd["multi_frame_enabled"] = json!(false); }
+                3 => { wd["multi_frame_enabled"] = json!("yes"); }
+                _ => { wd["multi_frame_enabled"] = json!(1); }
+            }
+            let settings = multi_frame_settings(&wd, dedup_raw);
+            // Non-boolean enabled values fall back to the upstream default (true).
+            assert_eq!(settings.enabled, enabled_kind != 2, "kind={enabled_kind}");
+            assert_eq!(settings.max_frames, max_frames_raw.clamp(1, 32));
+            assert_eq!(settings.consistency_percent, cons_pct_raw.clamp(1, 100));
+            assert_eq!(settings.dedup_max_distance, dedup_raw.max(0));
+        }
+
+        #[test]
+        fn prop_output_postprocessing_auto_sigmoid_and_temperature(
+            raw in prop::collection::vec(prop_scaled(-500, 500, 10.0).prop_map(|x| x as f32), 0..=8usize),
+            act_tok in prop_token(vec!["auto", "AUTO", " AuTo ", "sigmoid", "Sigmoid", "none", "bogus", ""]),
+            temp_scaled in -100i64..2000,
+            single_x in prop_scaled(-1000, 1000, 100.0),
+        ) {
+            let temp = temp_scaled as f64 / 100.0;
+            let (probs, resolved) = apply_output_postprocessing(&raw, act_tok, temp);
+            assert_eq!(probs.len(), raw.len());
+            let act = act_tok.trim().to_lowercase();
+            // Note: implementation lowercases but does not trim; trim here only
+            // for the " AuTo " token, which therefore resolves as "none".
+            let expected_resolved = if act_tok.to_lowercase() == "auto" {
+                if raw.is_empty() {
+                    "none"
+                } else {
+                    let minv = raw.iter().copied().fold(f32::INFINITY, f32::min);
+                    let maxv = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    if minv < -1e-4 || maxv > 1.0 + 1e-4 { "sigmoid" } else { "none" }
+                }
+            } else if act_tok.to_lowercase() == "sigmoid" {
+                "sigmoid"
+            } else {
+                "none"
+            };
+            let _ = act;
+            assert_eq!(resolved, expected_resolved, "act={act_tok:?} raw={raw:?}");
+            let temp_eff = temp.max(0.05);
+            if resolved == "sigmoid" {
+                assert!(probs.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)), "probs={probs:?}");
+            } else if (temp_eff - 1.0).abs() < 1e-6 {
+                assert_eq!(probs, raw, "temp~1 must be identity for none");
+            } else {
+                assert!(probs.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)), "probs={probs:?}");
+            }
+            // Sigmoid path is monotone in the raw score.
+            let mut sorted = raw.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let (sprobs, sres) = apply_output_postprocessing(&sorted, "sigmoid", temp);
+            assert_eq!(sres, "sigmoid");
+            for w in sprobs.windows(2) {
+                assert!(w[0] <= w[1] + 1e-6, "sigmoid not monotone: {sprobs:?}");
+            }
+            // Higher temperature pulls probabilities toward 0.5.
+            let (p1, _) = apply_output_postprocessing(&[single_x as f32], "sigmoid", 1.0);
+            let (p5, _) = apply_output_postprocessing(&[single_x as f32], "sigmoid", 5.0);
+            assert!((p5[0] as f64 - 0.5).abs() <= (p1[0] as f64 - 0.5).abs() + 1e-6);
+            // Empty input resolves to none with empty output.
+            let (eprobs, eres) = apply_output_postprocessing(&[], "auto", temp);
+            assert!(eprobs.is_empty() && eres == "none");
+        }
+
+        #[test]
+        fn prop_blacklist_wildcard_matching_reference(
+            pattern in prop_text(vec!['a', 'b', 'A', '*', '?', '_', 'é', '[', ']', '\\'], 9),
+            text in prop_text(vec!['a', 'b', 'A', '_', 'é', '[', ']', '*', '?'], 9),
+            patterns in prop::collection::vec(
+                prop_text(vec!['A', 'b', '*', '?', '_'], 6),
+                0..=4usize,
+            ),
+        ) {
+            assert_eq!(
+                wildcard_match(&pattern, &text),
+                prop_ref_wildcard_match(&pattern, &text),
+                "pattern={pattern:?} text={text:?}"
+            );
+            // Malformed / degenerate patterns never panic and match literally
+            // except for '*' and '?'.
+            for p in ["", "***", "???", "[", "\\", "[a-", "*?*?*", "..", "a**b"] {
+                let _ = wildcard_match(p, &text);
+                let _ = wildcard_match(&pattern, p);
+            }
+            assert!(wildcard_match("*", &text));
+            assert!(wildcard_match("", ""));
+            assert!(!wildcard_match("", "a"));
+            assert!(wildcard_match("?", "é"));
+            let compiled = compile_blacklist(&patterns);
+            let expected: Vec<String> = patterns.iter().map(|p| p.to_lowercase()).collect();
+            assert_eq!(compiled, expected);
+        }
+
+        #[test]
+        fn prop_filter_tags_blacklist(
+            tags_in in prop::collection::vec(
+                (
+                    prop_token(vec!["blue_hair", "Blue_Hair", "hatsune_miku", "1girl", "a", "é_tag", "", "x"]),
+                    prop_token(vec!["general", "character", " General ", "CHARACTER", "rating", "bogus"]),
+                ),
+                0..=6usize,
+            ),
+            patterns in prop::collection::vec(
+                prop_text(vec!['b', 'B', 'l', '*', '?', '_', 'h', 'é'], 7),
+                0..=4usize,
+            ),
+            cat_patterns in prop::collection::vec(
+                prop_token(vec!["general", " CHARACTER ", "rating", "bogus", ""]),
+                0..=3usize,
+            ),
+        ) {
+            let tags: Vec<PredictedTag> = tags_in
+                .iter()
+                .map(|(n, c)| PredictedTag::new(n, c, 0.9))
+                .collect();
+            let cat_patterns_owned: Vec<String> = cat_patterns.iter().map(|c| c.to_string()).collect();
+            let got = filter_tags_blacklist(tags, &patterns, &cat_patterns_owned);
+            let cat_set: HashSet<String> = cat_patterns.iter().map(|c| c.trim().to_lowercase()).collect();
+            let expected: Vec<(String, String)> = tags_in
+                .iter()
+                .filter(|(name, cat)| {
+                    if cat_set.contains(&cat.trim().to_lowercase()) {
+                        return false;
+                    }
+                    !patterns.iter().any(|p| prop_ref_wildcard_match(&p.to_lowercase(), &name.to_lowercase()))
+                })
+                .map(|(n, c)| (n.to_string(), c.to_string()))
+                .collect();
+            let got_pairs: Vec<(String, String)> =
+                got.iter().map(|t| (t.name.clone(), t.category.clone())).collect();
+            assert_eq!(got_pairs, expected, "patterns={patterns:?} cats={cat_patterns:?} tags={tags_in:?}");
+        }
+
+        #[test]
+        fn prop_prepare_image_shapes_layouts_colors_and_padding(
+            w in 1..=24u32,
+            h in 1..=24u32,
+            size in prop::sample::select(vec![8usize, 16, 24]),
+            r in 0..=255u8,
+            g in 0..=255u8,
+            b in 0..=255u8,
+            layout_tok in prop_token(vec!["nhwc", "nchw", "auto", "bogus"]),
+            detected in any::<bool>(),
+            color_tok in prop_token(vec!["bgr", "rgb", "BGR", "bogus"]),
+            norm_tok in prop_token(vec!["none_255", "zero_to_one", "minus_one_to_one", "imagenet", "custom", "bogus"]),
+            resize_tok in prop_token(vec!["pad_white", "pad_black", "stretch", "bogus"]),
+            interp_tok in prop_token(vec!["bicubic", "bilinear", "lanczos", "bogus"]),
+            pad_resize_tok in prop_token(vec!["pad_white", "pad_black", "stretch"]),
+        ) {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([r, g, b])));
+            let base = ModelInferenceConfig {
+                input_size: size as i64,
+                input_layout: layout_tok.into(),
+                color_space: color_tok.into(),
+                normalization: norm_tok.into(),
+                resize_mode: resize_tok.into(),
+                interpolation: interp_tok.into(),
+                ..Default::default()
+            };
+            let (vals, dims) = prepare_image(&img, &base, detected);
+            let expect_nchw = match layout_tok {
+                "auto" => detected,
+                "nchw" => true,
+                _ => false,
+            };
+            let sz = size;
+            if expect_nchw {
+                assert_eq!(dims, vec![3, sz, sz], "layout={layout_tok} detected={detected}");
+            } else {
+                assert_eq!(dims, vec![sz, sz, 3], "layout={layout_tok} detected={detected}");
+            }
+            assert_eq!(vals.len(), sz * sz * 3);
+            assert!(vals.iter().all(|v| v.is_finite()), "norm={norm_tok} vals non-finite");
+
+            // NHWC -> NCHW is an exact transpose for every other setting.
+            let mut cfg_hwc = base.clone();
+            cfg_hwc.input_layout = "nhwc".into();
+            let mut cfg_chw = base.clone();
+            cfg_chw.input_layout = "nchw".into();
+            let (hwc, _) = prepare_image(&img, &cfg_hwc, detected);
+            let (chw, _) = prepare_image(&img, &cfg_chw, detected);
+            for i in 0..sz * sz {
+                for c in 0..3 {
+                    assert_eq!(chw[c * sz * sz + i], hwc[i * 3 + c], "transpose mismatch");
+                }
+            }
+            // BGR is an exact R<->B swap in NHWC with no normalization.
+            let mut cfg_rgb = base.clone();
+            cfg_rgb.input_layout = "nhwc".into();
+            cfg_rgb.color_space = "rgb".into();
+            cfg_rgb.normalization = "none_255".into();
+            let mut cfg_bgr = cfg_rgb.clone();
+            cfg_bgr.color_space = "bgr".into();
+            let (rgb_vals, _) = prepare_image(&img, &cfg_rgb, detected);
+            let (bgr_vals, _) = prepare_image(&img, &cfg_bgr, detected);
+            for i in 0..sz * sz {
+                assert_eq!(bgr_vals[i * 3], rgb_vals[i * 3 + 2]);
+                assert_eq!(bgr_vals[i * 3 + 1], rgb_vals[i * 3 + 1]);
+                assert_eq!(bgr_vals[i * 3 + 2], rgb_vals[i * 3]);
+            }
+
+            // Padding / stretch behaviour on a solid colour with a dedicated
+            // cfg and geometry clamped to >= 4px so letterboxed content has
+            // a guaranteed-interior region (thin stripes can blend away
+            // entirely under interpolation filters).
+            let pw = w.clamp(4, 24);
+            let ph = h.clamp(4, 24);
+            let pad_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(pw, ph, image::Rgb([r, g, b])));
+            let mut pad_cfg = base.clone();
+            pad_cfg.input_layout = "nhwc".into();
+            pad_cfg.color_space = "rgb".into();
+            pad_cfg.normalization = "none_255".into();
+            pad_cfg.resize_mode = pad_resize_tok.into();
+            pad_cfg.interpolation = "bilinear".into();
+            let (pad_vals, pad_dims) = prepare_image(&pad_img, &pad_cfg, false);
+            assert_eq!(pad_dims, vec![sz, sz, 3]);
+            let corner = |vals: &[f32], x: usize, y: usize| -> [f32; 3] {
+                let base_i = (y * sz + x) * 3;
+                [vals[base_i], vals[base_i + 1], vals[base_i + 2]]
+            };
+            let center = corner(&pad_vals, sz / 2, sz / 2);
+            // The image content always survives letterboxing somewhere; the
+            // exact centre pixel is only guaranteed to be content when the
+            // aspect ratio is at most 2:1 (extreme ratios can centre-pad
+            // the content off the middle pixel).
+            if pw.max(ph) <= 2 * pw.min(ph) {
+                let has_color_pixel = pad_vals
+                    .as_chunks::<3>().0.iter()
+                    .any(|px| px.iter().zip([r, g, b]).all(|(got, want)| (got - want as f32).abs() <= 2.0));
+                assert!(has_color_pixel, "no ({r},{g},{b}) pixel survived resize={pad_resize_tok} {pw}x{ph}->{sz}");
+            }
+            if pw.max(ph) <= 2 * pw.min(ph) {
+                for (got, want) in center.iter().zip([r, g, b]) {
+                    assert!((got - want as f32).abs() <= 2.0, "center {center:?} want {:?}", [r, g, b]);
+                }
+            }
+            if pad_resize_tok == "stretch" {
+                for px in pad_vals.as_chunks::<3>().0 {
+                    for (got, want) in px.iter().zip([r, g, b]) {
+                        assert!((got - want as f32).abs() <= 2.0, "stretch pixel {px:?}");
+                    }
+                }
+            } else if pw != ph {
+                let corners = [
+                    corner(&pad_vals, 0, 0),
+                    corner(&pad_vals, sz - 1, 0),
+                    corner(&pad_vals, 0, sz - 1),
+                    corner(&pad_vals, sz - 1, sz - 1),
+                ];
+                if pad_resize_tok == "pad_black" {
+                    // Corner is canvas-black iff the centred content rect does
+                    // not reach it (scaled size can still equal the full
+                    // extent on one axis for near-square inputs); otherwise
+                    // it is the (solid) content colour.
+                    let scale = (sz as f64 / ph as f64).min(sz as f64 / pw as f64);
+                    let nw = ((pw as f64 * scale) as u32).max(1) as usize;
+                    let nh = ((ph as f64 * scale) as u32).max(1) as usize;
+                    let ox = (sz - nw) / 2;
+                    let oy = (sz - nh) / 2;
+                    let right_pad = sz - nw - ox;
+                    let bottom_pad = sz - nh - oy;
+                    let is_pad = [ox > 0 || oy > 0, right_pad > 0 || oy > 0, ox > 0 || bottom_pad > 0, right_pad > 0 || bottom_pad > 0];
+                    for (corner_px, pad_expected) in corners.iter().zip(is_pad) {
+                        if pad_expected {
+                            assert_eq!(*corner_px, [0.0, 0.0, 0.0], "pad_black corners {corners:?} {pw}x{ph}->{sz}");
+                        } else {
+                            for (got, want) in corner_px.iter().zip([r, g, b]) {
+                                assert!((got - want as f32).abs() <= 2.0, "pad_black content corner {corner_px:?} want {:?}", [r, g, b]);
+                            }
+                        }
+                    }
+                } else {
+                    // pad_white: corners are white-pad pixels, possibly
+                    // blended toward the content colour by the bilinear
+                    // resize (non-negative weights), so each channel lies
+                    // between the content colour and 255.
+                    for corner_px in &corners {
+                        for (got, want) in corner_px.iter().zip([r, g, b]) {
+                            assert!(*got >= want as f32 - 2.0 && *got <= 255.0, "pad_white corner {corner_px:?} content {:?}", [r, g, b]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        #[test]
+        fn prop_label_csv_quoted_roundtrip(
+            rows in prop::collection::vec(
+                (
+                    prop_text(vec!['a', 'b', 'é', ',', '"', ' ', '_', '-'], 8),
+                    prop_token(vec!["0", "1", "3", "4", "5", "9", "general", "character", "series", "style", "meta", "rating", "bogus", " 4 "]),
+                ),
+                1..=5usize,
+            ),
+            header_kind in 0..5usize,
+        ) {
+            let dir = prop_temp_dir("csv");
+            let (header, has_cat) = match header_kind {
+                0 => ("name,category", true),
+                1 => ("tag,category", true),
+                2 => ("TAG_NAME,Category", true),
+                3 => ("name", false),
+                _ => ("tag", false),
+            };
+            let mut content = format!("{header}\n");
+            let mut exp_names: Vec<String> = Vec::new();
+            let mut exp_cats: Vec<String> = Vec::new();
+            for (mid, cat_tok) in &rows {
+                let name = format!("x{mid}y");
+                let escaped = format!("\"{}\"", name.replace('"', "\"\""));
+                if has_cat {
+                    content.push_str(&format!("{escaped},{cat_tok}\n"));
+                    exp_cats.push(prop_expected_category_string(cat_tok).to_string());
+                } else {
+                    content.push_str(&format!("{escaped}\n"));
+                    exp_cats.push("general".into());
+                }
+                exp_names.push(name);
+            }
+            let path = dir.join("selected_tags.csv");
+            std::fs::write(&path, &content).unwrap();
+            let td = parse_label_data(&path).unwrap_or_else(|e| panic!("csv parse failed: {e} content={content:?}"));
+            assert_eq!(td.names, exp_names, "content={content:?}");
+            assert_eq!(td.categories, exp_cats, "content={content:?}");
+            assert_eq!(td.label_format, "csv");
+            assert!(!td.is_pixai);
+            assert_eq!(td.num_labels(), exp_names.len());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_label_txt_roundtrip(
+            lines in prop::collection::vec(
+                prop_text(vec!['a', 'b', ' ', '_', 'é', '-', '\t'], 12),
+                0..=8usize,
+            ),
+        ) {
+            let dir = prop_temp_dir("txt");
+            let path = dir.join("tags.txt");
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            let expected: Vec<String> = lines
+                .iter()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            match parse_label_data(&path) {
+                Ok(td) => {
+                    assert_eq!(td.names, expected, "lines={lines:?}");
+                    assert_eq!(td.categories, vec!["general".to_string(); expected.len()]);
+                    assert_eq!(td.label_format, "txt");
+                    assert!(!expected.is_empty());
+                    assert!(!td.is_pixai);
+                }
+                Err(_) => assert!(expected.is_empty(), "lines={lines:?} expected {expected:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_label_data_arbitrary_never_panics(
+            text in prop_text(vec!['a', '\n', '\r', ',', '"', '{', '}', '[', ']', ':', ' ', 'é', '\t', ';', '0'], 48),
+            bytes in prop::collection::vec(any::<u8>(), 0..=48usize),
+            ext_tok in prop_token(vec!["csv", "json", "txt", "JSON", "dat", ""]),
+            use_bytes in any::<bool>(),
+        ) {
+            let dir = prop_temp_dir("arbitrary");
+            let filename = if ext_tok.is_empty() {
+                "labels".to_string()
+            } else {
+                format!("labels.{ext_tok}")
+            };
+            let path = dir.join(&filename);
+            if use_bytes {
+                std::fs::write(&path, &bytes).unwrap();
+            } else {
+                std::fs::write(&path, &text).unwrap();
+            }
+            // Must never panic; Ok results must satisfy structural invariants.
+            if let Ok(td) = parse_label_data(&path) {
+                assert_eq!(td.names.len(), td.categories.len(), "ext={ext_tok}");
+                assert!(td.names.iter().any(|n| !n.trim().is_empty()));
+                assert!(["csv", "pixai_json", "pixai_v09_json", "camie_json", "dict_json", "list_json", "txt"].contains(&td.label_format.as_str()), "format={}", td.label_format);
+                assert_eq!(td.is_pixai, td.label_format.starts_with("pixai"), "format={}", td.label_format);
+                assert!(td.categories.iter().all(|c| ["general", "artist", "copyright", "character", "meta", "rating"].contains(&c.as_str())));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_label_pixai_json_offsets(
+            cats_in in prop::collection::vec(
+                (
+                    prop_token(vec!["general", "character", "artist", "copyright", "meta", "rating", "bogus", "4"]),
+                    prop::collection::vec(prop_text(vec!['a', 'b', '_', 'é', '1'], 6), 0..=3usize),
+                ),
+                1..=3usize,
+            ),
+            num_mode in 0..3usize,
+            num_extra in 0..3usize,
+        ) {
+            let dir = prop_temp_dir("pixai");
+            let mut categories = Vec::new();
+            let mut exp_names: Vec<String> = Vec::new();
+            let mut exp_cats: Vec<String> = Vec::new();
+            let mut offset: i64 = 0;
+            for (cat_tok, tags) in &cats_in {
+                // Tags are generated without spaces; force non-empty cores.
+                let clean_tags: Vec<String> = tags.iter().map(|t| format!("t{t}")).collect();
+                categories.push(json!({
+                    "name": cat_tok,
+                    "offset": offset,
+                    "count": clean_tags.len(),
+                    "tags": clean_tags,
+                }));
+                for t in &clean_tags {
+                    exp_names.push(t.clone());
+                    exp_cats.push(prop_expected_category_string(cat_tok).to_string());
+                }
+                offset += clean_tags.len() as i64;
+            }
+            let total = offset;
+            let n = match num_mode {
+                0 => total,
+                1 => total,
+                _ => total + num_extra as i64,
+            };
+            while (exp_names.len() as i64) < n {
+                exp_names.push(String::new());
+                exp_cats.push("general".into());
+            }
+            let mut obj = Map::new();
+            if num_mode != 0 {
+                obj.insert("num_classes".into(), json!(n));
+            }
+            obj.insert("categories".into(), Value::Array(categories));
+            let path = dir.join("tags.json");
+            std::fs::write(&path, Value::Object(obj).to_string()).unwrap();
+            match parse_label_data(&path) {
+                Ok(td) => {
+                    assert!(exp_names.iter().any(|s| !s.is_empty()), "cats_in={cats_in:?}");
+                    assert_eq!(td.names, exp_names);
+                    assert_eq!(td.categories, exp_cats);
+                    assert!(td.is_pixai);
+                    assert_eq!(td.label_format, "pixai_json");
+                }
+                Err(_) => assert!(
+                    !exp_names.iter().any(|s| !s.is_empty()),
+                    "cats_in={cats_in:?} num_mode={num_mode} n={n}"
+                ),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_label_camie_json_wrappers(
+            mids in prop::collection::vec(prop_text(vec!['a', 'b', '_', 'é'], 6), 5usize),
+            n_tags in 1..=5usize,
+            cat_slots in prop::collection::vec(
+                prop::option::of(prop_token(vec!["0", "4", "character", "series", "bogus", "9"])),
+                5usize,
+            ),
+            wrapper in 0..3usize,
+        ) {
+            let dir = prop_temp_dir("camie");
+            let tags: Vec<String> = (0..n_tags).map(|i| format!("t{i}_{}", mids[i])).collect();
+            let mut idx_to_tag = Map::new();
+            let mut tag_to_cat = Map::new();
+            let mut exp_cats: Vec<String> = Vec::new();
+            for (i, tag) in tags.iter().enumerate() {
+                idx_to_tag.insert(i.to_string(), json!(tag));
+                match &cat_slots[i] {
+                    Some(tok) => {
+                        tag_to_cat.insert(tag.clone(), json!(tok));
+                        exp_cats.push(prop_expected_category_string(tok).to_string());
+                    }
+                    None => exp_cats.push("general".into()),
+                }
+            }
+            let mapping = json!({"idx_to_tag": idx_to_tag, "tag_to_category": tag_to_cat});
+            let payload = match wrapper {
+                0 => json!({"dataset_info": {"tag_mapping": mapping}}),
+                1 => json!({"tag_mapping": mapping}),
+                _ => {
+                    let mut top = Map::new();
+                    top.insert("idx_to_tag".into(), mapping.get("idx_to_tag").unwrap().clone());
+                    top.insert("tag_to_category".into(), mapping.get("tag_to_category").unwrap().clone());
+                    Value::Object(top)
+                }
+            };
+            let path = dir.join("tags.json");
+            std::fs::write(&path, payload.to_string()).unwrap();
+            let td = parse_label_data(&path).unwrap_or_else(|e| panic!("camie parse failed: {e} payload={payload}"));
+            assert_eq!(td.names, tags, "payload={payload}");
+            assert_eq!(td.categories, exp_cats, "payload={payload}");
+            assert_eq!(td.label_format, "camie_json");
+            assert!(!td.is_pixai);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_label_json_dict_and_list_shapes(
+            mids in prop::collection::vec(prop_text(vec!['a', 'b', '_', 'é'], 6), 8usize),
+            n_tags in 1..=5usize,
+            cat_slots in prop::collection::vec(
+                prop_token(vec!["general", "character", "series", "0", "4", "bogus"]),
+                8usize,
+            ),
+            variant in 0..5usize,
+            extra_empty in any::<bool>(),
+        ) {
+            let dir = prop_temp_dir("dictlist");
+            let tags: Vec<String> = (0..n_tags).map(|i| format!("t{i}_{}", mids[i])).collect();
+            let (payload, exp_names, exp_cats, exp_format): (Value, Vec<String>, Vec<String>, &str) = match variant {
+                0 => {
+                    // {"tag": idx} with reversed indices.
+                    let mut obj = Map::new();
+                    let mut names = vec![String::new(); n_tags];
+                    for (i, tag) in tags.iter().enumerate() {
+                        let idx = n_tags - 1 - i;
+                        obj.insert(tag.clone(), json!(idx));
+                        names[idx] = tag.clone();
+                    }
+                    (Value::Object(obj), names, vec!["general".to_string(); n_tags], "dict_json")
+                }
+                1 => {
+                    let mut obj = Map::new();
+                    for (i, tag) in tags.iter().enumerate() {
+                        obj.insert(i.to_string(), json!(tag));
+                    }
+                    (Value::Object(obj), tags.clone(), vec!["general".to_string(); n_tags], "dict_json")
+                }
+                2 => {
+                    let mut obj = Map::new();
+                    let mut cats = Vec::new();
+                    for (i, tag) in tags.iter().enumerate() {
+                        obj.insert(i.to_string(), json!({"name": tag, "category": cat_slots[i]}));
+                        cats.push(prop_expected_category_string(cat_slots[i]).to_string());
+                    }
+                    (Value::Object(obj), tags.clone(), cats, "dict_json")
+                }
+                3 => {
+                    let mut arr: Vec<Value> = tags.iter().map(|t| json!(t)).collect();
+                    let mut names = tags.clone();
+                    if extra_empty {
+                        arr.push(json!(""));
+                        names.push(String::new());
+                    }
+                    let cats = names.iter().map(|_| "general".to_string()).collect();
+                    (Value::Array(arr), names, cats, "list_json")
+                }
+                _ => {
+                    let mut arr: Vec<Value> = Vec::new();
+                    let mut cats = Vec::new();
+                    for (i, tag) in tags.iter().enumerate() {
+                        if i % 2 == 0 {
+                            arr.push(json!({"name": tag, "category": cat_slots[i]}));
+                            cats.push(prop_expected_category_string(cat_slots[i]).to_string());
+                        } else {
+                            arr.push(json!(tag));
+                            cats.push("general".into());
+                        }
+                    }
+                    (Value::Array(arr), tags.clone(), cats, "list_json")
+                }
+            };
+            let path = dir.join("tags.json");
+            std::fs::write(&path, payload.to_string()).unwrap();
+            let td = parse_label_data(&path).unwrap_or_else(|e| panic!("dict/list parse failed: {e} payload={payload}"));
+            assert_eq!(td.names, exp_names, "variant={variant} payload={payload}");
+            assert_eq!(td.categories, exp_cats, "variant={variant} payload={payload}");
+            assert_eq!(td.label_format, exp_format);
+            assert!(!td.is_pixai);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn prop_external_url_ok(raw: &str) -> bool {
+        let url = raw.trim();
+        if url.is_empty() {
+            return false;
+        }
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if hostport.starts_with('[') {
+            hostport
+                .split(']')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('[')
+        } else {
+            hostport.split(':').next().unwrap_or_default()
+        };
+        let host_l = host.trim().to_lowercase();
+        if host_l.is_empty() {
+            return false;
+        }
+        if ["metadata.google.internal", "metadata.goog", "instance-data"].contains(&host_l.as_str())
+        {
+            return false;
+        }
+        if let Ok(ip) = host_l.parse::<std::net::IpAddr>() {
+            let blocked = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+                }
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast()
+                }
+            };
+            if blocked {
+                return false;
+            }
+        }
+        true
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_external_url_validation_matrix(
+            scheme_tok in prop_token(vec!["http", "https", "HTTP", "HtTpS", "ftp", "file", "ws", "", "http "]),
+            host_tok in prop_token(vec![
+                "127.0.0.1", "localhost", "192.168.1.5", "10.0.0.2", "172.16.0.1",
+                "169.254.169.254", "169.254.1.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+                "metadata.google.internal", "METADATA.GOOG", "instance-data",
+                "example.com", "tagger.example.com", "8.8.8.8", "",
+                "8.8.8.8:9000", "user@8.8.8.8", "user:pw@127.0.0.1:8000",
+                "[::1]", "[::1]:8000", "[fe80::1]", "[ff02::1]", "[2606:4700:4700::1111]",
+                "[::]",
+            ]),
+            suffix_tok in prop_token(vec!["", "/", "/v1", "/v1///", ":8080/p?q=1", "/predict"]),
+            pad_tok in prop_token(vec!["", " ", "  ", "\t"]),
+            raw_text in prop_text(vec!['a', ':', '/', '.', '@', '[', ']', 'h', 't', 'p', 's', '1', ' '], 30),
+            use_arbitrary in any::<bool>(),
+        ) {
+            let raw = if use_arbitrary {
+                raw_text.clone()
+            } else {
+                format!("{pad_tok}{scheme_tok}://{host_tok}{suffix_tok}{pad_tok}")
+            };
+            let expected_ok = prop_external_url_ok(&raw);
+            match validate_external_url(&raw) {
+                Ok(normalized) => {
+                    assert!(expected_ok, "raw={raw:?} unexpectedly ok -> {normalized}");
+                    assert_eq!(normalized, raw.trim().trim_end_matches('/'));
+                    assert!(!normalized.ends_with('/'), "raw={raw:?}");
+                }
+                Err(e) => {
+                    assert!(!expected_ok, "raw={raw:?} unexpectedly err: {e}");
+                    assert!(matches!(e, ExternalError::Config(_)));
+                    assert_eq!(e.http_status(), 400);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_merge_external_settings_provider_url_apikey(
+            provider_tok in prop_token(vec![
+                "blombooru_tagger", "danbooru_autotagger", "generic", " generic ",
+                "GENERIC", "bogus", "", "__omit__",
+            ]),
+            url_tok in prop_token(vec![
+                "https://tagger.example.com/v1", "http://127.0.0.1:8000/", "http://192.168.1.9:9000",
+                "ftp://x", "http://169.254.169.254", "http://metadata.google.internal", "", "__omit__",
+            ]),
+            api_text in prop_text(vec!['s', 'e', 'c', ' ', 'x', 'é'], 12),
+            api_mode in 0..5usize,
+        ) {
+            let existing = json!({
+                "provider": "generic",
+                "url": "https://old.example.com",
+                "api_key": "old-secret-xyz",
+                "timeout_seconds": 60,
+                "model_settings": {},
+            });
+            let mut incoming = Map::new();
+            if provider_tok != "__omit__" {
+                incoming.insert("provider".into(), json!(provider_tok));
+            }
+            if url_tok != "__omit__" {
+                incoming.insert("url".into(), json!(url_tok));
+            }
+            match api_mode {
+                0 => {}
+                1 => { incoming.insert("api_key".into(), json!("***")); }
+                2 => { incoming.insert("api_key".into(), json!(api_text.clone())); }
+                3 => { incoming.insert("api_key".into(), json!("   ")); }
+                _ => { incoming.insert("api_key".into(), json!(42)); }
+            }
+            let incoming_v = Value::Object(incoming);
+            let provider_trimmed = provider_tok.trim();
+            let provider_valid = ["blombooru_tagger", "danbooru_autotagger", "generic"].contains(&provider_trimmed);
+            let result = merge_external_settings(&existing, &incoming_v);
+            let url_trimmed = url_tok.trim();
+            if provider_tok != "__omit__" && !provider_valid {
+                let e = result.unwrap_err();
+                assert_eq!(e.message_key(), "admin.ai_tagger.error_external_invalid_provider");
+                assert_eq!(e.http_status(), 400);
+            } else if url_tok != "__omit__" && !url_trimmed.is_empty() && !prop_external_url_ok(url_trimmed) {
+                let e = result.unwrap_err();
+                assert!(matches!(e, ExternalError::Config(_)), "err={e:?}");
+                assert_eq!(e.http_status(), 400);
+            } else {
+            let merged = result.unwrap_or_else(|e| panic!("merge failed: {e:?}"));
+            let exp_provider = if provider_tok == "__omit__" { "generic" } else { provider_trimmed };
+            assert_eq!(merged["provider"], json!(exp_provider));
+            let exp_url: String = if url_tok == "__omit__" {
+                "https://old.example.com".into()
+            } else if url_trimmed.is_empty() {
+                String::new()
+            } else {
+                url_trimmed.trim_end_matches('/').to_string()
+            };
+            assert_eq!(merged["url"], json!(exp_url));
+            let exp_key: String = match api_mode {
+                0 | 1 => "old-secret-xyz".into(),
+                2 => api_text.trim().to_string(),
+                _ => String::new(),
+            };
+            assert_eq!(merged["api_key"], json!(exp_key), "api_mode={api_mode} text={api_text:?}");
+            assert_eq!(merged["timeout_seconds"], json!(60));
+            assert!(merged["model_settings"].is_object());
+            }
+        }
+
+        #[test]
+        fn prop_merge_external_settings_other_fields(
+            enabled_kind in 0..6usize,
+            auth_header in prop_text(vec!['X', '-', 'K', ' ', 'é'], 10),
+            auth_prefix in prop_text(vec!['B', 'e', ' ', 'x'], 8),
+            req_fmt_tok in prop_token(vec!["multipart", "json_base64", "bogus", "", " multipart "]),
+            image_field in prop_text(vec!['f', 'i', 'l', 'e', ' ', 'x'], 8),
+            base64_kind in 0..4usize,
+            model_name_in in prop_text(vec!['m', ' ', 'x'], 8),
+            timeout_kind in 0..4usize,
+            timeout_scaled in prop_scaled(-1000, 100000, 100.0),
+            fallback_kind in 0..4usize,
+            ms_kind in 0..4usize,
+        ) {
+            let existing = json!({
+                "provider": "generic",
+                "enabled": true,
+                "auth_header": "Authorization",
+                "auth_prefix": "Bearer",
+                "request_format": "multipart",
+                "image_field": "file",
+                "base64_data_uri": true,
+                "model_name": "old-model",
+                "timeout_seconds": 77,
+                "fallback_to_local": true,
+                "model_settings": {"keep": 1},
+                "custom_unknown": "keepme",
+            });
+            let mut incoming = Map::new();
+            match enabled_kind {
+                0 => {}
+                1 => { incoming.insert("enabled".into(), json!(true)); }
+                2 => { incoming.insert("enabled".into(), json!(false)); }
+                3 => { incoming.insert("enabled".into(), json!(1)); }
+                4 => { incoming.insert("enabled".into(), json!("yes")); }
+                _ => { incoming.insert("enabled".into(), Value::Null); }
+            }
+            incoming.insert("auth_header".into(), json!(auth_header.clone()));
+            incoming.insert("auth_prefix".into(), json!(auth_prefix.clone()));
+            incoming.insert("request_format".into(), json!(req_fmt_tok));
+            incoming.insert("image_field".into(), json!(image_field.clone()));
+            match base64_kind {
+                0 => {}
+                1 => { incoming.insert("base64_data_uri".into(), json!(true)); }
+                2 => { incoming.insert("base64_data_uri".into(), json!(false)); }
+                _ => { incoming.insert("base64_data_uri".into(), json!("no")); }
+            }
+            incoming.insert("model_name".into(), json!(model_name_in.clone()));
+            match timeout_kind {
+                0 => {}
+                1 => { incoming.insert("timeout_seconds".into(), json!(timeout_scaled)); }
+                2 => { incoming.insert("timeout_seconds".into(), json!("30")); }
+                _ => { incoming.insert("timeout_seconds".into(), json!(true)); }
+            }
+            match fallback_kind {
+                0 => {}
+                1 => { incoming.insert("fallback_to_local".into(), json!(true)); }
+                2 => { incoming.insert("fallback_to_local".into(), json!(false)); }
+                _ => { incoming.insert("fallback_to_local".into(), Value::Null); }
+            }
+            match ms_kind {
+                0 => {}
+                1 => { incoming.insert("model_settings".into(), json!({"m": 2})); }
+                2 => { incoming.insert("model_settings".into(), json!([1, 2])); }
+                _ => { incoming.insert("model_settings".into(), Value::Null); }
+            }
+            let merged = merge_external_settings(&existing, &Value::Object(incoming))
+                .unwrap_or_else(|e| panic!("merge failed: {e:?}"));
+            let exp_enabled = !matches!(enabled_kind, 2..=4);
+            assert_eq!(merged["enabled"], json!(exp_enabled), "enabled_kind={enabled_kind}");
+            let exp_header = if auth_header.trim().is_empty() { "Authorization".to_string() } else { auth_header.trim().to_string() };
+            assert_eq!(merged["auth_header"], json!(exp_header));
+            assert_eq!(merged["auth_prefix"], json!(auth_prefix.trim()));
+            let exp_fmt = if ["multipart", "json_base64"].contains(&req_fmt_tok.trim()) {
+                req_fmt_tok.trim().to_string()
+            } else {
+                "multipart".to_string()
+            };
+            assert_eq!(merged["request_format"], json!(exp_fmt));
+            let exp_field = if image_field.trim().is_empty() { "file".to_string() } else { image_field.trim().to_string() };
+            assert_eq!(merged["image_field"], json!(exp_field));
+            let exp_b64 = base64_kind == 1 || (base64_kind == 0);
+            // kind0 keeps existing true; kind1 true; kind2/3 false.
+            assert_eq!(merged["base64_data_uri"], json!(exp_b64), "base64_kind={base64_kind}");
+            assert_eq!(merged["model_name"], json!(model_name_in.trim()));
+            let exp_timeout = if timeout_kind == 1 {
+                (timeout_scaled.round() as i64).clamp(5, 600)
+            } else {
+                77
+            };
+            assert_eq!(merged["timeout_seconds"], json!(exp_timeout), "timeout_kind={timeout_kind}");
+            let exp_fb = fallback_kind != 2;
+            assert_eq!(merged["fallback_to_local"], json!(exp_fb));
+            if ms_kind == 1 {
+                assert_eq!(merged["model_settings"], json!({"m": 2}));
+            } else {
+                assert_eq!(merged["model_settings"], json!({"keep": 1}));
+            }
+            assert_eq!(merged["custom_unknown"], json!("keepme"));
+            assert_eq!(merged["provider"], json!("generic"));
+        }
+
+        #[test]
+        fn prop_mask_clamp_timeout_and_auth_headers(
+            api_kind in 0..5usize,
+            secret_num in 0..1_000_000i64,
+            clamp_kind in 0..3usize,
+            clamp_scaled in prop_scaled(-100000, 100000, 100.0),
+            clamp_default in -1000i64..1000,
+            token_tok in prop_token(vec!["secret123", "", "  ", "a\nb", "a\rb", " tok ", "a\tb"]),
+            header_tok in prop_token(vec!["Authorization", "", " X-Key ", "X\nBad", "X\rBad", "X-Custom"]),
+            prefix_tok in prop_token(vec!["Bearer", "", " Token ", "Bad\nPrefix", "Token"]),
+            ext_kind in 0..3usize,
+        ) {
+            // mask_external_settings
+            let secret = format!("SECRET-{secret_num}-XYZ");
+            let ext_value = match (ext_kind, api_kind) {
+                (2, _) => json!(42),
+                (_, 0) => json!({"api_key": secret.clone(), "note": "keepme"}),
+                (_, 1) => json!({"api_key": "   ", "note": "keepme"}),
+                (_, 2) => json!({"api_key": "", "note": "keepme"}),
+                (_, 3) => json!({"api_key": 42, "note": "keepme"}),
+                _ => json!({"note": "keepme"}),
+            };
+            let masked = mask_external_settings(&ext_value);
+            let has = ext_kind != 2 && api_kind == 0;
+            assert_eq!(masked["api_key"], json!(if has { "***" } else { "" }), "api_kind={api_kind} ext_kind={ext_kind}");
+            assert_eq!(masked["has_api_key"], json!(has));
+            if ext_kind != 2 {
+                assert_eq!(masked["note"], json!("keepme"));
+            }
+            assert!(!masked.to_string().contains(&secret), "secret leaked: {masked}");
+
+            // clamp_external_timeout
+            let clamp_value = match clamp_kind {
+                0 => json!(clamp_scaled),
+                1 => json!("30"),
+                _ => json!(true),
+            };
+            let exp_clamp = if clamp_kind == 0 {
+                (clamp_scaled.round() as i64).clamp(5, 600)
+            } else {
+                clamp_default.clamp(5, 600)
+            };
+            assert_eq!(clamp_external_timeout(Some(&clamp_value), clamp_default), exp_clamp);
+            assert_eq!(clamp_external_timeout(None, clamp_default), clamp_default.clamp(5, 600));
+
+            // build_auth_headers (header-injection guard)
+            let result = build_auth_headers(token_tok, header_tok, prefix_tok);
+            let token_trim = token_tok.trim();
+            let header_trim = header_tok.trim();
+            let prefix_trim = prefix_tok.trim();
+            if token_trim.is_empty() {
+                assert_eq!(result.unwrap(), Vec::<(String, String)>::new());
+            } else if header_trim.contains(['\r', '\n']) || token_trim.contains(['\r', '\n']) || prefix_trim.contains(['\r', '\n']) {
+                let e = result.unwrap_err();
+                assert!(matches!(e, ExternalError::Config(_)));
+                assert_eq!(e.http_status(), 400);
+            } else {
+                let headers = result.unwrap();
+                let exp_name = if header_trim.is_empty() { "Authorization".to_string() } else { header_trim.to_string() };
+                let exp_value = if prefix_trim.is_empty() {
+                    token_trim.to_string()
+                } else {
+                    format!("{prefix_trim} {token_trim}")
+                };
+                assert_eq!(headers, vec![(exp_name, exp_value)]);
+            }
+        }
+
+        #[test]
+        fn prop_parse_external_score_map(
+            entries in prop::collection::vec(
+                (
+                    prop_text(vec!['a', 'b', ' ', '_', 'é'], 6),
+                    -500i64..2000,
+                    any::<bool>(),
+                ),
+                1..=5usize,
+            ),
+        ) {
+            let mut obj = Map::new();
+            let mut expected: Vec<(String, f64)> = Vec::new();
+            for (i, (suffix, score_scaled, as_string)) in entries.iter().enumerate() {
+                let key = format!("tag{i} {suffix}");
+                let score = *score_scaled as f64 / 1000.0;
+                let name = key.split_whitespace().collect::<Vec<_>>().join("_");
+                if *as_string {
+                    obj.insert(key, json!(format!("{score:.3}")));
+                } else {
+                    obj.insert(key, json!(score));
+                }
+                expected.push((name, score));
+            }
+            let (items, has, fmt) = parse_external_response(&Value::Object(obj)).unwrap();
+            assert_eq!(fmt, "score_map");
+            assert!(has);
+            assert_eq!(items.len(), expected.len());
+            for (item, (exp_name, exp_score)) in items.iter().zip(&expected) {
+                assert_eq!(item.name, *exp_name);
+                prop_close(item.confidence.unwrap(), *exp_score);
+                assert_eq!(item.category, None);
+                assert!(!item.name.chars().any(|c| c.is_whitespace()));
+            }
+        }
+
+        #[test]
+        fn prop_parse_external_categorized_shapes(
+            entries in prop::collection::vec(
+                (
+                    prop_text(vec!['a', 'b', ' ', '_'], 6),
+                    -500i64..2000,
+                    any::<bool>(),
+                ),
+                1..=5usize,
+            ),
+            cat_tok in prop_token(vec!["general", "character", "4", "series", "rating", "artist"]),
+            dict_mode in any::<bool>(),
+        ) {
+            let exp_cat = normalize_ext_category(Some(&json!(cat_tok))).unwrap();
+            let payload = if dict_mode {
+                let mut inner = Map::new();
+                let mut expected: Vec<(String, f64)> = Vec::new();
+                for (i, (suffix, score_scaled, _)) in entries.iter().enumerate() {
+                    let key = format!("t{i} {suffix}");
+                    let score = *score_scaled as f64 / 1000.0;
+                    inner.insert(key.clone(), json!(score));
+                    expected.push((key.split_whitespace().collect::<Vec<_>>().join("_"), score));
+                }
+                let p = json!({cat_tok: inner});
+                let (items, has, fmt) = parse_external_response(&p).unwrap();
+                assert_eq!(fmt, "categorized_scores");
+                assert!(has);
+                assert_eq!(items.len(), expected.len());
+                for (item, (en, es)) in items.iter().zip(&expected) {
+                    assert_eq!(item.name, *en);
+                    assert_eq!(item.category.as_deref(), Some(exp_cat.as_str()));
+                    prop_close(item.confidence.unwrap(), *es);
+                }
+                p
+            } else {
+                let mut arr: Vec<Value> = Vec::new();
+                let mut expected_names: Vec<String> = Vec::new();
+                let mut any_scores = false;
+                for (i, (suffix, score_scaled, is_object)) in entries.iter().enumerate() {
+                    let raw = format!("t{i} {suffix}");
+                    expected_names.push(raw.split_whitespace().collect::<Vec<_>>().join("_"));
+                    if *is_object {
+                        any_scores = true;
+                        arr.push(json!({"name": raw, "confidence": *score_scaled as f64 / 1000.0}));
+                    } else {
+                        arr.push(json!(raw));
+                    }
+                }
+                let p = json!({cat_tok: arr});
+                let (items, has, fmt) = parse_external_response(&p).unwrap();
+                assert_eq!(fmt, if any_scores { "categorized_scores" } else { "categorized_lists" });
+                assert_eq!(has, any_scores);
+                assert_eq!(items.len(), expected_names.len());
+                for (item, en) in items.iter().zip(&expected_names) {
+                    assert_eq!(item.name, *en);
+                    assert_eq!(item.category.as_deref(), Some(exp_cat.as_str()));
+                }
+                p
+            };
+            let _ = payload;
+        }
+
+        #[test]
+        fn prop_parse_external_object_list_envelopes(
+            mids in prop::collection::vec(prop_text(vec!['a', 'b', ' ', '_'], 6), 5usize),
+            n_items in 1..=5usize,
+            name_key in prop_token(vec!["name", "tag", "label", "text"]),
+            score_key in prop_token(vec!["confidence", "score", "prob", "probability", "weight"]),
+            cat_mode in 0..3usize,
+            envelope in 0..4usize,
+            include_score_mask in prop::collection::vec(any::<bool>(), 5usize),
+        ) {
+            let mut arr: Vec<Value> = Vec::new();
+            let mut expected: Vec<(String, Option<String>, Option<f64>)> = Vec::new();
+            for i in 0..n_items {
+                let raw_name = if cat_mode == 2 {
+                    format!("rating:tag{i} {}", mids[i])
+                } else {
+                    format!("tag{i} {}", mids[i])
+                };
+                let norm = raw_name.split_whitespace().collect::<Vec<_>>().join("_");
+                let mut obj = Map::new();
+                obj.insert(name_key.to_string(), json!(raw_name));
+                let include_score = include_score_mask[i];
+                let score = (i as f64 + 0.25) / 2.0;
+                if include_score {
+                    obj.insert(score_key.to_string(), json!(score));
+                }
+                let exp_cat: Option<String> = match cat_mode {
+                    1 => {
+                        obj.insert("category".into(), json!("character"));
+                        Some("character".into())
+                    }
+                    2 => Some("rating".into()),
+                    _ => None,
+                };
+                expected.push((norm, exp_cat, if include_score { Some(score) } else { None }));
+                arr.push(Value::Object(obj));
+            }
+            let any_scores = expected.iter().any(|e| e.2.is_some());
+            let payload = match envelope {
+                0 => Value::Array(arr),
+                1 => json!({"tags": arr}),
+                2 => json!({"data": arr}),
+                _ => Value::String(Value::Array(arr).to_string()),
+            };
+            let (items, has, fmt) = parse_external_response(&payload).unwrap_or_else(|e| panic!("parse failed: {e} payload={payload}"));
+            assert_eq!(fmt, "object_list", "payload={payload}");
+            assert_eq!(has, any_scores);
+            assert_eq!(items.len(), expected.len());
+            for (item, (en, ec, es)) in items.iter().zip(&expected) {
+                assert_eq!(item.name, *en);
+                assert_eq!(&item.category, ec);
+                match (item.confidence, es) {
+                    (Some(g), Some(e)) => prop_close(g, *e),
+                    (None, None) => {}
+                    other => panic!("confidence mismatch {other:?} vs {es:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn prop_parse_external_string_and_delimited_shapes(
+            cores in prop::collection::vec(prop_text(vec!['a', 'b', '_', 'é'], 6), 6usize),
+            n_items in 0..=5usize,
+            rating_pos in 0..7usize,
+            sep_tok in prop_token(vec![",", "; ", "\n", " "]),
+            mode in 0..2usize,
+            extra_empty in any::<bool>(),
+        ) {
+            let mut raw_entries: Vec<String> = Vec::new();
+            let mut expected: Vec<(String, Option<String>)> = Vec::new();
+            for (i, core) in cores.iter().take(n_items).enumerate() {
+                let entry = if mode == 0 {
+                    format!("pre{i} {core}")
+                } else {
+                    format!("pre{i}_{core}")
+                };
+                let entry = if i == rating_pos { format!("rating:{entry}") } else { entry };
+                let norm = entry.split_whitespace().collect::<Vec<_>>().join("_");
+                if !norm.is_empty() {
+                    let cat = if norm.to_lowercase().starts_with("rating:") {
+                        Some("rating".to_string())
+                    } else {
+                        None
+                    };
+                    expected.push((norm, cat));
+                }
+                raw_entries.push(entry);
+            }
+            if extra_empty && mode == 0 {
+                raw_entries.push(String::new());
+            }
+            let (payload, exp_fmt) = if mode == 0 {
+                (json!(raw_entries), "tag_list")
+            } else {
+                (json!(raw_entries.join(sep_tok)), "delimited_string")
+            };
+            let (items, has, fmt) = parse_external_response(&payload).unwrap();
+            assert_eq!(fmt, exp_fmt, "payload={payload}");
+            assert!(!has);
+            assert_eq!(items.len(), expected.len(), "payload={payload}");
+            for (item, (en, ec)) in items.iter().zip(&expected) {
+                assert_eq!(item.name, *en);
+                assert_eq!(&item.category, ec);
+                assert_eq!(item.confidence, None);
+            }
+        }
+
+        #[test]
+        fn prop_normalize_ext_name_and_category(
+            text in prop_text(vec!['a', 'b', ' ', '\t', '\n', '_', 'é', '-'], 24),
+            cat_kind in 0..6usize,
+            cat_code in -2i64..12,
+            cat_tok in prop_token(vec!["general", "GENERAL", "0", "artist", "1", "copyright", "3", "character", "4", "meta", "5", "rating", "9", "bogus", ""]),
+        ) {
+            let got_name = normalize_ext_tag_name(&text);
+            let expected_name = text.split_whitespace().collect::<Vec<_>>().join("_");
+            assert_eq!(got_name, expected_name, "text={text:?}");
+            assert!(!got_name.chars().any(|c| c.is_whitespace()));
+            assert_eq!(normalize_ext_tag_name(&got_name), got_name);
+
+            let (value, expected_cat): (Option<Value>, Option<&str>) = match cat_kind {
+                0 => (Some(json!(cat_tok)), match cat_tok.trim().to_lowercase().as_str() {
+                    "0" | "general" => Some("general"),
+                    "1" | "artist" => Some("artist"),
+                    "3" | "copyright" => Some("copyright"),
+                    "4" | "character" => Some("character"),
+                    "5" | "meta" => Some("meta"),
+                    "9" | "rating" => Some("rating"),
+                    _ => None,
+                }),
+                1 => (Some(json!(cat_code)), match cat_code {
+                    0 => Some("general"),
+                    1 => Some("artist"),
+                    3 => Some("copyright"),
+                    4 => Some("character"),
+                    5 => Some("meta"),
+                    9 => Some("rating"),
+                    _ => None,
+                }),
+                2 => (Some(json!(true)), None),
+                3 => (Some(Value::Null), None),
+                4 => (None, None),
+                _ => (Some(json!([cat_code])), None),
+            };
+            assert_eq!(normalize_ext_category(value.as_ref()), expected_cat.map(|s| s.to_string()));
+        }
+
+        #[test]
+        fn prop_filter_external_frame_tags(
+            items_in in prop::collection::vec(
+                (
+                    prop_token(vec!["alpha", "Alpha", "beta", "", "gamma_delta", "é_tag"]),
+                    prop::option::of(prop_token(vec!["general", "character", "rating", "Character", "bogus"])),
+                    prop::option::of(prop_score_f64()),
+                ),
+                0..=8usize,
+            ),
+            has_scores in any::<bool>(),
+            gen_thr in prop_score_f64(),
+            char_thr in prop_score_f64(),
+        ) {
+            let items: Vec<RawExternalTag> = items_in
+                .iter()
+                .map(|(name, cat, conf)| RawExternalTag {
+                    name: name.to_string(),
+                    category: cat.map(|c| c.to_string()),
+                    confidence: *conf,
+                    rating: Some("safe".into()),
+                })
+                .collect();
+            let got = filter_frame_tags(&items, has_scores, gen_thr, char_thr);
+            // Oracle: first-occurrence order, (lower-name, category) dedup keeping max.
+            let mut exp: Vec<(String, String, f64)> = Vec::new();
+            for item in &items {
+                if item.name.is_empty() { continue; }
+                let category = item.category.clone().unwrap_or_else(|| "general".into());
+                let conf = if has_scores {
+                    let Some(c) = item.confidence else { continue };
+                    if category == "character" && c < char_thr { continue; }
+                    if category == "rating" && c <= 0.5 { continue; }
+                    if category != "character" && category != "rating" && c < gen_thr { continue; }
+                    c
+                } else {
+                    item.confidence.unwrap_or(1.0)
+                };
+                if let Some(existing) = exp.iter_mut().find(|e| e.0 == item.name.to_lowercase() && e.1 == category) {
+                    if conf > existing.2 { existing.2 = conf; }
+                } else {
+                    exp.push((item.name.to_lowercase(), category, conf));
+                }
+            }
+            assert_eq!(got.len(), exp.len(), "items={items_in:?} has={has_scores} gen={gen_thr} char={char_thr}");
+            for (g, e) in got.iter().zip(&exp) {
+                assert_eq!(g.name.to_lowercase(), e.0);
+                assert_eq!(g.category, e.1);
+                prop_close(g.confidence, e.2);
+                assert_eq!(g.rating, "safe");
+            }
+        }
+
+        #[test]
+        fn prop_aggregate_external_frame_tags(
+            presence in prop::collection::vec(prop::collection::vec(any::<bool>(), 5usize), 4usize),
+            scores_in in prop::collection::vec(prop::collection::vec(prop_score_f64(), 5usize), 4usize),
+            frame_count in 1..=4usize,
+            gen_thr in prop_score_f64(),
+            char_thr in prop_score_f64(),
+            consistency in prop_scaled(0, 1000, 1000.0),
+            hide_rating in any::<bool>(),
+            chars_first in any::<bool>(),
+        ) {
+            let universe: [(&str, &str); 5] = [
+                ("alpha", "general"),
+                ("beta", "character"),
+                ("gamma", "artist"),
+                ("rating:explicit", "rating"),
+                ("rating:general", "rating"),
+            ];
+            let mut frames: Vec<Vec<PredictedTag>> = Vec::new();
+            for f in 0..frame_count {
+                let mut tags = Vec::new();
+                for i in 0..5 {
+                    if presence[f][i] {
+                        tags.push(PredictedTag::new(universe[i].0, universe[i].1, scores_in[f][i]));
+                    }
+                }
+                frames.push(tags);
+            }
+            let got = aggregate_external_frame_tags(&frames, gen_thr, char_thr, consistency, hide_rating, chars_first);
+            // Oracle over the actual frame lists.
+            let min_hits = if frame_count == 1 { 1 } else { required_frame_hits(frame_count, consistency) };
+            let mut exp: Vec<(String, String, f64)> = Vec::new();
+            for (name, cat) in universe.iter() {
+                if *cat == "rating" {
+                    continue;
+                }
+                let thr = if *cat == "character" { char_thr } else { gen_thr };
+                let scores: Vec<f64> = frames
+                    .iter()
+                    .filter_map(|fr| fr.iter().find(|t| t.name == *name && t.category == *cat).map(|t| t.confidence))
+                    .filter(|c| *c >= thr)
+                    .collect();
+                let need = if *cat == "character" { 1 } else { min_hits };
+                if scores.len() >= need && !scores.is_empty() {
+                    exp.push((name.to_string(), cat.to_string(), scores.iter().sum::<f64>() / scores.len() as f64));
+                }
+            }
+            if !hide_rating {
+                let mut best: Option<(i64, f64, String, f64)> = None;
+                for (name, _) in universe.iter().filter(|(_, c)| *c == "rating") {
+                    let scores: Vec<f64> = frames
+                        .iter()
+                        .filter_map(|fr| fr.iter().find(|t| t.name == *name && t.category == "rating").map(|t| t.confidence))
+                        .filter(|c| *c > 0.5)
+                        .collect();
+                    if scores.is_empty() { continue; }
+                    let sev = rating_severity(name).unwrap_or(-1);
+                    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+                    let cand = (sev, peak, name.to_string(), mean);
+                    if best.as_ref().map(|b| (cand.0, cand.1) > (b.0, b.1)).unwrap_or(true) {
+                        best = Some(cand);
+                    }
+                }
+                if let Some((_, _, name, mean)) = best {
+                    exp.push((name, "rating".into(), mean));
+                }
+            }
+            assert_eq!(got.len(), exp.len(), "frames={frames:?} gen={gen_thr} char={char_thr} cons={consistency} hide={hide_rating}");
+            assert!(got.iter().filter(|t| t.category == "rating").count() <= 1);
+            for g in &got {
+                let e = exp.iter().find(|e| e.0 == g.name && e.1 == g.category)
+                    .unwrap_or_else(|| panic!("unexpected tag {g:?} exp={exp:?}"));
+                prop_close(g.confidence, e.2);
+                assert!(!g.name.is_empty());
+            }
+            if hide_rating {
+                assert!(got.iter().all(|t| t.category != "rating"));
+            }
+            if chars_first {
+                prop_assert_category_blocks(&got, &["character", "copyright", "artist", "general", "meta", "rating"]);
+            } else {
+                prop_assert_descending(&got);
+            }
+        }
+
+        #[test]
+        fn prop_resolve_external_batch_and_frame_side(
+            provider_tok in prop_token(vec!["blombooru_tagger", "generic", "danbooru_autotagger", "BLOMBOORU_TAGGER", ""]),
+            cfg_kind in 0..5usize,
+            batch_int in -10i64..100,
+            input_int in -100i64..5000,
+        ) {
+            let cfg_value: Option<Value> = match cfg_kind {
+                0 => None,
+                1 => Some(json!({"batch_size": batch_int, "input_size": input_int})),
+                2 => Some(json!({"batch_size": 2.5, "input_size": 448.5})),
+                3 => Some(json!({"batch_size": "8", "input_size": "448"})),
+                _ => Some(json!({"other": 1})),
+            };
+            let got_batch = resolve_external_batch_size(provider_tok, cfg_value.as_ref());
+            let exp_batch = if provider_tok != PROVIDER_BLOMBOORU_TAGGER {
+                1
+            } else if cfg_kind == 1 {
+                batch_int.clamp(1, 32) as usize
+            } else {
+                8
+            };
+            assert_eq!(got_batch, exp_batch, "provider={provider_tok} kind={cfg_kind}");
+            let got_side = resolve_external_frame_max_side(cfg_value.as_ref());
+            let exp_side = if cfg_kind == 1 {
+                (input_int.max(0) as usize).max(768)
+            } else {
+                768
+            };
+            assert_eq!(got_side, exp_side);
+            assert!(got_side >= 768);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_target_frame_count_curve_and_monotonicity(
+            dur_scaled in -100i64..36000,
+            dur_delta in 0..5000i64,
+            dur_mode in 0..5usize,
+            max_frames in 0..40usize,
+            max_delta in 0..10usize,
+        ) {
+            let capped_max = max_frames.clamp(1, 32);
+            let dur_opt: Option<f64> = match dur_mode {
+                0 => None,
+                1 => Some(dur_scaled as f64 / 10.0),
+                2 => Some(f64::NAN),
+                3 => Some(f64::INFINITY),
+                _ => Some(f64::NEG_INFINITY),
+            };
+            let got = target_frame_count(dur_opt, max_frames);
+            assert!((1..=capped_max).contains(&got), "got={got} max={capped_max}");
+            match dur_mode {
+                0 => assert_eq!(got, 1),
+                2 => assert_eq!(got, 1),
+                3 => assert_eq!(got, capped_max),
+                4 => assert_eq!(got, 1),
+                _ => assert_eq!(got, target_frame_count(Some(dur_scaled as f64 / 10.0), max_frames)),
+            }
+            // Monotone in duration (finite pair) and in max_frames.
+            let a = dur_scaled as f64 / 10.0;
+            let b = a + dur_delta as f64 / 10.0;
+            assert!(target_frame_count(Some(a), max_frames) <= target_frame_count(Some(b), max_frames));
+            assert!(target_frame_count(Some(a), max_frames) <= target_frame_count(Some(a), max_frames + max_delta));
+            if let Some(d) = dur_opt.filter(|d| d.is_finite()) {
+                let _ = d;
+            }
+            // Branch spot-checks along the curve.
+            assert_eq!(target_frame_count(None, 32), 1);
+            assert_eq!(target_frame_count(Some(0.0), 32), 1);
+            assert_eq!(target_frame_count(Some(-5.0), 32), 1);
+            assert_eq!(target_frame_count(Some(10.0), 32), 4);
+            assert_eq!(target_frame_count(Some(60.0), 32), 8);
+        }
+
+        #[test]
+        fn prop_adaptive_batch_size_and_oom_halving(
+            current in -10i64..1000,
+            max_batch in -5i64..128,
+            oom in any::<bool>(),
+            fixed_one in any::<bool>(),
+            grow_max in 1..=64i64,
+            chunk_len in 0..10000usize,
+            grow_oom in any::<bool>(),
+        ) {
+            let got = next_adaptive_batch_size(current, max_batch, oom, fixed_one);
+            let expected = if fixed_one || max_batch <= 1 {
+                1
+            } else {
+                let cur = current.max(1);
+                if oom { (cur + 1).min(max_batch) } else { (cur * 2).min(max_batch) }
+            };
+            assert_eq!(got, expected, "cur={current} max={max_batch} oom={oom} fixed={fixed_one}");
+            if !fixed_one && max_batch > 1 {
+                assert!((1..=max_batch).contains(&got));
+            } else {
+                assert_eq!(got, 1);
+            }
+            // Repeated progression reaches the cap monotonically.
+            let mut cur: i64 = 1;
+            let mut prev: i64 = 0;
+            for _ in 0..70 {
+                cur = next_adaptive_batch_size(cur, grow_max, grow_oom, false);
+                assert!(cur >= prev && cur <= grow_max.max(1));
+                prev = cur;
+                if cur >= grow_max {
+                    break;
+                }
+            }
+            assert_eq!(cur, grow_max, "progression stuck: max={grow_max} oom={grow_oom}");
+            // OOM retry halves, never below 1, and strictly shrinks above 1.
+            let halved = oom_retry_batch_size(chunk_len);
+            assert_eq!(halved, (chunk_len / 2).max(1));
+            if chunk_len >= 2 {
+                assert!(halved < chunk_len);
+            }
+            let mut n = chunk_len;
+            for _ in 0..40 {
+                n = oom_retry_batch_size(n);
+                if n == 1 { break; }
+            }
+            assert_eq!(n, 1, "halving did not reach 1 from {chunk_len}");
+        }
+
+        #[test]
+        fn prop_checkpoint_remaining_timestamps(
+            sampled in prop::collection::vec(prop_scaled(-200, 200, 2.0), 0..=8usize),
+            mode in 0..4usize,
+            done in 0..12usize,
+        ) {
+            let checkpoint: Vec<f64> = match mode {
+                0 => sampled.clone(),
+                1 => {
+                    if sampled.is_empty() {
+                        vec![999.0]
+                    } else {
+                        let mut c = sampled.clone();
+                        c[0] += 999.0;
+                        c
+                    }
+                }
+                2 => {
+                    if sampled.is_empty() {
+                        sampled.clone()
+                    } else {
+                        sampled[..sampled.len() - 1].to_vec()
+                    }
+                }
+                _ => {
+                    let mut c = sampled.clone();
+                    c.push(999.0);
+                    c
+                }
+            };
+            let aligned = checkpoint.len() == sampled.len()
+                && checkpoint.iter().zip(sampled.iter()).all(|(a, b)| a == b);
+            let expected = if aligned && done <= sampled.len() {
+                Some(sampled[done..].to_vec())
+            } else {
+                None
+            };
+            assert_eq!(checkpoint_remaining_timestamps(&sampled, &checkpoint, done), expected);
+        }
+
+        #[test]
+        fn prop_local_checkpoint_npz_roundtrip_and_corruption(
+            timestamps in prop::collection::vec(prop_scaled(-200, 200, 4.0), 1..=6usize),
+            rows_param in 0..=8usize,
+            cols_param in 0..=6usize,
+            flat48 in prop::collection::vec(prop_score_f32(), 48usize),
+            media_id in -1000i64..1000,
+            garbage in prop::collection::vec(any::<u8>(), 0..=32usize),
+        ) {
+            let dir = prop_temp_dir("npz");
+            let mid = media_id as i32;
+            let scores: Vec<Vec<f32>> = (0..rows_param)
+                .map(|r| flat48[r * cols_param..r * cols_param + cols_param].to_vec())
+                .collect();
+            save_local_frame_checkpoint(&dir, mid, &timestamps, &scores);
+            let loaded = load_local_frame_checkpoint(&dir, mid);
+            if rows_param > timestamps.len() {
+                assert!(loaded.is_none(), "rows={rows_param} ts={} must be rejected", timestamps.len());
+            } else {
+                let (ts, sc) = loaded.expect("valid checkpoint must load");
+                assert_eq!(ts, timestamps);
+                assert_eq!(sc, scores);
+                assert!(matches!(load_frame_checkpoint_for_mode(&dir, mid, false), Some(FrameCheckpoint::Local { .. })));
+                assert!(load_frame_checkpoint_for_mode(&dir, mid, true).is_none());
+            }
+            assert!(load_local_frame_checkpoint(&dir, mid + 1).is_none());
+            // Corrupt contents never panic and never load.
+            std::fs::write(dir.join(format!("{mid}.npz")), &garbage).unwrap();
+            assert!(load_local_frame_checkpoint(&dir, mid).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_external_checkpoint_json_roundtrip_and_corruption(
+            timestamps in prop::collection::vec(prop_scaled(-200, 200, 4.0), 1..=5usize),
+            frames_in in prop::collection::vec(
+                prop::collection::vec(
+                    (
+                        prop_text(vec!['a', ' ', 'é', '_'], 8),
+                        prop_token(vec!["general", "character", "rating", "bogus"]),
+                        prop_score_f64(),
+                        prop_token(vec!["none", "safe", ""]),
+                    ),
+                    0..=3usize,
+                ),
+                0..=5usize,
+            ),
+            media_id in -1000i64..1000,
+            corrupt_mode in 0..4usize,
+        ) {
+            let dir = prop_temp_dir("extckpt");
+            let mid = media_id as i32;
+            let frame_tags: Vec<Vec<PredictedTag>> = frames_in
+                .iter()
+                .map(|fr| {
+                    fr.iter()
+                        .map(|(name, cat, conf, rating)| PredictedTag {
+                            name: name.clone(),
+                            category: cat.to_string(),
+                            confidence: *conf,
+                            rating: rating.to_string(),
+                        })
+                        .collect()
+                })
+                .collect();
+            save_external_frame_checkpoint(&dir, mid, &timestamps, &frame_tags);
+            let loaded = load_external_frame_checkpoint(&dir, mid).expect("external checkpoint loads");
+            assert_eq!(loaded.timestamps, timestamps);
+            assert_eq!(loaded.frame_tags.len(), frame_tags.len());
+            for (got_frame, exp_frame) in loaded.frame_tags.iter().zip(&frame_tags) {
+                assert_eq!(got_frame.len(), exp_frame.len());
+                for (g, e) in got_frame.iter().zip(exp_frame) {
+                    assert_eq!(g.name, e.name);
+                    assert_eq!(g.category, e.category);
+                    prop_close(g.confidence, e.confidence);
+                    assert_eq!(g.rating, e.rating);
+                }
+            }
+            assert!(matches!(load_frame_checkpoint_for_mode(&dir, mid, true), Some(FrameCheckpoint::External(_))));
+            assert!(load_frame_checkpoint_for_mode(&dir, mid, false).is_none());
+            assert!(load_external_frame_checkpoint(&dir, mid + 1).is_none());
+            // Deletion clears both modes.
+            delete_frame_checkpoint(&dir, mid);
+            assert!(load_external_frame_checkpoint(&dir, mid).is_none());
+            assert!(load_local_frame_checkpoint(&dir, mid).is_none());
+            // Corrupt payloads never panic and never load.
+            let corrupt = ["not json", "{\"timestamps\":\"x\"}", "[]", "{\"frame_tags\":[]}"][corrupt_mode];
+            std::fs::write(dir.join(format!("{mid}.json")), corrupt).unwrap();
+            assert!(load_external_frame_checkpoint(&dir, mid).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_stream_snapshot_excludes_completed(
+            base_id in 0..10000i32,
+            n_ids in 1..=6usize,
+            local_lens in prop::collection::vec(0..=4usize, 6usize),
+            ext_lens in prop::collection::vec(0..=4usize, 6usize),
+            completed_mask in prop::collection::vec(any::<bool>(), 6usize),
+            error_mask in prop::collection::vec(any::<bool>(), 6usize),
+        ) {
+            let ids: Vec<i32> = (0..n_ids).map(|i| base_id + i as i32).collect();
+            let sid = register_foreground_stream(&ids, json!({}));
+            for (i, mid) in ids.iter().enumerate() {
+                let ts: Vec<f64> = (0..local_lens[i]).map(|k| k as f64 + 0.5).collect();
+                stream_update_local_checkpoint(&sid, *mid, &ts, &[vec![0.9f32]]);
+                let ets: Vec<f64> = (0..ext_lens[i]).map(|k| k as f64 + 0.25).collect();
+                stream_update_external_checkpoint(
+                    &sid, *mid, &ets,
+                    &[vec![PredictedTag::new("a", "general", 0.8)]],
+                );
+            }
+            for (i, mid) in ids.iter().enumerate() {
+                if completed_mask[i] {
+                    if error_mask[i] {
+                        stream_record_error(&sid, *mid, "boom");
+                    } else {
+                        stream_record_result(&sid, *mid, &[PredictedTag::new("a b", "general", 0.9)], true);
+                    }
+                }
+            }
+            let (results, local, external) = stream_snapshot_for_promotion(&sid).expect("stream exists");
+            let result_ids: HashSet<i32> = results
+                .iter()
+                .filter_map(|r| r.get("media_id").and_then(Value::as_i64).map(|n| n as i32))
+                .collect();
+            let exp_completed: HashSet<i32> = ids
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| completed_mask[*i])
+                .map(|(_, id)| *id)
+                .collect();
+            assert_eq!(result_ids, exp_completed);
+            for (i, mid) in ids.iter().enumerate() {
+                assert_eq!(local.contains_key(mid), local_lens[i] > 1 && !completed_mask[i], "local id={mid}");
+                assert_eq!(external.contains_key(mid), ext_lens[i] > 1 && !completed_mask[i], "ext id={mid}");
+                if local.contains_key(mid) {
+                    assert_eq!(local[mid].0.len(), local_lens[i]);
+                }
+                if external.contains_key(mid) {
+                    assert_eq!(external[mid].0.len(), ext_lens[i]);
+                }
+            }
+            assert!(stream_snapshot_for_promotion(&format!("unknown-{}", random_hex(8))).is_none());
+            assert!(!stream_is_promoted(&sid));
+            unregister_foreground_stream(&sid);
+            assert!(stream_snapshot_for_promotion(&sid).is_none());
+        }
+
+        #[test]
+        fn prop_downloaded_file_verification(
+            content in prop::collection::vec(any::<u8>(), 0..=64usize),
+            meta_mode in 0..8usize,
+            size_delta in -2i64..3,
+        ) {
+            use sha2::Digest as _;
+            let dir = prop_temp_dir("hfverify");
+            let path = dir.join("model.onnx");
+            std::fs::write(&path, &content).unwrap();
+            let actual_sha = sha256_file(&path).unwrap();
+            // sha256_file agrees with a directly computed digest.
+            let digest = hex::encode(Sha256::digest(&content));
+            assert_eq!(actual_sha, digest);
+            assert!(is_sha256_hex(&actual_sha));
+            let wrong_sha = {
+                let mut s = actual_sha.clone();
+                let first = s.remove(0);
+                let replacement = if first == '0' { '1' } else { '0' };
+                format!("{replacement}{s}")
+            };
+            // (meta, expected_sha256, effective want-hash for the oracle)
+            let (meta, expected_sha, want): (Option<HfFileMeta>, Option<String>, Option<String>) = match meta_mode {
+                0 => (None, None, None),
+                1 => (Some(HfFileMeta { size: Some(content.len() as u64), sha256: Some(actual_sha.clone()) }), None, Some(actual_sha.clone())),
+                2 => {
+                    let sz = (content.len() as i64 + size_delta).max(0) as u64;
+                    (Some(HfFileMeta { size: Some(sz), sha256: Some(actual_sha.clone()) }), None, Some(actual_sha.clone()))
+                }
+                3 => (Some(HfFileMeta { size: Some(content.len() as u64), sha256: Some(wrong_sha.clone()) }), None, Some(wrong_sha.clone())),
+                4 => (Some(HfFileMeta { size: Some(content.len() as u64), sha256: None }), Some(actual_sha.to_uppercase()), Some(actual_sha.clone())),
+                5 => (None, Some("xyz-not-hex".into()), None),
+                6 => (Some(HfFileMeta { size: Some(content.len() as u64), sha256: Some("ZZZ-not-hex".into()) }), None, Some("ZZZ-not-hex".into())),
+                _ => (Some(HfFileMeta { size: Some(content.len() as u64 + 1), sha256: Some(actual_sha.clone()) }), None, Some(actual_sha.clone())),
+            };
+            let size_ok = meta.as_ref().and_then(|m| m.size).map(|sz| sz == content.len() as u64).unwrap_or(true);
+            let hash_ok = want.as_ref().map(|w| w.to_lowercase() == actual_sha).unwrap_or(true);
+            let expected_ok = !content.is_empty() && size_ok && hash_ok;
+            assert_eq!(
+                check_downloaded_file(&path, meta.as_ref(), expected_sha.as_deref()).is_ok(),
+                expected_ok,
+                "mode={meta_mode} len={} delta={size_delta} meta={meta:?}",
+                content.len()
+            );
+            // Missing files never verify.
+            assert!(check_downloaded_file(&dir.join("missing.onnx"), None, None).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_hf_tree_entries_and_blob_names(
+            entries_in in prop::collection::vec(
+                (
+                    0..3usize,          // entry size kind
+                    0..3usize,          // lfs size kind
+                    0..6usize,          // sha kind
+                    0..1000i64,         // entry size value
+                    0..1000i64,         // lfs size value
+                    prop::collection::vec(
+                        prop_token(vec!["0", "1", "a", "f", "A", "F", "9"]),
+                        64usize,
+                    ),
+                ),
+                0..=5usize,
+            ),
+            wrap_mode in 0..2usize,
+            blob_sha_kind in 0..4usize,
+            blob_sha_chars in prop::collection::vec(
+                prop_token(vec!["0", "a", "F", "9", "z"]),
+                64usize,
+            ),
+            etag_text in prop_text(vec!['a', '1', '/', '"', '.', '-', '_', '\\', ' '], 24),
+        ) {
+            // parse_hf_tree_entries
+            let mut arr: Vec<Value> = Vec::new();
+            let mut expected: HashMap<String, HfFileMeta> = HashMap::new();
+            for (i, (entry_kind, lfs_kind, sha_kind, entry_sz, lfs_sz, sha_chars)) in entries_in.iter().enumerate() {
+                let path_s = format!("file{i}.bin");
+                let sha_text: String = sha_chars.iter().copied().collect::<String>().replace('z', "g");
+                let (sha_field, exp_sha): (Option<String>, Option<String>) = match sha_kind {
+                    1 => (Some(sha_text.clone()), Some(sha_text.to_lowercase())),
+                    2 => (Some(sha_text.to_uppercase()), Some(sha_text.to_lowercase())),
+                    3 => (Some("abc".into()), None),
+                    4 => (Some("z".repeat(64)), None),
+                    5 => (Some(format!("  {sha_text}  ")), Some(sha_text.to_lowercase())),
+                    _ => (None, None),
+                };
+                let mut entry = json!({"path": path_s});
+                if *entry_kind == 1 {
+                    entry["size"] = json!(*entry_sz as u64);
+                }
+                let mut lfs = Map::new();
+                if *lfs_kind == 1 {
+                    lfs.insert("size".into(), json!(*lfs_sz as u64));
+                }
+                if let Some(s) = &sha_field {
+                    lfs.insert("sha256".into(), json!(s));
+                }
+                if !lfs.is_empty() {
+                    entry["lfs"] = Value::Object(lfs);
+                }
+                let exp_size = if *lfs_kind == 1 {
+                    Some(*lfs_sz as u64)
+                } else if *entry_kind == 1 {
+                    Some(*entry_sz as u64)
+                } else {
+                    None
+                };
+                expected.insert(path_s, HfFileMeta { size: exp_size, sha256: exp_sha });
+                arr.push(entry);
+            }
+            let payload = if wrap_mode == 0 { Value::Array(arr) } else { json!({"files": arr}) };
+            let got = parse_hf_tree_entries(&payload);
+            if wrap_mode == 0 {
+                assert_eq!(got, expected);
+            } else {
+                assert!(got.is_empty());
+            }
+            assert!(parse_hf_tree_entries(&json!("nope")).is_empty());
+            assert!(parse_hf_tree_entries(&Value::Null).is_empty());
+
+            // blob_name_for: valid SHA wins; else sanitized etag; else random hex.
+            let sha_text: String = blob_sha_chars.iter().copied().collect::<String>().replace('z', "0");
+            let (sha_arg, sha_valid): (Option<String>, bool) = match blob_sha_kind {
+                1 => (Some(sha_text.clone()), true),
+                2 => (Some(sha_text.to_uppercase()), true),
+                3 => (Some("short".into()), false),
+                _ => (None, false),
+            };
+            let blob = blob_name_for(sha_arg.as_deref(), Some(&etag_text));
+            assert!(!blob.contains(['/', '\\']), "blob={blob:?}");
+            assert!(blob != "." && blob != "..", "blob={blob:?}");
+            assert!(blob.len() <= 128, "blob len={}", blob.len());
+            if sha_valid {
+                assert_eq!(blob, sha_text.to_lowercase());
+            } else {
+                let cleaned: String = etag_text
+                    .trim()
+                    .trim_matches('"')
+                    .trim_start_matches(['.', '-', '_'])
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                    .take(128)
+                    .collect();
+                let cleaned = cleaned.trim_end_matches(['.', '-', '_']).to_string();
+                if cleaned.is_empty() {
+                    assert_eq!(blob.len(), 64, "etag={etag_text:?} blob={blob:?}");
+                    assert!(blob.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "blob={blob:?}");
+                } else {
+                    assert_eq!(blob, cleaned, "etag={etag_text:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn prop_strict_model_downloaded_layouts(
+            model_idx in 0..AVAILABLE_MODELS.len(),
+            mode in 0..3usize,
+            omit_pos in 0..3usize,
+            layout_kind in 0..3usize,
+        ) {
+            let root = prop_temp_dir("models");
+            let models_dir = root.join("models");
+            std::fs::create_dir_all(&models_dir).unwrap();
+            let ctx = TaggerCtx {
+                models_dir: models_dir.clone(),
+                custom_models_dir: root.join("custom_models"),
+                data_dir: root.clone(),
+            };
+            let (model_name, repo_id) = AVAILABLE_MODELS[model_idx];
+            // Bare files at the models root must never count for any model.
+            std::fs::write(models_dir.join("model.onnx"), b"x").unwrap();
+            std::fs::write(models_dir.join("selected_tags.csv"), b"x").unwrap();
+            for (other, _) in AVAILABLE_MODELS {
+                assert!(!is_model_downloaded(&ctx, other), "bare root counted for {other}");
+            }
+            let (files, _mf, _lf) = repo_files(repo_id);
+            let repo_dashed = repo_id.replace('/', "--");
+            let base_dir = match layout_kind {
+                0 => models_dir.join(format!("models--{repo_dashed}")).join("snapshots").join("commit1"),
+                1 => models_dir.join(format!("models--{repo_dashed}")),
+                _ => models_dir.join(&repo_dashed),
+            };
+            std::fs::create_dir_all(&base_dir).unwrap();
+            let mut written: Vec<bool> = Vec::new();
+            for (idx, f) in files.iter().enumerate() {
+                let omit = mode == 1 && idx == omit_pos;
+                let empty = mode == 2 && idx == omit_pos;
+                written.push(!omit && !empty);
+                if !omit {
+                    let data: &[u8] = if empty { b"" } else { b"x" };
+                    std::fs::write(base_dir.join(f), data).unwrap();
+                }
+            }
+            let effective_complete = !(mode != 0 && omit_pos < files.len());
+            assert_eq!(is_model_downloaded(&ctx, model_name), effective_complete, "model={model_name} mode={mode} omit={omit_pos} layout={layout_kind} files={files:?}");
+            assert_eq!(repo_downloaded(&models_dir, repo_id), effective_complete);
+            for (other, _) in AVAILABLE_MODELS {
+                if *other != model_name {
+                    assert!(!is_model_downloaded(&ctx, other), "cross-model leakage to {other} from {model_name}");
+                }
+            }
+            for (idx, f) in files.iter().enumerate() {
+                assert_eq!(
+                    find_repo_file(&models_dir, repo_id, f).is_some(),
+                    written[idx],
+                    "find_repo_file model={model_name} file={f} mode={mode} omit={omit_pos}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn prop_find_repo_file_prefers_refs_main(
+            commit_a_raw in prop_text(vec!['a', 'b', '1', '2'], 6),
+            commit_b_raw in prop_text(vec!['c', 'd', '3', '4'], 6),
+            mode in 0..3usize,
+            filename_tok in prop_token(vec!["model.onnx", "missing.bin"]),
+        ) {
+            let root = prop_temp_dir("findrepo");
+            let models_dir = root.join("models");
+            let repo_id = "SmilingWolf/wd-eva02-large-tagger-v3";
+            let repo_dir = hf_repo_dir(&models_dir, repo_id);
+            let commit_a = format!("a{commit_a_raw}x");
+            let mut commit_b = format!("b{commit_b_raw}x");
+            if commit_b == commit_a {
+                commit_b.push('z');
+            }
+            for (commit, content) in [(&commit_a, "weights-a".as_bytes()), (&commit_b, "weights-b".as_bytes())] {
+                let snap = repo_dir.join("snapshots").join(commit);
+                std::fs::create_dir_all(&snap).unwrap();
+                let data: &[u8] = if mode == 2 && commit == &commit_b { b"" } else { content };
+                std::fs::write(snap.join("model.onnx"), data).unwrap();
+            }
+            if mode != 1 {
+                let refs = repo_dir.join("refs");
+                std::fs::create_dir_all(&refs).unwrap();
+                std::fs::write(refs.join("main"), format!("{commit_b}\n")).unwrap();
+            }
+            let got = find_repo_file(&models_dir, repo_id, filename_tok);
+            if filename_tok != "model.onnx" {
+                assert!(got.is_none(), "missing file must not be found: {got:?}");
+            } else {
+                let exp_commit = match mode {
+                    0 => commit_b.clone(),
+                    2 => commit_a.clone(),
+                    _ => {
+                        if commit_a < commit_b { commit_a.clone() } else { commit_b.clone() }
+                    }
+                };
+                let expected = repo_dir.join("snapshots").join(&exp_commit).join(filename_tok);
+                assert_eq!(got, Some(expected), "mode={mode} a={commit_a} b={commit_b}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_slugify_jobid_and_random_hex(
+            text in prop_text(vec!['A', 'z', '0', ' ', '-', '_', '.', '!', 'é', '\t'], 48),
+            hex_chars in prop::collection::vec(
+                prop_token(vec!["0", "9", "a", "f"]),
+                64usize,
+            ),
+            hex_len in 0..70usize,
+            mutate_kind in 0..4usize,
+            mutate_pos in 0..64usize,
+            rand_bytes in 0..=64usize,
+        ) {
+            let slug = slugify(&text);
+            assert!(!slug.is_empty(), "text={text:?}");
+            assert!(slug.chars().count() <= 64, "slug={slug:?}");
+            assert!(slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'), "slug={slug:?} text={text:?}");
+            assert!(!slug.starts_with(['-', '.', '_']), "slug={slug:?}");
+            assert!(!slug.ends_with(['-', '.', '_']), "slug={slug:?}");
+            assert!(!slug.contains("--"), "slug={slug:?}");
+            assert_eq!(slugify(&slug), slug, "slugify not idempotent for {slug:?}");
+            assert_eq!(slugify(&text), slug, "slugify not deterministic");
+
+            let mut id: String = hex_chars.iter().take(hex_len).copied().collect();
+            if mutate_kind > 0 && mutate_pos < id.len() {
+                let replacement = ["A", "G", "-", "é"][mutate_kind - 1];
+                id.replace_range(mutate_pos..mutate_pos + 1, replacement);
+            }
+            let expected_valid = id.len() >= 12
+                && id.len() <= 64
+                && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+            assert_eq!(valid_job_id(&id), expected_valid, "id={id:?}");
+
+            let hex = random_hex(rand_bytes);
+            assert_eq!(hex.len(), rand_bytes * 2);
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "hex={hex:?}");
+        }
+
+        #[test]
+        fn prop_ort_threads_idle_and_env_parsing(
+            parallelism in 0..256usize,
+            env_kind in 0..5usize,
+            env_num in -1000i64..100000,
+            env_text in prop_text(vec!['0', '1', '9', ' ', '+', '-', 'x', '.', 'é'], 12),
+            cuda_primary in any::<bool>(),
+        ) {
+            let env_val: Option<String> = match env_kind {
+                0 => None,
+                1 => Some(env_num.to_string()),
+                2 => Some(format!("  {env_num} ")),
+                3 => Some(env_text.clone()),
+                _ => Some("99999999999999999999999999".into()),
+            };
+            let got_threads = ort_intra_threads(parallelism, env_val.as_deref());
+            let expected_threads = match env_val.as_deref() {
+                Some(v) => match v.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => n.min(64),
+                    _ => parallelism.clamp(1, 8),
+                },
+                None => parallelism.clamp(1, 8),
+            };
+            assert_eq!(got_threads, expected_threads, "par={parallelism} env={env_val:?}");
+            assert!((1..=64).contains(&got_threads));
+
+            let got_idle = idle_timeout_secs(env_val.as_deref());
+            let expected_idle = match env_val.as_deref() {
+                Some(v) => v.trim().parse::<i64>().map(|n| n.clamp(0, 86400) as u64).unwrap_or(60),
+                None => 60,
+            };
+            assert_eq!(got_idle, expected_idle, "env={env_val:?}");
+            assert!(got_idle <= 86400);
+
+            // Env-backed parsers must agree with the current process env.
+            let env_device = std::env::var("BLOMBOORU_WD_TAGGER_DEVICE").unwrap_or_default();
+            let exp_pref = match env_device.trim().to_lowercase().as_str() {
+                "cuda" => DevicePref::Cuda,
+                "cpu" => DevicePref::Cpu,
+                _ => DevicePref::Auto,
+            };
+            assert_eq!(device_pref(), exp_pref);
+            let env_arena = std::env::var("BLOMBOORU_WD_TAGGER_CPU_ARENA").unwrap_or_default();
+            let exp_arena = match env_arena.trim().to_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => !cuda_primary,
+            };
+            assert_eq!(cpu_arena_enabled(cuda_primary), exp_arena);
+            assert!((1..=64).contains(&ort_threads()));
+            assert!(idle_timeout() <= 86400);
+        }
+
+        #[test]
+        fn prop_sanitize_classify_and_safe_model_dir(
+            raw in prop_text(vec!['a', 'A', '1', '/', '\\', '.', '_', '-', ' ', 'é', '\0', '\t'], 40),
+            stem_text in prop_text(vec!['m', 'o', 'd', 'e', 'l', '1', '_', '-'], 12),
+            ext_tok in prop_token(vec![
+                ".onnx", ".ONNX", ".csv", ".Csv", ".json", ".txt", ".data",
+                ".onnx.data", ".bin", ".pb", ".weights", ".exe", "",
+            ]),
+            special_tok in prop_token(vec!["", "config.json", "CONFIG.JSON", "model_config.json", "preprocessor_config.json", "tags.json"]),
+            slug_text in prop_text(vec!['a', '/', '\\', '.', 'b', '_', '-', ' '], 20),
+        ) {
+            // sanitize_uploaded_filename oracle (same documented rules).
+            let expected_sanitize: Option<String> = if raw.is_empty() || raw.contains('\0') {
+                None
+            } else {
+                let cleaned = raw.trim().replace('\\', "/");
+                let base = Path::new(&cleaned)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if base.is_empty()
+                    || base == "."
+                    || base == ".."
+                    || base.starts_with('.')
+                    || base.len() > 200
+                    || base.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+                {
+                    None
+                } else {
+                    Some(base)
+                }
+            };
+            match (sanitize_uploaded_filename(&raw), &expected_sanitize) {
+                (Ok(got), Some(exp)) => {
+                    assert_eq!(&got, exp, "raw={raw:?}");
+                    assert!(!got.contains(['/', '\\']));
+                    assert!(!got.starts_with('.'));
+                    assert!(got.chars().all(|c| (c as u32) >= 0x20 && (c as u32) != 0x7f));
+                }
+                (Err(_), None) => {}
+                (got, exp) => panic!("sanitize mismatch raw={raw:?}: got={got:?} exp={exp:?}"),
+            }
+
+            // classify_uploaded_filename on a safe constructed name.
+            let filename = if !special_tok.is_empty() {
+                special_tok.to_string()
+            } else {
+                format!("f{stem_text}{ext_tok}")
+            };
+            let lower = filename.to_lowercase();
+            let exp_role: Option<&str> = if ["config.json", "preprocessor_config.json", "model_config.json"].contains(&lower.as_str()) {
+                Some("config")
+            } else {
+                let ext = Path::new(&lower)
+                    .extension()
+                    .map(|e| {
+                        let s = format!(".{}", e.to_string_lossy());
+                        // Leak-free owned check via match on the string.
+                        s
+                    })
+                    .unwrap_or_default();
+                match ext.as_str() {
+                    ".onnx" => Some("model"),
+                    ".csv" | ".json" | ".txt" => Some("label"),
+                    ".data" | ".pb" | ".bin" | ".weights" => Some("extra"),
+                    _ => None,
+                }
+            };
+            match (classify_uploaded_filename(&filename), exp_role) {
+                (Ok((safe, role)), Some(exp)) => {
+                    assert_eq!(safe, filename);
+                    assert_eq!(role, exp, "filename={filename:?}");
+                }
+                (Err(_), None) => {}
+                (got, exp) => panic!("classify mismatch filename={filename:?}: got={got:?} exp_role={exp:?}"),
+            }
+
+            // safe_model_dir rejects traversal-shaped slugs, accepts plain ones.
+            let root = prop_temp_dir("safedir");
+            let ctx = TaggerCtx {
+                models_dir: root.clone(),
+                custom_models_dir: root.clone(),
+                data_dir: root.clone(),
+            };
+            // On Windows an all-spaces slug canonicalizes to the root itself
+            // (trailing-space trimming), so it is rejected as escaping too.
+            let expected_err = slug_text.is_empty()
+                || slug_text.contains('/')
+                || slug_text.contains('\\')
+                || slug_text.contains("..")
+                || slug_text.starts_with('.')
+                || (cfg!(windows) && !slug_text.is_empty() && slug_text.trim().is_empty());
+            match safe_model_dir(&ctx, &slug_text) {
+                Err(_) => assert!(expected_err, "slug={slug_text:?} unexpectedly rejected"),
+                Ok(p) => {
+                    assert!(!expected_err, "slug={slug_text:?} unexpectedly accepted -> {p:?}");
+                    assert_eq!(p, root.join(&slug_text));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn prop_parse_model_config_json_shapes(
+            size_mode in 0..7usize,
+            size_val in 64i64..1500,
+            interp_tok in prop_token(vec!["bicubic", "cubic", "bilinear", "linear", "lanczos", "bogus"]),
+            use_resample in any::<bool>(),
+            resample_val in -1i64..5,
+            crop_tok in prop_token(vec!["squash", "border", "pad", "letterbox", "center", ""]),
+            fill_mode in 0..5usize,
+            mean_mode in 0..5usize,
+            do_rescale_false in any::<bool>(),
+            num_classes_val in -5i64..5000,
+            hf_text in prop_text(vec!['o', 'w', 'n', 'e', 'r', '/', 'm', ' ', '-'], 16),
+            arch_text in prop_text(vec!['V', 'i', 't', ' ', 'x'], 10),
+        ) {
+            let dir = prop_temp_dir("modelcfg");
+            let path = dir.join("config.json");
+            let mut obj = Map::new();
+            match size_mode {
+                0 => { obj.insert("input_size".into(), json!(size_val)); }
+                1 => { obj.insert("input_size".into(), json!([3, size_val, size_val])); }
+                2 => { obj.insert("input_size".into(), json!([size_val, size_val, 3])); }
+                3 => { obj.insert("test_input_size".into(), json!([1, 3, size_val, size_val])); }
+                4 => { obj.insert("input_size".into(), json!([size_val, size_val])); }
+                5 => { obj.insert("input_size".into(), json!("448")); }
+                _ => { obj.insert("size".into(), json!({"height": size_val})); }
+            }
+            if use_resample {
+                obj.insert("resample".into(), json!(resample_val));
+            } else {
+                obj.insert("interpolation".into(), json!(interp_tok));
+            }
+            obj.insert("crop_mode".into(), json!(crop_tok));
+            match fill_mode {
+                1 => { obj.insert("fill_color".into(), json!(0)); }
+                2 => { obj.insert("fill_color".into(), json!(255)); }
+                3 => { obj.insert("fill_color".into(), json!([0, 0, 0])); }
+                4 => { obj.insert("fill_color".into(), json!([1, 0, 0])); }
+                _ => {}
+            }
+            let (mean_arr, std_arr): (Option<Value>, Option<Value>) = match mean_mode {
+                0 => (Some(json!([0.485, 0.456, 0.406])), Some(json!([0.229, 0.224, 0.225]))),
+                1 => (Some(json!([0.5, 0.5, 0.5])), Some(json!([0.5, 0.5, 0.5]))),
+                2 => (Some(json!([0.0, 0.0, 0.0])), Some(json!([1.0, 1.0, 1.0]))),
+                3 => (Some(json!([0.1, 0.2, 0.3])), Some(json!([2.0, 2.0, 2.0]))),
+                _ => (Some(json!([0.1, 0.2, 0.3])), None),
+            };
+            if let Some(m) = &mean_arr {
+                obj.insert("mean".into(), m.clone());
+            }
+            if let Some(s) = &std_arr {
+                obj.insert("std".into(), s.clone());
+            }
+            if do_rescale_false {
+                obj.insert("do_rescale".into(), json!(false));
+            }
+            obj.insert("num_classes".into(), json!(num_classes_val));
+            obj.insert("hf_hub_id".into(), json!(hf_text.clone()));
+            obj.insert("architecture".into(), json!(arch_text.clone()));
+            std::fs::write(&path, Value::Object(obj.clone()).to_string()).unwrap();
+
+            let (overrides, suggested, num_classes, hf, arch) =
+                parse_model_config_json(&path).unwrap_or_else(|e| panic!("model config parse failed: {e} obj={obj:?}"));
+            // input size / layout
+            match size_mode {
+                0 | 6 => assert_eq!(overrides.get("input_size"), Some(&json!(size_val)), "mode={size_mode}"),
+                1 | 3 => {
+                    assert_eq!(overrides.get("input_layout"), Some(&json!("nchw")));
+                    assert_eq!(overrides.get("input_size"), Some(&json!(size_val)));
+                }
+                2 => {
+                    assert_eq!(overrides.get("input_layout"), Some(&json!("nhwc")));
+                    assert_eq!(overrides.get("input_size"), Some(&json!(size_val)));
+                }
+                _ => assert!(!overrides.contains_key("input_size"), "mode={size_mode} overrides={overrides:?}"),
+            }
+            // interpolation
+            if use_resample {
+                let exp_interp = match resample_val {
+                    1 => Some("lanczos"),
+                    2 => Some("bilinear"),
+                    3 => Some("bicubic"),
+                    _ => None,
+                };
+                match exp_interp {
+                    Some(e) => assert_eq!(overrides.get("interpolation"), Some(&json!(e))),
+                    None => assert!(!overrides.contains_key("interpolation")),
+                }
+            } else {
+                let exp_interp = match interp_tok {
+                    "bicubic" | "cubic" => Some("bicubic"),
+                    "bilinear" | "linear" => Some("bilinear"),
+                    "lanczos" => Some("lanczos"),
+                    _ => None,
+                };
+                match exp_interp {
+                    Some(e) => assert_eq!(overrides.get("interpolation"), Some(&json!(e))),
+                    None => assert!(!overrides.contains_key("interpolation"), "tok={interp_tok}"),
+                }
+            }
+            // resize mode from crop_mode / fill
+            let black_fill = fill_mode == 1 || fill_mode == 3;
+            let exp_resize: Option<&str> = match crop_tok {
+                "squash" => Some("stretch"),
+                "border" | "pad" | "letterbox" => Some(if black_fill { "pad_black" } else { "pad_white" }),
+                _ => None,
+            };
+            match exp_resize {
+                Some(e) => assert_eq!(overrides.get("resize_mode"), Some(&json!(e)), "crop={crop_tok} fill={fill_mode}"),
+                None => assert!(!overrides.contains_key("resize_mode")),
+            }
+            // normalization from mean/std pair
+            if mean_mode <= 3 {
+                let exp_norm = ["imagenet", "minus_one_to_one", "zero_to_one", "custom"][mean_mode];
+                assert_eq!(overrides.get("normalization"), Some(&json!(exp_norm)), "mean_mode={mean_mode}");
+                assert_eq!(overrides.get("color_space"), Some(&json!("rgb")));
+            } else if do_rescale_false {
+                assert_eq!(overrides.get("normalization"), Some(&json!("none_255")));
+            }
+            assert_eq!(num_classes, if num_classes_val > 0 { Some(num_classes_val) } else { None });
+            let hf_trim = hf_text.trim();
+            let exp_hf: Option<String> = if hf_trim.is_empty() { None } else { Some(hf_trim.to_string()) };
+            assert_eq!(hf, exp_hf);
+            assert_eq!(arch, Some(arch_text.clone()));
+            let exp_suggested: Option<String> = if !hf_trim.is_empty() {
+                Some(hf_trim.rsplit('/').next().unwrap_or(hf_trim).to_string())
+            } else if !arch_text.trim().is_empty() {
+                Some(arch_text.trim().to_string())
+            } else {
+                None
+            };
+            assert_eq!(suggested, exp_suggested, "hf={hf_text:?} arch={arch_text:?}");
+            // is_model_config_json classification for this object.
+            let has_label_key = ["categories", "tag_map", "idx_to_tag", "tag_mapping"].iter().any(|k| obj.contains_key(*k));
+            let has_config_key = ["input_size", "test_input_size", "pretrained_cfg", "mean", "std", "image_mean", "image_std", "interpolation", "crop_mode", "architecture", "hf_hub_id"].iter().any(|k| obj.contains_key(*k));
+            assert_eq!(is_model_config_json(&path), has_config_key && !has_label_key);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_create_job_files_promotion_accounting(
+            base_id in 0..100000i32,
+            n_ids in 1..=6usize,
+            dup_first in any::<bool>(),
+            completed_mask in prop::collection::vec(any::<bool>(), 6usize),
+            error_mask in prop::collection::vec(any::<bool>(), 6usize),
+            has_new in any::<bool>(),
+        ) {
+            let root = prop_temp_dir("jobfiles");
+            let jobs_dir = root.join("jobs");
+            let ids: Vec<i32> = (0..n_ids).map(|i| base_id + i as i32).collect();
+            let mut media_ids = ids.clone();
+            if dup_first && !media_ids.is_empty() {
+                let first = media_ids[0];
+                media_ids.push(first);
+            }
+            let mut initial: Vec<Value> = Vec::new();
+            let mut completed_count = 0usize;
+            for (i, mid) in ids.iter().enumerate() {
+                if completed_mask[i] {
+                    completed_count += 1;
+                    if error_mask[i] {
+                        initial.push(json!({"media_id": mid, "status": "error", "error": "boom"}));
+                    } else {
+                        initial.push(json!({"media_id": mid, "status": "ok", "tags": ["a b", "c"], "has_new_tags": has_new}));
+                    }
+                }
+            }
+            let mut local: HashMap<i32, LocalFrameCheckpointData> = HashMap::new();
+            let mut external: HashMap<i32, ExternalFrameCheckpointData> = HashMap::new();
+            for mid in &ids {
+                local.insert(*mid, (vec![0.5, 1.5], vec![vec![0.9f32, 0.1]]));
+                external.insert(*mid, (vec![0.5, 1.5], vec![vec![PredictedTag::new("a", "general", 0.8)]]));
+            }
+            let meta = create_job_files(
+                &jobs_dir,
+                &media_ids,
+                json!({"model_name": "wd-eva02-large-tagger-v3"}),
+                Some(&initial),
+                Some(&local),
+                Some(&external),
+            )
+            .unwrap_or_else(|e| panic!("create_job_files failed: {e}"));
+            let job_id = meta.get("id").and_then(Value::as_str).unwrap().to_string();
+            assert!(valid_job_id(&job_id));
+            assert_eq!(meta["total"], json!(ids.len()));
+            assert_eq!(meta["processed"], json!(completed_count));
+            let exp_status = if completed_count >= ids.len() { "completed" } else { "queued" };
+            assert_eq!(meta["status"], json!(exp_status));
+            let on_disk: Value = serde_json::from_str(
+                &std::fs::read_to_string(jobs_dir.join(&job_id).join("media_ids.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(on_disk, json!(ids));
+            let ckpt_dir = job_checkpoints_dir(&jobs_dir, &job_id);
+            for (i, mid) in ids.iter().enumerate() {
+                let expect_ckpt = !completed_mask[i];
+                assert_eq!(load_local_frame_checkpoint(&ckpt_dir, *mid).is_some(), expect_ckpt, "local mid={mid}");
+                assert_eq!(load_external_frame_checkpoint(&ckpt_dir, *mid).is_some(), expect_ckpt, "external mid={mid}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn prop_settings_snapshot_hides_secret_and_applies_fallbacks(
+            ext_enabled in any::<bool>(),
+            provider_tok in prop_token(vec!["blombooru_tagger", "danbooru_autotagger", "generic"]),
+            model_text in prop_text(vec!['m', ' ', 'x'], 10),
+            ext_model_text in prop_text(vec!['e', ' ', 'y'], 10),
+            secret_num in 0..1_000_000i64,
+            gen_thr in prop_score_f64(),
+            char_thr in prop_score_f64(),
+            hide_rating in any::<bool>(),
+            chars_first in any::<bool>(),
+            dedup_raw in -50i64..100,
+            mf_max_raw in -10i64..80,
+            mf_cons_raw in -20i64..200,
+            mf_enabled_kind in 0..3usize,
+            timeout_val in 0..1000i64,
+        ) {
+            let secret = format!("SECRET-{secret_num}-XYZ");
+            let mut wd_map = Map::new();
+            wd_map.insert("model_name".into(), json!("local-model"));
+            wd_map.insert("multi_frame_max_frames".into(), json!(mf_max_raw));
+            wd_map.insert("multi_frame_consistency".into(), json!(mf_cons_raw));
+            if mf_enabled_kind == 1 {
+                wd_map.insert("multi_frame_enabled".into(), json!(false));
+            } else if mf_enabled_kind == 2 {
+                wd_map.insert("multi_frame_enabled".into(), json!(true));
+            }
+            wd_map.insert("external".into(), json!({
+                "enabled": ext_enabled,
+                "provider": provider_tok,
+                "url": "https://tagger.example.com",
+                "api_key": secret.clone(),
+                "model_name": ext_model_text.trim(),
+                "timeout_seconds": timeout_val,
+            }));
+            let wd = Value::Object(wd_map);
+            let snap = build_settings_snapshot(&wd, &model_text, gen_thr, char_thr, hide_rating, chars_first, dedup_raw);
+            assert!(!snap.to_string().contains(&secret), "secret leaked into snapshot: {snap}");
+            prop_close(snap["general_threshold"].as_f64().unwrap(), gen_thr);
+            prop_close(snap["character_threshold"].as_f64().unwrap(), char_thr);
+            assert_eq!(snap["hide_rating_tags"], json!(hide_rating));
+            assert_eq!(snap["character_tags_first"], json!(chars_first));
+            let mf = &snap["multi_frame"];
+            assert_eq!(mf["max_frames"], json!(mf_max_raw.clamp(1, 32)));
+            assert_eq!(mf["consistency_percent"], json!(mf_cons_raw.clamp(1, 100)));
+            assert_eq!(mf["dedup_max_distance"], json!(dedup_raw.max(0)));
+            assert_eq!(mf["enabled"], json!(mf_enabled_kind != 1));
+            if !ext_enabled {
+                assert_eq!(snap["external_enabled"], json!(false));
+                assert_eq!(snap["model_name"], json!(model_text));
+            } else {
+                assert_eq!(snap["external_enabled"], json!(true));
+                assert_eq!(snap["external_provider"], json!(provider_tok));
+                let exp_model: String = if provider_tok == PROVIDER_BLOMBOORU_TAGGER {
+                    let m = model_text.trim();
+                    let chosen = if m.is_empty() { ext_model_text.trim() } else { m };
+                    if chosen.is_empty() { provider_tok.to_string() } else { chosen.to_string() }
+                } else {
+                    provider_tok.to_string()
+                };
+                assert_eq!(snap["model_name"], json!(exp_model), "provider={provider_tok} model={model_text:?} ext={ext_model_text:?}");
+                assert_eq!(snap["external_timeout_seconds"], json!(timeout_val));
+            }
+        }
+
+        #[test]
+        fn prop_encode_png_flatten_alpha_and_video_paths(
+            w in 1..=40u32,
+            h in 1..=40u32,
+            r in 0..=255u8,
+            g in 0..=255u8,
+            b in 0..=255u8,
+            a in 0..=255u8,
+            max_side in prop::sample::select(vec![0usize, 1, 64, 768, 800, 2000]),
+            ext_tok in prop_token(vec!["mp4", "MP4", "mov", "mkv", "webm", "avi", "txt", "mp44", ""]),
+        ) {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([r, g, b])));
+            let bytes = encode_frame_png(&img, max_side);
+            assert!(!bytes.is_empty());
+            let decoded = image::load_from_memory(&bytes).expect("encoded png must decode");
+            let limit = (max_side.max(768)) as u32;
+            assert!(decoded.width() <= limit && decoded.height() <= limit, "decoded {}x{} limit={limit}", decoded.width(), decoded.height());
+            if w.max(h) <= limit {
+                assert_eq!((decoded.width(), decoded.height()), (w, h));
+            }
+
+            let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([r, g, b, a])));
+            let flat = flatten_to_rgb(&rgba).to_rgb8();
+            let alpha = a as f32 / 255.0;
+            let expected_px = [
+                (r as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8,
+                (g as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8,
+                (b as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8,
+            ];
+            for px in flat.pixels() {
+                assert_eq!(px.0, expected_px, "rgba=({r},{g},{b},{a})");
+            }
+
+            let filename = if ext_tok.is_empty() { "clip".to_string() } else { format!("clip.{ext_tok}") };
+            let expected_video = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "mpg", "mpeg", "3gp"]
+                .contains(&ext_tok.to_lowercase().as_str());
+            assert_eq!(is_video_path(Path::new(&filename)), expected_video, "filename={filename}");
+        }
+
+        #[test]
+        fn prop_extract_tag_names_and_external_config_lookup(
+            entries_in in prop::collection::vec(
+                (
+                    0..4usize, // string | object-name | object-no-name | other
+                    prop_text(vec!['a', ' ', 'b', '_'], 8),
+                ),
+                0..=6usize,
+            ),
+            model_tok in prop_token(vec!["m1", "model-a", ""]),
+            cfg_present in any::<bool>(),
+        ) {
+            let mut arr: Vec<Value> = Vec::new();
+            let mut expected: Vec<String> = Vec::new();
+            for (i, (kind, text)) in entries_in.iter().enumerate() {
+                let _ = i;
+                match kind {
+                    0 => {
+                        arr.push(json!(text));
+                        if !text.is_empty() {
+                            expected.push(text.replace(' ', "_"));
+                        }
+                    }
+                    1 => {
+                        arr.push(json!({"name": text}));
+                        if !text.is_empty() {
+                            expected.push(text.replace(' ', "_"));
+                        }
+                    }
+                    2 => arr.push(json!({"other": text})),
+                    _ => arr.push(json!(42)),
+                }
+            }
+            assert_eq!(extract_tag_names(Some(&Value::Array(arr))), expected);
+            assert!(extract_tag_names(None).is_empty());
+            assert!(extract_tag_names(Some(&json!({"name": "x"}))).is_empty());
+
+            let ext = if cfg_present {
+                let mut ms = Map::new();
+                ms.insert(model_tok.to_string(), json!({"batch_size": 3}));
+                json!({"model_settings": ms})
+            } else {
+                json!({})
+            };
+            let got = resolve_external_inference_config(&ext, model_tok);
+            if cfg_present {
+                assert_eq!(got, Some(json!({"batch_size": 3})));
+            } else {
+                assert_eq!(got, None);
+            }
+            assert_eq!(resolve_external_inference_config(&ext, "nope"), None);
+        }
+    }
 }

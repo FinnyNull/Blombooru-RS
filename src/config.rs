@@ -749,6 +749,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::sync::Mutex;
 
     // Env vars are process-global; serialize tests that read/set them.
@@ -902,5 +903,536 @@ mod tests {
         assert_eq!(s.secret_key(), "envsecret");
         std::env::remove_var("BLOMBOORU_SECRET_KEY");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---- Property tests (historical invariants) ----
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn prop_temp_base(tag: &str, uniq: u64) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blombooru-cfg-prop-{tag}-{}-{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        dir
+    }
+
+    fn arb_json_value() -> BoxedStrategy<Value> {
+        fn leaf() -> BoxedStrategy<Value> {
+            prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                (-1000..1000i64).prop_map(|n| json!(n)),
+                (0..400i64).prop_map(|n| json!(n as f64 / 4.0)),
+                "[a-z0-9_ ]{0,12}".prop_map(Value::String),
+            ]
+            .boxed()
+        }
+        fn inner(depth: u32) -> BoxedStrategy<Value> {
+            if depth == 0 {
+                return leaf();
+            }
+            let child = inner(depth - 1);
+            prop_oneof![
+                leaf(),
+                prop::collection::vec(child.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::vec(("[a-z][a-z0-9_]{0,10}".prop_map(|s| s), child), 0..4)
+                    .prop_map(|pairs| {
+                        Value::Object(
+                            pairs
+                                .into_iter()
+                                .collect::<serde_json::Map<String, Value>>(),
+                        )
+                    }),
+            ]
+            .boxed()
+        }
+        inner(2)
+    }
+
+    fn py_truthy(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        }
+    }
+
+    fn clear_envs(names: &[&str]) {
+        for n in names {
+            std::env::remove_var(n);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        /// Settings merge preserves unknown keys and the file secret_key
+        /// through load + save_settings; a patch secret_key is ignored.
+        #[test]
+        fn prop_unknown_keys_and_secret_survive_save(
+            uniq in any::<u64>(),
+            suffix in "[a-z0-9_]{1,12}",
+            unknown_value in arb_json_value(),
+            patch_value in arb_json_value(),
+            secret in "[a-f0-9]{8,64}",
+            items in 1..10000i64,
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["BLOMBOORU_SECRET_KEY"]);
+            let base = prop_temp_base("merge", uniq);
+            let unknown_key = format!("custom_{suffix}");
+            let mut obj = serde_json::Map::new();
+            obj.insert("secret_key".into(), json!(secret));
+            obj.insert("first_run".into(), json!(false));
+            obj.insert("app_name".into(), json!("PropApp"));
+            obj.insert(unknown_key.clone(), unknown_value.clone());
+            std::fs::write(
+                base.join("data/settings.json"),
+                Value::Object(obj).to_string(),
+            )
+            .unwrap();
+
+            let mut s = Settings::load_at(base.clone());
+            assert_eq!(s.merged()[&unknown_key], unknown_value);
+            assert_eq!(s.merged()["secret_key"], json!(secret));
+            assert_eq!(s.merged()["app_name"], json!("PropApp"));
+            assert!(!s.is_first_run());
+
+            s.save_settings(json!({
+                "items_per_page": items,
+                "secret_key": "SHOULD_BE_IGNORED",
+                "patch_custom": patch_value,
+            }));
+            let on_disk: Value = serde_json::from_str(
+                &std::fs::read_to_string(base.join("data/settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(on_disk[&unknown_key], unknown_value);
+            assert_eq!(on_disk["secret_key"], json!(secret));
+            assert_eq!(on_disk["items_per_page"], json!(items));
+            assert_eq!(on_disk["patch_custom"], patch_value);
+            assert_eq!(s.secret_key(), secret);
+
+            let reloaded = Settings::load_at(base.clone());
+            assert_eq!(reloaded.secret_key(), secret);
+            assert_eq!(reloaded.merged()[&unknown_key], unknown_value);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Top-level merge is shallow: a file `database` object replaces the
+        /// default object wholesale in merged(); defaults fill absent keys.
+        #[test]
+        fn prop_merged_is_top_level_overlay(
+            uniq in any::<u64>(),
+            host in "[a-z]{1,10}",
+            port in 1000..70000i64,
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["BLOMBOORU_SECRET_KEY"]);
+            let base = prop_temp_base("overlay", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x", "database": {"host": host, "port": port}}).to_string(),
+            )
+            .unwrap();
+            let s = Settings::load_at(base.clone());
+            let merged = s.merged();
+            assert_eq!(merged["database"], json!({"host": host, "port": port}));
+            assert_eq!(merged["app_name"], json!("Blombooru-RS"));
+            assert_eq!(merged["items_per_page"], json!(64));
+            assert!(merged.get("metadata_parsers").is_some());
+            assert!(merged.get("redis").is_some());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// first_run semantics: explicit false -> not first run; true,
+        /// missing, or any non-boolean value -> first run.
+        #[test]
+        fn prop_first_run_semantics(
+            uniq in any::<u64>(),
+            include in any::<bool>(),
+            value in arb_json_value(),
+        ) {
+            let _guard = env_guard();
+            let base = prop_temp_base("firstrun", uniq);
+            let mut obj = serde_json::Map::new();
+            obj.insert("secret_key".into(), json!("x"));
+            if include {
+                obj.insert("first_run".into(), value.clone());
+            }
+            std::fs::write(base.join("data/settings.json"), Value::Object(obj).to_string()).unwrap();
+            let s = Settings::load_at(base.clone());
+            let expected = if include {
+                value.as_bool().unwrap_or(true)
+            } else {
+                true
+            };
+            assert_eq!(s.is_first_run(), expected);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Fresh installs generate a 64-hex secret on first load, persist
+        /// it, and never rotate it on reload; the auto-write preserves
+        /// unknown keys already in the file. Two fresh installs differ.
+        #[test]
+        fn prop_fresh_secret_stable(
+            uniq in any::<u64>(),
+            uniq2 in any::<u64>(),
+            keep in arb_json_value(),
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["BLOMBOORU_SECRET_KEY"]);
+            let base = prop_temp_base("freshprop", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"custom_keep": keep}).to_string(),
+            )
+            .unwrap();
+            let s = Settings::load_at(base.clone());
+            let secret = s.secret_key();
+            assert_eq!(secret.len(), 64);
+            assert!(secret.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(s.is_first_run());
+            let on_disk: Value = serde_json::from_str(
+                &std::fs::read_to_string(base.join("data/settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(on_disk["custom_keep"], keep);
+            assert_eq!(on_disk["secret_key"], json!(secret));
+
+            let s2 = Settings::load_at(base.clone());
+            assert_eq!(s2.secret_key(), secret);
+            let s3 = Settings::load_at(base.clone());
+            assert_eq!(s3.secret_key(), secret);
+
+            let base2 = prop_temp_base("freshprop2", uniq2);
+            assert_ne!(base, base2);
+            let other = Settings::load_at(base2.clone());
+            assert_eq!(other.secret_key().len(), 64);
+            assert_ne!(other.secret_key(), secret);
+
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&base2);
+        }
+
+        /// A secret_key already in the file is never regenerated, across
+        /// reloads and saves.
+        #[test]
+        fn prop_existing_secret_never_rotated(
+            uniq in any::<u64>(),
+            secret in "[A-Za-z0-9._-]{1,40}",
+            items in 1..500i64,
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["BLOMBOORU_SECRET_KEY"]);
+            let base = prop_temp_base("keepsecret", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": secret, "first_run": false}).to_string(),
+            )
+            .unwrap();
+            let mut s = Settings::load_at(base.clone());
+            assert_eq!(s.secret_key(), secret);
+            s.save_settings(json!({"items_per_page": items, "secret_key": "rotated"}));
+            assert_eq!(s.secret_key(), secret);
+            let s2 = Settings::load_at(base.clone());
+            assert_eq!(s2.secret_key(), secret);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// BLOMBOORU_SECRET_KEY env overrides the file secret while set;
+        /// removing it restores the file value.
+        #[test]
+        fn prop_env_secret_overrides_file(
+            uniq in any::<u64>(),
+            word in "[a-z]{1,12}",
+        ) {
+            let _guard = env_guard();
+            let base = prop_temp_base("envsecretp", uniq);
+            let file_secret = format!("file-{word}");
+            let env_secret = format!("env-{word}");
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": file_secret}).to_string(),
+            )
+            .unwrap();
+            std::env::set_var("BLOMBOORU_SECRET_KEY", &env_secret);
+            let s = Settings::load_at(base.clone());
+            assert_eq!(s.secret_key(), env_secret);
+            std::env::remove_var("BLOMBOORU_SECRET_KEY");
+            assert_eq!(s.secret_key(), file_secret);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Database precedence: nonempty file values win over env; missing
+        /// file values fall back to env; with neither, built-in defaults.
+        #[test]
+        fn prop_database_precedence_file_env_default(
+            uniq in any::<u64>(),
+            word in "[a-z]{1,10}",
+            file_complete in any::<bool>(),
+            file_port in 1000..60000i64,
+        ) {
+            let _guard = env_guard();
+            let env_names = ["POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"];
+            clear_envs(&env_names);
+            let base = prop_temp_base("dbprec", uniq);
+            let file_host = format!("filehost-{word}");
+            let file_db_obj = if file_complete {
+                json!({
+                    "host": file_host, "port": file_port, "name": "filedb",
+                    "user": "fileuser", "password": "filepass"
+                })
+            } else {
+                json!({})
+            };
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x", "database": file_db_obj}).to_string(),
+            )
+            .unwrap();
+            std::env::set_var("POSTGRES_HOST", "envhost");
+            std::env::set_var("POSTGRES_PORT", "5999");
+            std::env::set_var("POSTGRES_DB", "envdb");
+            std::env::set_var("POSTGRES_USER", "envuser");
+            std::env::set_var("POSTGRES_PASSWORD", "envpass");
+
+            let s = Settings::load_at(base.clone());
+            let db = s.database();
+            if file_complete {
+                assert_eq!(db.host, file_host);
+                assert_eq!(db.port, file_port as u16);
+                assert_eq!(db.name, "filedb");
+                assert_eq!(db.user, "fileuser");
+                assert_eq!(db.password, "filepass");
+            } else {
+                assert_eq!(db.host, "envhost");
+                assert_eq!(db.port, 5999);
+                assert_eq!(db.name, "envdb");
+                assert_eq!(db.user, "envuser");
+                assert_eq!(db.password, "envpass");
+            }
+            clear_envs(&env_names);
+            let db2 = s.database();
+            if file_complete {
+                assert_eq!(db2.host, file_host);
+                assert_eq!(db2.port, file_port as u16);
+            } else {
+                assert_eq!(db2.host, "db");
+                assert_eq!(db2.port, 5432);
+                assert_eq!(db2.name, "blombooru");
+                assert_eq!(db2.user, "postgres");
+                assert_eq!(db2.password, "");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Out-of-range file DB ports are ignored in favour of env/default.
+        #[test]
+        fn prop_database_port_fallback(
+            uniq in any::<u64>(),
+            file_port in -10..70000i64,
+            env_set in any::<bool>(),
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["POSTGRES_PORT"]);
+            if env_set {
+                std::env::set_var("POSTGRES_PORT", "5777");
+            }
+            let base = prop_temp_base("dbport", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x", "database": {"host": "h", "port": file_port}}).to_string(),
+            )
+            .unwrap();
+            let s = Settings::load_at(base.clone());
+            let expected: u16 = if (1..=65535).contains(&file_port) {
+                file_port as u16
+            } else if env_set {
+                5777
+            } else {
+                5432
+            };
+            assert_eq!(s.database().port, expected);
+            clear_envs(&["POSTGRES_PORT"]);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Redis host/password precedence quirks: a present file host wins
+        /// even when empty; a present file password wins (None when not a
+        /// string), otherwise the env value is used.
+        #[test]
+        fn prop_redis_precedence_quirks(
+            uniq in any::<u64>(),
+            mode in 0..4u32,
+            word in "[a-z]{1,10}",
+        ) {
+            let _guard = env_guard();
+            clear_envs(&["REDIS_HOST", "REDIS_PASSWORD"]);
+            let base = prop_temp_base("redisprec", uniq);
+            let mut redis = serde_json::Map::new();
+            let (expect_host, expect_pw): (String, Option<String>) = match mode {
+                // file host + file password (both strings)
+                0 => {
+                    redis.insert("host".into(), json!(word.clone()));
+                    redis.insert("password".into(), json!("filepw"));
+                    std::env::set_var("REDIS_HOST", "envhost");
+                    std::env::set_var("REDIS_PASSWORD", "envpw");
+                    (word.clone(), Some("filepw".to_string()))
+                }
+                // empty file host wins; file password missing -> env
+                1 => {
+                    redis.insert("host".into(), json!(""));
+                    std::env::set_var("REDIS_HOST", "envhost");
+                    std::env::set_var("REDIS_PASSWORD", "envpw");
+                    (String::new(), Some("envpw".to_string()))
+                }
+                // missing both -> env host; missing password -> env
+                2 => {
+                    std::env::set_var("REDIS_HOST", "envhost");
+                    std::env::set_var("REDIS_PASSWORD", "envpw");
+                    ("envhost".to_string(), Some("envpw".to_string()))
+                }
+                // non-string file password -> None immediately (env ignored)
+                _ => {
+                    redis.insert("password".into(), json!(42));
+                    std::env::set_var("REDIS_HOST", "envhost");
+                    std::env::set_var("REDIS_PASSWORD", "envpw");
+                    ("envhost".to_string(), None)
+                }
+            };
+            let settings_obj = json!({"secret_key": "x", "redis": Value::Object(redis)});
+            std::fs::write(base.join("data/settings.json"), settings_obj.to_string()).unwrap();
+            let s = Settings::load_at(base.clone());
+            assert_eq!(s.redis_host(), expect_host);
+            assert_eq!(s.redis_password(), expect_pw);
+            clear_envs(&["REDIS_HOST", "REDIS_PASSWORD"]);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// auto_apply_ai_tags uses Python bool() truthiness on the raw file
+        /// value; absent key -> false.
+        #[test]
+        fn prop_auto_apply_ai_tags_truthiness(
+            uniq in any::<u64>(),
+            value in arb_json_value(),
+        ) {
+            let _guard = env_guard();
+            let base = prop_temp_base("autotagsp", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x", "auto_apply_ai_tags": value}).to_string(),
+            )
+            .unwrap();
+            let s = Settings::load_at(base.clone());
+            assert_eq!(s.auto_apply_ai_tags(), py_truthy(&value));
+
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x"}).to_string(),
+            )
+            .unwrap();
+            let s2 = Settings::load_at(base.clone());
+            assert!(!s2.auto_apply_ai_tags());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Default metadata_parser settings apply when keys are absent or
+        /// non-array; well-formed file lists/maps are preserved verbatim.
+        #[test]
+        fn prop_metadata_parser_settings(
+            uniq in any::<u64>(),
+            enabled_picks in prop::collection::vec(0..6usize, 0..5),
+            priority_picks in prop::collection::vec(0..6usize, 0..5),
+            mode in 0..4u32,
+        ) {
+            let _guard = env_guard();
+            let pool = ["GalleryDlParser", "LoliSnatcherParser", "ExifXmpParser", "CustomParser", "", "gallerydlparser"];
+            let pick = |idxs: &Vec<usize>| -> Vec<String> {
+                idxs.iter().map(|i| pool[*i % pool.len()].to_string()).collect()
+            };
+            let enabled = pick(&enabled_picks);
+            let priority = pick(&priority_picks);
+            let defaults: Vec<String> = ["GalleryDlParser", "LoliSnatcherParser", "ExifXmpParser"]
+                .iter().map(|s| s.to_string()).collect();
+
+            let base = prop_temp_base("metaparsers", uniq);
+            let file_obj: Value = match mode {
+                0 => json!({"secret_key": "x"}),
+                1 => json!({
+                    "secret_key": "x",
+                    "metadata_parsers": {
+                        "enabled": enabled, "priority": priority,
+                        "exif_metadata_field_map": {"tags": ["A", "B"], "rating": ["R"]}
+                    }
+                }),
+                2 => json!({
+                    "secret_key": "x",
+                    "metadata_parsers": {"enabled": enabled}
+                }),
+                _ => json!({
+                    "secret_key": "x",
+                    "metadata_parsers": {"enabled": "notalist", "priority": 42}
+                }),
+            };
+            std::fs::write(base.join("data/settings.json"), file_obj.to_string()).unwrap();
+            let s = Settings::load_at(base.clone());
+            let (got_enabled, got_priority, got_map) = s.metadata_parser_settings();
+            match mode {
+                0 => {
+                    assert_eq!(got_enabled, defaults.clone());
+                    assert_eq!(got_priority, defaults);
+                    assert_eq!(got_map["tags"][0], json!("XPKeywords"));
+                }
+                1 => {
+                    assert_eq!(got_enabled, enabled);
+                    assert_eq!(got_priority, priority);
+                    assert_eq!(got_map, json!({"tags": ["A", "B"], "rating": ["R"]}));
+                }
+                2 => {
+                    assert_eq!(got_enabled, enabled);
+                    assert_eq!(got_priority, defaults);
+                    assert_eq!(got_map["tags"][0], json!("XPKeywords"));
+                }
+                _ => {
+                    assert_eq!(got_enabled, defaults.clone());
+                    assert_eq!(got_priority, defaults);
+                }
+            }
+            // default_settings() itself always exposes the parser defaults.
+            let dv = default_settings();
+            assert_eq!(
+                dv["metadata_parsers"]["enabled"]
+                    .as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>(),
+                vec!["GalleryDlParser", "LoliSnatcherParser", "ExifXmpParser"]
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// items_per_page: positive file values win; non-positive -> 64.
+        #[test]
+        fn prop_items_per_page(
+            uniq in any::<u64>(),
+            n in -100..10000i64,
+        ) {
+            let _guard = env_guard();
+            let base = prop_temp_base("itemsperpage", uniq);
+            std::fs::write(
+                base.join("data/settings.json"),
+                json!({"secret_key": "x", "items_per_page": n}).to_string(),
+            )
+            .unwrap();
+            let s = Settings::load_at(base.clone());
+            assert_eq!(s.items_per_page(), if n > 0 { n } else { 64 });
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }
