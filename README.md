@@ -39,6 +39,43 @@ between Docker and Podman later is not supported.
   `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed). The
   image contains the web UI, backend, ffmpeg, and database migrations.
 
+## Why Blombooru-RS?
+
+A Rust implementation built as a **storage drop-in replacement** for the
+Python app — same PostgreSQL schema, same `data/`/`media/` layout, same
+users. On top of full compatibility with existing libraries (see
+[plug-and-play migration](#already-have-a-blombooru-library-plug-and-play)):
+
+|  | Original (Python) | Blombooru-RS |
+| --- | ---: | ---: |
+| Runtime | Python / FastAPI | Single Rust binary (+ ffmpeg) |
+| Media list latency (p50) | ~60 ms | **~0.8 ms** |
+| Media list throughput | ~132 req/s | **~7,494 req/s** |
+| Idle memory | ~152 MB | **~8 MB** |
+
+Indicative numbers from [bench/RESULTS.md](bench/RESULTS.md) (identical
+seeded data, 8 concurrent clients, single host) — roughly 16×–98×
+throughput depending on endpoint.
+
+Also included:
+
+- **Built-in toolkit** (no Tampermonkey userscript): bigger/sharper
+  previews, infinite scroll, only-parents view, child-count badges, bulk
+  copy/paste of post metadata, handy download button. Settings live under
+  **Admin → Toolkit**.
+- **AI tagging on GPU**: the optional `latest-cuda` / `legacy-cuda` images
+  run WD Tagger v3 and PixAI locally (PixAI downloads an FP16 build,
+  ~947 MB instead of ~1,980 MB). The plain image needs no GPU.
+- **Caching that just works**: an always-on in-process cache needs no
+  Redis; optionally share Redis with a Python instance while you test the
+  migration side-by-side — both apps stay in sync.
+- **Format support**: JPEG XL, HEIC/HEIF, AVIF, WebP — plus mid-size WebP
+  previews so large PNG originals open fast even though originals are
+  never modified or re-encoded in storage.
+- **Hardened defaults**: strict admin gates for API keys, revocable
+  session tokens, upload/decode size caps, contained file serving, and
+  security headers — with no extra configuration to learn.
+
 ---
 
 ## 1. Get the setup files
