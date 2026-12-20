@@ -39,6 +39,20 @@ between Docker and Podman later is not supported.
   `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed). The
   image contains the web UI, backend, ffmpeg, and database migrations.
 
+## Images and platforms
+
+All images are public on GHCR and built for **`linux/amd64` only** (no arm64):
+
+| Tag | Description |
+|---|---|
+| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; no CUDA/ONNX runtime; external HTTP taggers work |
+| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Standard app + CUDA runtime for local ONNX AI tagging on current NVIDIA setups |
+| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Standard app + older CUDA runtime (ONNX Runtime 1.22 / cuDNN 9.10) for older NVIDIA setups |
+
+The images include ffmpeg for video thumbnails and transcoding, and Linux
+AVIF still decoding. Blombooru-RS is based on
+[Blombooru](https://github.com/mrblomblo/blombooru).
+
 ## Why Blombooru-RS?
 
 A Rust implementation built as a **storage drop-in replacement** for the
@@ -502,16 +516,3 @@ the installed units.
   temporarily block that IP for 15 minutes (HTTP 429). A successful login
   clears the failure count.
 
-## Images and platforms
-
-All images are public on GHCR and built for **`linux/amd64` only** (no arm64):
-
-| Tag | Description |
-|---|---|
-| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; no CUDA/ONNX runtime; external HTTP taggers work |
-| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Standard app + CUDA runtime for local ONNX AI tagging on current NVIDIA setups |
-| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Standard app + older CUDA runtime (ONNX Runtime 1.22 / cuDNN 9.10) for older NVIDIA setups |
-
-The images include ffmpeg for video thumbnails and transcoding, and Linux
-AVIF still decoding. Blombooru-RS is based on
-[Blombooru](https://github.com/mrblomblo/blombooru).
