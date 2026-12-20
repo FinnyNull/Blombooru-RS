@@ -432,6 +432,313 @@ async fn update_admin_password(
     }
 }
 
+/// Logged-out password reset (no upstream equivalent; upstream uses a
+/// host-side `pass_reset.py` script). Trust model mirrors that script: the
+/// request endpoint writes a one-time token to `password-reset-token.txt`
+/// in the data directory (0600) and only its SHA-256 hash is stored in the
+/// DB (30-minute expiry, max 5 attempts). Redeeming requires reading that
+/// file, i.e. server/host access — anonymous callers who only know a
+/// username cannot take over the account.
+const PASSWORD_RESET_TTL_MINUTES: i64 = 30;
+const PASSWORD_RESET_MAX_ATTEMPTS: i32 = 5;
+const PASSWORD_RESET_REQUESTED_MESSAGE: &str = "If an account with that username exists, a reset token has been written to password-reset-token.txt in the server data directory. Open that file on the server, then enter the token in the reset form below before it expires (30 minutes).";
+const PASSWORD_RESET_INVALID_MESSAGE: &str = "Invalid or expired reset token.";
+
+async fn reset_token_file_path(state: &AppState) -> std::path::PathBuf {
+    state
+        .settings
+        .read()
+        .await
+        .data_dir()
+        .join("password-reset-token.txt")
+}
+
+fn remove_reset_token_file(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn write_reset_token_file(
+    path: &std::path::Path,
+    username: &str,
+    token: &str,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Owner-only (0600) on unix, mirroring settings.json writes: the file
+    // holds a live credential until it expires or is used.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    use std::io::Write;
+    writeln!(f, "Blombooru-RS password reset token")?;
+    writeln!(f, "Username: {username}")?;
+    writeln!(f, "Token: {token}")?;
+    writeln!(
+        f,
+        "Expires: 30 minutes after it was requested (server time)."
+    )?;
+    writeln!(
+        f,
+        "Enter the username and token on /forgot-password to set a new password, then delete this file."
+    )?;
+    Ok(())
+}
+
+/// POST /api/admin/request-password-reset `{username}` — always returns the
+/// same generic 200 so the endpoint does not reveal whether the account
+/// exists. Issues a token (and writes the token file) only for a real user
+/// with no unexpired token already pending.
+async fn request_password_reset(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(lockout) = state.login_limiter.check_request(&headers, Some(peer)) {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"detail": lockout.detail()})),
+        )
+            .into_response();
+    }
+    let generic = || Json(json!({"message": PASSWORD_RESET_REQUESTED_MESSAGE})).into_response();
+    let username = payload
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if username.is_empty() {
+        return generic();
+    }
+    let pool = state.pool.read().await.clone();
+    let Some(pool) = pool else {
+        return generic();
+    };
+    let user_id: Option<(i32,)> =
+        sqlx::query_as::<_, (i32,)>("SELECT id FROM blombooru_users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+    let Some((user_id,)) = user_id else {
+        return generic();
+    };
+    let active: Option<(i32,)> = sqlx::query_as::<_, (i32,)>(
+        "SELECT id FROM blombooru_password_reset_tokens \
+         WHERE user_id = $1 AND expires_at > now() LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    if active.is_some() {
+        return generic();
+    }
+    let _ = sqlx::query("DELETE FROM blombooru_password_reset_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+    let token = auth::generate_reset_token();
+    let token_hash = auth::hash_reset_token(&token);
+    let expires_at = chrono::Utc::now() + chrono::Duration::minutes(PASSWORD_RESET_TTL_MINUTES);
+    let inserted = sqlx::query(
+        "INSERT INTO blombooru_password_reset_tokens (user_id, username, token_hash, expires_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(&username)
+    .bind(&token_hash)
+    .bind(expires_at)
+    .execute(&pool)
+    .await;
+    if let Err(e) = inserted {
+        tracing::error!("password reset token insert failed: {}", e);
+        return generic();
+    }
+    let path = reset_token_file_path(&state).await;
+    if let Err(e) = write_reset_token_file(&path, &username, &token) {
+        tracing::error!("password reset token file write failed: {}", e);
+        let _ = sqlx::query("DELETE FROM blombooru_password_reset_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": "Failed to create reset token. Please try again."})),
+        )
+            .into_response();
+    }
+    tracing::info!("password reset token issued for user: {}", username);
+    generic()
+}
+
+/// POST /api/admin/reset-password `{username, token, new_password}` —
+/// redeem a token issued by the request endpoint. On success the password
+/// hash is rotated and `token_version` bumped (revoking all sessions),
+/// mirroring the logged-in change-password endpoint.
+async fn reset_password(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(lockout) = state.login_limiter.check_request(&headers, Some(peer)) {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"detail": lockout.detail()})),
+        )
+            .into_response();
+    }
+    let invalid = |state: &AppState, headers: &HeaderMap, peer: std::net::SocketAddr| {
+        state
+            .login_limiter
+            .record_failed_attempt_for_request(headers, Some(peer));
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({"detail": PASSWORD_RESET_INVALID_MESSAGE})),
+        )
+            .into_response()
+    };
+    let username = payload
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let token = payload
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let new_password = payload
+        .get("new_password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if new_password.len() < 6 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Password must be at least 6 characters"})),
+        )
+            .into_response();
+    }
+    if new_password.len() > 50 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Password is too long (max 50 characters)"})),
+        )
+            .into_response();
+    }
+    let pool = state.pool.read().await.clone();
+    let Some(pool) = pool else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"detail": "Database not initialized."})),
+        )
+            .into_response();
+    };
+    let row: Option<(i32, String, i32, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as::<_, (i32, String, i32, chrono::DateTime<chrono::Utc>)>(
+            "SELECT t.id, t.token_hash, t.attempts, t.expires_at \
+             FROM blombooru_password_reset_tokens t \
+             JOIN blombooru_users u ON u.id = t.user_id \
+             WHERE u.username = $1 \
+             ORDER BY t.created_at DESC LIMIT 1",
+        )
+        .bind(&username)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+    let Some((token_id, token_hash, attempts, expires_at)) = row else {
+        return invalid(&state, &headers, peer);
+    };
+    if expires_at <= chrono::Utc::now() || attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+        let _ = sqlx::query("DELETE FROM blombooru_password_reset_tokens WHERE id = $1")
+            .bind(token_id)
+            .execute(&pool)
+            .await;
+        remove_reset_token_file(&reset_token_file_path(&state).await);
+        return invalid(&state, &headers, peer);
+    }
+    if !auth::verify_reset_token(&token, &token_hash) {
+        if attempts + 1 >= PASSWORD_RESET_MAX_ATTEMPTS {
+            let _ = sqlx::query("DELETE FROM blombooru_password_reset_tokens WHERE id = $1")
+                .bind(token_id)
+                .execute(&pool)
+                .await;
+            remove_reset_token_file(&reset_token_file_path(&state).await);
+        } else {
+            let _ = sqlx::query(
+                "UPDATE blombooru_password_reset_tokens SET attempts = $1 WHERE id = $2",
+            )
+            .bind(attempts + 1)
+            .bind(token_id)
+            .execute(&pool)
+            .await;
+        }
+        return invalid(&state, &headers, peer);
+    }
+    let hash = auth::hash_password(&new_password);
+    let result: Result<(), sqlx::Error> = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "UPDATE blombooru_users SET password_hash = $1, \
+             token_version = COALESCE(token_version, 0) + 1 WHERE username = $2",
+        )
+        .bind(&hash)
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM blombooru_password_reset_tokens WHERE user_id = \
+             (SELECT id FROM blombooru_users WHERE username = $1)",
+        )
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+    .await;
+    match result {
+        Ok(_) => {
+            state
+                .login_limiter
+                .clear_failed_attempts_for_request(&headers, Some(peer));
+            remove_reset_token_file(&reset_token_file_path(&state).await);
+            tracing::info!("password reset via token for user: {}", username);
+            Json(json!({
+                "message": "Password reset successful. You can now log in with your new password."
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!("password reset failed: {}", e);
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": "Failed to reset password"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// POST /api/admin/logout — clears session cookies (upstream-compatible).
 /// The clearing cookies mirror the login `Secure` decision so the browser
 /// matches (and actually drops) the cookies it stored.
@@ -653,6 +960,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/first-run", get(first_run))
         .route("/api/admin/onboarding", post(onboarding))
         .route("/api/admin/login", post(login))
+        .route(
+            "/api/admin/request-password-reset",
+            post(request_password_reset),
+        )
+        .route("/api/admin/reset-password", post(reset_password))
         .route("/api/admin/logout", post(logout))
         .route(
             "/api/admin/update-admin-password",

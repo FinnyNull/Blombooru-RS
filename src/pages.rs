@@ -570,6 +570,7 @@ async fn render_inner(
             "index.html" | "onboarding.html" => "/".to_string(),
             "admin.html" => "/admin".to_string(),
             "login.html" => "/login".to_string(),
+            "forgot_password.html" => "/forgot-password".to_string(),
             "media.html" => {
                 let mid = context.get("media_id").and_then(Value::as_i64).unwrap_or(0);
                 match context.get("album_id").and_then(Value::as_i64) {
@@ -731,6 +732,21 @@ pub async fn login_page(
         &headers,
         "login.html",
         json!({"app_name": app_name, "return_url": return_url, "is_login_page": true}),
+        StatusCode::OK,
+    )
+    .await
+}
+
+pub async fn forgot_password_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let app_name = state.settings.read().await.app_name();
+    render(
+        &state,
+        &headers,
+        "forgot_password.html",
+        json!({"app_name": app_name, "is_login_page": true}),
         StatusCode::OK,
     )
     .await
@@ -1120,6 +1136,7 @@ pub fn page_routes() -> Router<Arc<AppState>> {
         .route("/", get(index_page))
         .route("/admin", get(admin_page))
         .route("/login", get(login_page))
+        .route("/forgot-password", get(forgot_password_page))
         .route("/media/{id}", get(media_page))
         .route("/album/{album_id}/media/{id}", get(album_media_page))
         .route("/shared/{uuid}", get(shared_page))

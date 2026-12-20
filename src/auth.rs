@@ -113,6 +113,25 @@ pub fn verify_password_dummy(plain: &str) {
     let _ = verify_password(plain, DUMMY_PASSWORD_HASH);
 }
 
+/// Generate a one-time password-reset token (64 hex chars, 256 bits).
+pub(crate) fn generate_reset_token() -> String {
+    random_hex(32)
+}
+
+/// Hash a reset token for storage/comparison: plain SHA-256 hex. The token
+/// itself is high-entropy, so a fast hash is appropriate (unlike passwords).
+pub(crate) fn hash_reset_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Constant-time check of a candidate reset token against its stored hash.
+pub(crate) fn verify_reset_token(token: &str, stored_hash_hex: &str) -> bool {
+    ct_eq(
+        hash_reset_token(token).as_bytes(),
+        stored_hash_hex.as_bytes(),
+    )
+}
+
 fn sign(secret: &str, data: &str) -> Vec<u8> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key");
     mac.update(data.as_bytes());
@@ -279,6 +298,21 @@ mod tests {
         ));
         assert!(!verify_password("anything-else", DUMMY_PASSWORD_HASH));
         verify_password_dummy("anything-else");
+    }
+
+    #[test]
+    fn reset_token_hash_and_verify() {
+        let token = generate_reset_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        let stored = hash_reset_token(&token);
+        assert_eq!(stored.len(), 64);
+        assert_ne!(stored, token);
+        assert!(verify_reset_token(&token, &stored));
+        assert!(!verify_reset_token("wrong-token", &stored));
+        assert!(!verify_reset_token("", &stored));
+        assert!(!verify_reset_token(&token, "garbage"));
+        assert_ne!(generate_reset_token(), generate_reset_token());
     }
 
     #[test]
