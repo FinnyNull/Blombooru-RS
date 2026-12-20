@@ -23,21 +23,24 @@ Blombooru Python application on the same hardware, database and dataset.
 - **Deployment:** both run as containers. Python uses the published image
   `ghcr.io/mrblomblo/blombooru:latest` (default single `uvicorn` worker). The
   reported Rust numbers used an image built directly from the private repo
-  `https://github.com/FinnyNull/Blombooru-rs-private` at commit `636436f`
+  `https://github.com/FinnyNull/Blombooru-rs-private` at commit `1b113d0`
   (`Dockerfile`, default target), tagged `localhost/blombooru-rs-private:latest`
   (one multi-threaded Axum process). Both are configured with the Redis
   response cache enabled (`REDIS_ENABLED=true`) and share the same Redis
-  container; Redis is flushed between the two runs. If no local image exists,
-  `run.sh` pulls `ghcr.io/finnynull/blombooru-rs:latest`; set `BUILD_RS=1` (and
-  optionally `RS_IMG=...`) to build from the checked-out source instead.
+  container; Redis is flushed between the two runs. Rust also has an
+  always-on in-process L1 response cache (works with no Redis at all). If no
+  local image exists, `run.sh` pulls `ghcr.io/finnynull/blombooru-rs:latest`;
+  set `BUILD_RS=1` (and optionally `RS_IMG=...`) to build from the checked-out
+  source instead.
 - **Authentication:** both requests carry the `admin_token` session cookie
   created during onboarding.
 - **Load:** 8 keep-alive worker threads, 4 s warm-up discarded, 20 s measured
   per endpoint, endpoints run sequentially.
 - **Latency:** wall-clock per request, reported as p50/p95/p99.
 - **CPU / memory:** sampled every 2 s with `podman stats` during the run.
-- **Without cache:** `CACHE=off` runs both applications with the Redis response
-  cache disabled to isolate the uncached request path.
+- **Without Redis:** `CACHE=off` runs both applications with the Redis response
+  cache disabled. Python then uses its uncached query path; Rust keeps its
+  always-on in-process L1 cache, which needs no external service.
 
 ## Endpoints
 
