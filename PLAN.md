@@ -15,7 +15,7 @@ download integrity). Read-path optimizations + additive index migration
 (~77–98×) and autocomplete 10–11× with 86/86 API responses unchanged. Public
 amd64-only GHCR images `latest`, `latest-cuda`, `legacy-cuda` published by
 final run `50542048693` (commit `7855204`, 6m42s); live was reset from the
-private repo (`FinnyNull/Blombooru-rs-private`) into a bind-mount Podman
+private repo (`FinnyNull/Blombooru-rs-v2`) into a bind-mount Podman
 Quadlet deployment using the existing `/mnt/media/selfhost/blombooru` data
 in place (16 media, 128,784 tags, login + smoke 11/11) with `latest` digest
 `sha256:64c88b1b…`; Docker Engine smoke re-run `50539569559` passed. CUDA

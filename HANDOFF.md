@@ -52,7 +52,7 @@ restarts. Continue until the feature set is complete (see Remaining).
   GitHub Actions Ubuntu runner (`.github/workflows/docker-engine-smoke.yml`:
   Docker build + fresh `docker compose up`, health endpoint + admin login).
 - Live stack (Podman **Quadlet** user services, reset 2026-12-19 from the
-  private repo `FinnyNull/Blombooru-rs-private` cloned at `~/blombooru`):
+  private repo `FinnyNull/Blombooru-rs-v2` cloned at `~/blombooru`):
   containers `blombooru-db`, `blombooru-web`, `blombooru-redis`, network
   `blombooru`, env file `~/blombooru/.env` (600, preserved from existing
   install), units in `~/.config/containers/systemd/` with web
@@ -495,7 +495,7 @@ checks) → `cleanuptest.sh`.
   appendix matches. Live `/healthz`, media API, admin login all verified
   after migration and after pulling the published image.
 - **Private mirror + secret scanning:** pushed to private repo
-  `FinnyNull/Blombooru-rs-private` (`main`). Added
+  `FinnyNull/Blombooru-rs-v2` (`main`). Added
   `.github/workflows/gitleaks.yml` (push to `main`, PRs, manual dispatch;
   pinned gitleaks 8.30.1; scans full git history with redacted output) and
   `.gitleaks.toml` allowlisting only the test-only JWT fixture in
@@ -503,7 +503,7 @@ checks) → `cleanuptest.sh`.
   `50541400315` flagged only that fixture; after the allowlist, run
   `50541516161` scanned 20 commits (~5.46 MB) and reported **no leaks found**.
 - **Private-repo bind-mount live reset (2026-12-19):** cloned
-  `FinnyNull/Blombooru-rs-private` at `~/blombooru`, removed the old
+  `FinnyNull/Blombooru-rs-v2` at `~/blombooru`, removed the old
   named-volume Quadlet deployment (units/containers/network/volumes), and
   installed bind-mount Quadlet units pointing directly at
   `/mnt/media/selfhost/blombooru/{pgdata,data,media,redisdata}` with

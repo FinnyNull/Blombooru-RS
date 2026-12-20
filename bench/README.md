@@ -22,8 +22,8 @@ Blombooru Python application on the same hardware, database and dataset.
   measures request handling, not image I/O.
 - **Deployment:** both run as containers. Python uses the published image
   `ghcr.io/mrblomblo/blombooru:latest` (default single `uvicorn` worker). The
-  reported Rust numbers used an image built directly from the private repo
-  `https://github.com/FinnyNull/Blombooru-rs-private` at commit `1b113d0`
+  reported Rust numbers used an image built directly from the `Blombooru-rs-v2` repo
+  `https://github.com/FinnyNull/Blombooru-rs-v2` at commit `1b113d0`
   (`Dockerfile`, default target), tagged `localhost/blombooru-rs-private:latest`
   (one multi-threaded Axum process). Both are configured with the Redis
   response cache enabled (`REDIS_ENABLED=true`) and share the same Redis

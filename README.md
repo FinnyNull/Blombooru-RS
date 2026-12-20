@@ -43,11 +43,10 @@ between Docker and Podman later is not supported.
 
 ## 1. Get the setup files
 
-The Rust release files currently live on the `storage-port` branch of the
-repository:
+Clone the public repository:
 
 ```bash
-git clone --branch storage-port https://github.com/FinnyNull/Blombooru-rs.git ~/blombooru
+git clone https://github.com/FinnyNull/Blombooru-rs-v2.git ~/blombooru
 cd ~/blombooru
 cp example.env .env
 chmod 600 .env

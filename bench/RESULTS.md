@@ -13,11 +13,12 @@ Images measured:
 - Original Python: `ghcr.io/mrblomblo/blombooru:latest` (digest
   `sha256:fc3477cd…`, image `55467fa0…`)
 - Rust: `localhost/blombooru-rs-private:latest`, built from
-  `https://github.com/FinnyNull/Blombooru-rs-private` commit
-  `1b113d0fda76e94226de2881abcfa90a892bfd15` (`main`) with its `Dockerfile`
-  (image `91edb943…`, size 583,258,590 B; labels confirm
-  `org.opencontainers.image.source=https://github.com/FinnyNull/Blombooru-rs-private`
-  and the same revision)
+  `https://github.com/FinnyNull/Blombooru-rs-v2` commit
+  `1b113d0fda76e94226de2881abcfa90a892bfd15` (`main`, repository formerly
+  named `Blombooru-rs-private`) with its `Dockerfile` (image `91edb943…`,
+  size 583,258,590 B; build labels recorded the source URL at the time as
+  `https://github.com/FinnyNull/Blombooru-rs-private`, which now redirects
+  to `Blombooru-rs-v2`)
 
 Both applications were measured with the Redis response cache enabled for the
 main tables. The Rust build also has an always-on in-process L1 response cache
