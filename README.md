@@ -431,56 +431,6 @@ together. `pgdata` must be from PostgreSQL 17.
 > removes your entire library. Use `docker compose down` (without `-v`) to
 > stop the stack.
 
-## Already have a Blombooru library? (plug and play)
-
-Blombooru-RS is designed as a drop-in replacement for an existing Blombooru
-installation. Keep your existing **`pgdata`**, **`data`**, and **`media`**
-volumes/folders and point the Rust `web` container at them. There is no data
-conversion, import, or re-upload step — existing PostgreSQL users, settings,
-and media populate the app immediately.
-
-- **Existing Docker Compose install:** stop it with `docker compose down`
-  (never `-v`), change only the `web` image in `compose.yml` to
-  `ghcr.io/finnynull/blombooru-rs:latest`, keep `.env`, the project folder,
-  and all volume lines unchanged, then run `docker compose up -d`.
-- **Existing Podman install:** stop the web service, change only `Image=` in
-  the web unit to `ghcr.io/finnynull/blombooru-rs:latest`, keep the same
-  volumes and `.env`, run `systemctl --user daemon-reload`, and start it
-  again. If your units use different data paths, keep mounting the existing
-  `pgdata` at `/var/lib/postgresql/data`, `data` at `/app/data`, and `media`
-  at `/app/media`.
-
-Your PostgreSQL 17 data, `data/settings.json` (including the existing secret
-key, so existing logins keep working), and media files are reused as-is.
-The Rust app skips onboarding when users already exist and applies only
-additive database changes; its own migration bookkeeping lives in an extra
-table that Python ignores. Rolling back is the reverse image swap on the
-same engine and volumes.
-
-If your existing install uses **host folders (bind mounts)** instead of named
-volumes, keep mounting those same folders at `/app/media`, `/app/data`, and
-`/var/lib/postgresql/data`. For Podman, use plain bind mounts with
-`SecurityLabelDisable=true` in each container unit; do **not** use `:Z` on a
-bind-mounted `pgdata` that other containers also use. For Docker, a
-`compose.override.yml` can replace the volumes:
-
-```yaml
-services:
-  web:
-    volumes:
-      - /your/host/root/media:/app/media
-      - /your/host/root/data:/app/data
-  db:
-    volumes:
-      - /your/host/root/pgdata:/var/lib/postgresql/data
-```
-
-For Podman, replace the `Volume=` lines in the installed `web`/`db` (and
-optional `redis`) units with those same plain bind mounts and add
-`SecurityLabelDisable=true` to each of those containers. Include the network
-unit `blombooru.network` and run `systemctl --user daemon-reload` after editing
-the installed units.
-
 ## Troubleshooting
 
 - **Port already in use** — change `APP_PORT` in `.env` (Docker) or
