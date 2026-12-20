@@ -368,26 +368,6 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = db::init(&mut settings).await;
     let pool_arc = Arc::new(RwLock::new(pool));
-    if pool_arc.read().await.is_none() {
-        // DB may simply not be ready yet (container start ordering): retry in
-        // the background instead of staying in onboarding mode forever.
-        let base_retry = settings.base_dir.clone();
-        let slot_bg = pool_arc.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                if slot_bg.read().await.is_some() {
-                    break; // onboarding handler connected meanwhile
-                }
-                let mut s = Settings::load_at(base_retry.clone());
-                if let Some(p) = db::init(&mut s).await {
-                    *slot_bg.write().await = Some(p);
-                    tracing::info!("database connected on retry");
-                    break;
-                }
-            }
-        });
-    }
 
     let cache_conn = if settings.redis_enabled() {
         match cache::Cache::connect(
@@ -424,6 +404,34 @@ async fn main() -> anyhow::Result<()> {
         ai_tagger: Arc::new(ai_tagger::TaggerService::new()),
         login_limiter: Arc::new(login_rate_limiter::LoginRateLimiter::new()),
     });
+
+    if state.pool.read().await.is_none() {
+        // DB may simply not be ready yet (container start ordering, e.g. a
+        // cold fresh install with Docker Compose/Quadlet): retry in the
+        // background and sync the reinitialized settings (first_run/admin
+        // bootstrap) back into the live state.
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if state_bg.pool.read().await.is_some() {
+                    break; // onboarding handler connected meanwhile
+                }
+                let base = state_bg.settings.read().await.base_dir.clone();
+                let mut s = Settings::load_at(base);
+                if let Some(p) = db::init(&mut s).await {
+                    let mut slot = state_bg.pool.write().await;
+                    if slot.is_none() {
+                        *slot = Some(p);
+                        drop(slot);
+                        *state_bg.settings.write().await = s;
+                        tracing::info!("database connected on retry");
+                    }
+                    break;
+                }
+            }
+        });
+    }
 
     // Uploads/backups: axum's default 2MB body limit breaks multipart file
     // parsing for real files, so these admin-gated routes opt out (upstream
