@@ -355,8 +355,8 @@ async fn list_media(
         )
     });
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        if let Some(v) = c.get(k).await {
-            return Json(v).into_response();
+        if let Some(body) = c.get_bytes(k).await {
+            return crate::cache::response_from_bytes(body, "application/json");
         }
     }
     let (settings_default_sort, settings_default_order, items_per_page) = {
@@ -481,10 +481,11 @@ async fn list_media(
     if is_search {
         body["query"] = Value::String(canonicalize(&q));
     }
+    let bytes = crate::cache::json_bytes(&body);
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        c.set(k, &body).await;
+        c.set_bytes(k, bytes.clone()).await;
     }
-    Json(body).into_response()
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 pub(crate) fn canonicalize(q: &str) -> String {
@@ -527,6 +528,17 @@ pub async fn media_detail(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let cache_key = state.cache.as_ref().map(|_| {
+        crate::cache::cache_key(
+            "media_detail",
+            &crate::cache::url_with_params(&format!("/api/media/{}", id), &params),
+        )
+    });
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        if let Some(body) = c.get_bytes(k).await {
+            return crate::cache::response_from_bytes(body, "application/json");
+        }
+    }
     let Some(media) = fetch_media_by_id(&pool, id).await else {
         return err(StatusCode::NOT_FOUND, "Media not found");
     };
@@ -572,7 +584,11 @@ pub async fn media_detail(
         .iter()
         .map(|m| media_to_json(m, hier_tags.get(&m.id)))
         .collect::<Vec<_>>());
-    Json(result).into_response()
+    let bytes = crate::cache::json_bytes(&result);
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        c.set_bytes(k, bytes.clone()).await;
+    }
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 fn resolve_rel(base: &std::path::Path, rel: &str) -> std::path::PathBuf {
@@ -903,8 +919,8 @@ pub async fn tags_list_paginated(
         )
     });
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        if let Some(v) = c.get(k).await {
-            return Json(v).into_response();
+        if let Some(v) = c.get_bytes(k).await {
+            return crate::cache::response_from_bytes(v, "application/json");
         }
     }
     let items_per_page = state.settings.read().await.items_per_page();
@@ -1175,10 +1191,11 @@ pub async fn tags_list_paginated(
         "limit": limit,
         "pages": pages,
     });
+    let bytes = crate::cache::json_bytes(&body);
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        c.set(k, &body).await;
+        c.set_bytes(k, bytes.clone()).await;
     }
-    Json(body).into_response()
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 pub async fn tags_autocomplete(
@@ -1207,8 +1224,8 @@ pub async fn tags_autocomplete(
         )
     });
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        if let Some(v) = c.get(k).await {
-            return Json(v).into_response();
+        if let Some(v) = c.get_bytes(k).await {
+            return crate::cache::response_from_bytes(v, "application/json");
         }
     }
     // Star rating / none filter applies to every phase; parameter 1 (if
@@ -1357,11 +1374,11 @@ pub async fn tags_autocomplete(
             }
         }
     }
-    let v = json!(results);
+    let bytes = crate::cache::json_bytes(&json!(results));
     if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        c.set(k, &v).await;
+        c.set_bytes(k, bytes.clone()).await;
     }
-    Json(v).into_response()
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 pub async fn tag_detail(

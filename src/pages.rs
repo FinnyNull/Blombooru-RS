@@ -356,47 +356,50 @@ async fn compute_is_admin(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         });
     let Some(token) = token else { return false };
     let secret = state.settings.read().await.secret_key();
-    let Some(sub) = auth::decode_token(&token, &secret, auth::now_unix()) else {
-        return false;
-    };
-    let pool = state.pool.read().await.clone();
-    let Some(pool) = pool else { return false };
-    sqlx::query_as::<_, (i32,)>("SELECT id FROM blombooru_users WHERE username = $1")
-        .bind(&sub)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+    auth::decode_token(&token, &secret, auth::now_unix()).is_some()
 }
 
-async fn make_env(
+struct PageEnvValues {
+    language: String,
+    keybindings: Value,
+    custom_bg: Value,
+    require_auth: bool,
+    blur: bool,
+    backgrounds_dir: PathBuf,
+}
+
+async fn load_page_env_values(
     state: &Arc<AppState>,
-    headers: &HeaderMap,
     lang_override: Option<String>,
     bg_override: Option<Value>,
-) -> Environment<'static> {
+) -> PageEnvValues {
+    let s = state.settings.read().await;
+    PageEnvValues {
+        language: lang_override.unwrap_or_else(|| s.current_language()),
+        keybindings: s.keybindings(),
+        custom_bg: bg_override.unwrap_or_else(|| s.custom_background()),
+        require_auth: s.require_auth(),
+        blur: s.blur_explicit_thumbnails(),
+        backgrounds_dir: s.custom_backgrounds_dir(),
+    }
+}
+
+fn make_env(state: &Arc<AppState>, values: &PageEnvValues, is_admin: bool) -> Environment<'static> {
     let web_dir = state.web_dir.clone();
-    let (language, keybindings, custom_bg, require_auth, blur) = {
-        let s = state.settings.read().await;
-        (
-            lang_override.unwrap_or_else(|| s.current_language()),
-            s.keybindings(),
-            bg_override.unwrap_or_else(|| s.custom_background()),
-            s.require_auth(),
-            s.blur_explicit_thumbnails(),
-        )
-    };
+    let language = values.language.clone();
+    let keybindings = values.keybindings.clone();
+    let custom_bg = values.custom_bg.clone();
+    let require_auth = values.require_auth;
+    let blur = values.blur;
+    let backgrounds_dir = values.backgrounds_dir.clone();
     let en = load_locale(&web_dir, "en");
     let translations = if language == "en" {
         en
     } else {
         merge_translations(load_locale(&web_dir, &language), &en)
     };
-    let backgrounds_dir = state.settings.read().await.custom_backgrounds_dir();
     let translations_json = translations.to_string();
     let keybindings_json = keybindings.to_string();
-    let is_admin = compute_is_admin(state, headers).await;
 
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
@@ -494,7 +497,46 @@ async fn render_inner(
     lang_override: Option<String>,
     bg_override: Option<Value>,
 ) -> Response {
-    let env = make_env(state, headers, lang_override, bg_override).await;
+    let is_admin = compute_is_admin(state, headers).await;
+    let values = load_page_env_values(state, lang_override, bg_override).await;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let cache_key = if template == "onboarding.html" {
+        None
+    } else {
+        let material = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            status.as_u16(),
+            template,
+            host,
+            proto,
+            context,
+            values.language,
+            values.keybindings,
+            values.custom_bg,
+            values.require_auth,
+            values.blur,
+            is_admin,
+            cache_buster(),
+            values.backgrounds_dir.display(),
+            APP_VERSION
+        );
+        Some(crate::cache::cache_key("page", &material))
+    };
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        if let Some(bytes) = c.get_bytes(k).await {
+            let mut r = crate::cache::response_from_bytes(bytes, "text/html; charset=utf-8");
+            *r.status_mut() = status;
+            return r;
+        }
+    }
+    let env = make_env(state, &values, is_admin);
     let tmpl = match env.get_template(template) {
         Ok(t) => t,
         Err(e) => {
@@ -558,11 +600,14 @@ async fn render_inner(
     }
     match tmpl.render(context) {
         Ok(html) => {
-            let mut r = (status, html).into_response();
-            r.headers_mut().insert(
-                header::CONTENT_TYPE,
-                "text/html; charset=utf-8".parse().unwrap(),
-            );
+            let bytes = axum::body::Bytes::from(html);
+            if status == StatusCode::OK {
+                if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+                    c.set_bytes(k, bytes.clone()).await;
+                }
+            }
+            let mut r = crate::cache::response_from_bytes(bytes, "text/html; charset=utf-8");
+            *r.status_mut() = status;
             r
         }
         Err(e) => {

@@ -399,16 +399,18 @@ async fn main() -> anyhow::Result<()> {
         .await
         {
             Some(c) => {
-                tracing::info!("redis cache connected");
+                tracing::info!("redis cache connected (with in-process L1)");
                 Some(c)
             }
             None => {
-                tracing::warn!("redis enabled but unreachable; continuing without cache");
-                None
+                tracing::warn!(
+                    "redis enabled but unreachable; continuing with in-process cache only"
+                );
+                Some(cache::Cache::local())
             }
         }
     } else {
-        None
+        Some(cache::Cache::local())
     };
     uploads::spawn_cleanup(base_dir.clone());
 
