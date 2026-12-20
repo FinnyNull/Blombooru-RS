@@ -215,6 +215,49 @@ systemctl --user restart blombooru-web.service
 
 The container's internal port stays `8000`; only the host side changes.
 
+### Option C — I already have a Blombooru library (plug and play)
+
+Keep your existing `pgdata`, `data`, and `media` volumes/folders and swap
+only the `web` image. No conversion, import, or re-upload — existing users,
+settings, and files work immediately.
+
+**Existing Docker Compose install:**
+
+1. Stop it (never `-v` — that deletes your library volumes):
+   ```bash
+   docker compose down
+   ```
+2. In the same project folder, change only the `web` image in `compose.yml`:
+   ```yaml
+   image: ghcr.io/finnynull/blombooru-rs:latest
+   ```
+3. Keep `.env`, the project folder, and all volume lines unchanged.
+4. Start Blombooru-RS:
+   ```bash
+   docker compose up -d
+   ```
+
+**Existing Podman install:**
+
+1. Stop the web service:
+   ```bash
+   systemctl --user stop blombooru-web.service
+   ```
+2. Change only `Image=` in the installed web unit:
+   ```ini
+   Image=ghcr.io/finnynull/blombooru-rs:latest
+   ```
+3. Keep the same volumes and `.env`.
+4. Reload and start again:
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user start blombooru-web.service
+   ```
+
+If your units use different data paths, keep mounting the existing
+`pgdata` at `/var/lib/postgresql/data`, `data` at `/app/data`, and
+`media` at `/app/media`.
+
 ## 4. First login
 
 If you set the admin values in `.env`, log in with that username and
