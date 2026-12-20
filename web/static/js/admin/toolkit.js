@@ -171,12 +171,6 @@ const TOOLKIT_FEATURE_GROUPS = [
                 description: 'Keep the information sidebar in view while scrolling media pages on desktop.',
                 settings: [],
             },
-            {
-                id: 'copy-tools',
-                label: 'Copy tags / source / filename',
-                description: 'Adds Copy Tags, Copy Source and Copy Filename buttons to the media information panel.',
-                settings: [],
-            },
         ],
     },
 ];

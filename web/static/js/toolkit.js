@@ -267,8 +267,6 @@
 .bbtp-toast.ok { border-left-color: var(--green, #a6e3a1); }
 .bbtp-toast.err { border-left-color: var(--red, #f38ba8); }
 @keyframes bbtp-toast-in { from { opacity: 0; transform: translateY(6px); } }
-.bbtp-copy-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border, #45475a); }
-.bbtp-copy-row .bbtp-btn { flex: 1 1 0; min-width: 0; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--text, #cdd6f4) 35%, var(--surface, #1e1e2e)); border-radius: 6px; background: color-mix(in srgb, var(--text, #cdd6f4) 12%, var(--surface, #1e1e2e)); color: var(--text, #cdd6f4); font-size: 12px; font-weight: 600; text-align: center; }
 `;
 
   function addUiStyle() {
@@ -1783,79 +1781,14 @@
     return document.getElementById('download-btn');
   }
 
-  function mediaTags() {
-    return [...document.querySelectorAll('#tags-container .tag-list a')]
-      .map((a) => (a.textContent || '').trim())
-      .filter(Boolean);
-  }
-
   function mediaFilename() {
     const download = pageDownloadButton();
     if (download && download.getAttribute('download')) return download.getAttribute('download');
     const id = mediaPageId();
     const meta = id && metaGet(id);
     if (meta && meta.filename) return meta.filename;
-    // Fallback used to name converted files ("media-123"); copy tools
-    // treat it as a real value instead of "nothing to copy".
+    // Fallback used to name converted files ("media-123").
     return id ? 'media-' + id : '';
-  }
-
-  function mediaSource() {
-    const input = document.getElementById('source-input');
-    if (input && input.value && input.value.trim()) return input.value.trim();
-    const id = mediaPageId();
-    const meta = id && metaGet(id);
-    if (meta && meta.source) return meta.source;
-    const display = document.getElementById('source-display-text');
-    if (display && display.textContent.trim()) return display.textContent.trim();
-    return '';
-  }
-
-  /* ================================================================== *
-   * Feature: copy tools on media pages
-   * ================================================================== */
-
-  function mountCopyTools() {
-    return onDom(() => {
-      const onClick = async (event) => {
-        const button = event.target.closest && event.target.closest('[data-bbtp-copy]');
-        if (!button) return;
-        event.preventDefault();
-        const what = button.getAttribute('data-bbtp-copy');
-        let text = '';
-        if (what === 'tags') text = mediaTags().join(' ');
-        else if (what === 'source') text = mediaSource();
-        else text = mediaFilename();
-        if (!text) {
-          toast('Nothing to copy', 'err');
-          return;
-        }
-        const ok = await copyText(text);
-        toast(ok ? 'Copied ' + what : 'Copy failed', ok ? 'ok' : 'err');
-      };
-
-      const ensure = () => {
-        const info = document.getElementById('media-info-content');
-        if (!info || info.querySelector('.bbtp-copy-row')) return;
-        const row = document.createElement('div');
-        row.className = 'bbtp-copy-row';
-        row.innerHTML =
-          '<button type="button" class="bbtp-btn" data-bbtp-copy="tags">Copy tags</button>' +
-          '<button type="button" class="bbtp-btn" data-bbtp-copy="source">Copy source</button>' +
-          '<button type="button" class="bbtp-btn" data-bbtp-copy="filename">Copy filename</button>';
-        row.addEventListener('click', onClick);
-        info.appendChild(row);
-      };
-
-      // The sidebar can be re-rendered after load; keep the row present.
-      const off = addDecorator(ensure);
-      ensure();
-
-      return () => {
-        off();
-        document.querySelectorAll('.bbtp-copy-row').forEach((row) => row.remove());
-      };
-    });
   }
 
   /* ================================================================== *
@@ -3242,14 +3175,6 @@
       defaultOn: true,
       page: isMediaPage,
       start: mountStickySidebar,
-    },
-    {
-      id: 'copy-tools',
-      label: 'Copy tags / source / filename',
-      group: 'Media',
-      defaultOn: true,
-      page: isMediaPage,
-      start: mountCopyTools,
     },
   ];
 

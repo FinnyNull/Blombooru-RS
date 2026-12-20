@@ -69,8 +69,7 @@ fn default_toolkit_settings() -> Value {
             "save-as-jpg": {"enabled": true, "settings": {"format": "jpeg", "quality": 92}},
             "prefetch-neighbours": {"enabled": true, "settings": {}},
             "collapse-memory": {"enabled": true, "settings": {}},
-            "sticky-sidebar": {"enabled": true, "settings": {}},
-            "copy-tools": {"enabled": true, "settings": {}}
+            "sticky-sidebar": {"enabled": true, "settings": {}}
         },
         "booru_meta_only": true
     })
