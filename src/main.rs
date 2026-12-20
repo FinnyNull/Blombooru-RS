@@ -441,7 +441,7 @@ async fn update_admin_password(
 /// username cannot take over the account.
 const PASSWORD_RESET_TTL_MINUTES: i64 = 30;
 const PASSWORD_RESET_MAX_ATTEMPTS: i32 = 5;
-const PASSWORD_RESET_REQUESTED_MESSAGE: &str = "If an account with that username exists, a reset token has been written to password-reset-token.txt in the server data directory. Open that file on the server, then enter the token in the reset form below before it expires (30 minutes).";
+const PASSWORD_RESET_REQUESTED_MESSAGE: &str = "If an account with that username exists, a reset token has been written to password-reset-token.txt in the server data directory. Open that file on the server (on rootless Podman: podman exec blombooru-web cat /app/data/password-reset-token.txt), then enter the token in the reset form below before it expires (30 minutes).";
 const PASSWORD_RESET_INVALID_MESSAGE: &str = "Invalid or expired reset token.";
 
 async fn reset_token_file_path(state: &AppState) -> std::path::PathBuf {
@@ -491,6 +491,12 @@ fn write_reset_token_file(
     writeln!(
         f,
         "Enter the username and token on /forgot-password to set a new password, then delete this file."
+    )?;
+    writeln!(
+        f,
+        "If you cannot read this file directly, read it through the web container \\
+         (e.g. docker compose exec web cat data/password-reset-token.txt, or \\
+         podman exec blombooru-web cat /app/data/password-reset-token.txt)."
     )?;
     Ok(())
 }

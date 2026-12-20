@@ -924,7 +924,7 @@
         "enter_credentials": "Enter your credentials to access {app_name}",
         "forgot_password": "Forgot password?",
         "forgot_title": "Forgot your password?",
-        "forgot_instructions": "Request a reset token, then retrieve it from the server (password-reset-token.txt in the data directory) and enter it below. The token expires after 30 minutes.",
+        "forgot_instructions": "Request a reset token, then retrieve it from the server (password-reset-token.txt in the data directory; on rootless Podman use podman exec blombooru-web cat /app/data/password-reset-token.txt) and enter it below. The token expires after 30 minutes.",
         "request_token_button": "Request reset token",
         "reset_token": "Reset token",
         "new_password": "New password",
