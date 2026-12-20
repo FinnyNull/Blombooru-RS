@@ -544,6 +544,35 @@ class MediaPickerModal {
                 const data = await res.json();
                 items = data.items || [];
                 totalPages = data.pages || 1;
+                // Also match by filename so untagged files can be found.
+                // Skipped when the query already uses qualifier syntax
+                // (e.g. `filename:...`, `id:...`) or when paging.
+                const hasQualifier = /(^|\s)-?[a-z_]+:/i.test(this.searchQuery);
+                if (!hasQualifier && !append) {
+                    try {
+                        const fnameQuery = this.searchQuery.replace(/"/g, '');
+                        const fparams = new URLSearchParams({
+                            q: `filename:"${fnameQuery}"`,
+                            page: 1,
+                            limit: 24
+                        });
+                        const fres = await fetch(`/api/search?${fparams.toString()}`, {
+                            credentials: 'include'
+                        });
+                        if (fres.ok) {
+                            const fdata = await fres.json();
+                            const seen = new Set(items.map(m => m.id));
+                            for (const m of (fdata.items || [])) {
+                                if (!seen.has(m.id)) {
+                                    items.push(m);
+                                    seen.add(m.id);
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        console.error('MediaPickerModal: filename search failed:', e);
+                    }
+                }
                 if (hint) hint.textContent = window.i18n.t('media.relations.search_results', { query: this.searchQuery });
             } else if (this.options.getInitialItems) {
                 items = await this.options.getInitialItems();

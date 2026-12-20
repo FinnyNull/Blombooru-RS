@@ -34,6 +34,14 @@ async fn admin(
     crate::write::require_write_admin(state, headers, params).await
 }
 
+async fn admin_strict(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<String, Response> {
+    crate::write::require_strict_admin(state, headers, params).await
+}
+
 fn fmt_ts(dt: &DateTime<Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.3f+00:00").to_string()
 }
@@ -215,11 +223,12 @@ fn untracked_mime(filename: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "avif" => "image/avif",
+        "jxl" => "image/jxl",
         "bmp" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
         "heic" => "image/heic",
         "heif" => "image/heif",
-        "svg" => "image/svg+xml",
+        "svg" => "application/octet-stream",
         "ico" => "image/x-icon",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
@@ -319,7 +328,7 @@ pub async fn admin_untracked_file_info(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let canon = match untracked_target(&state, &params).await {
@@ -347,7 +356,7 @@ pub async fn admin_untracked_file(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let canon = match untracked_target(&state, &params).await {
@@ -359,7 +368,10 @@ pub async fn admin_untracked_file(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut resp = crate::backup::serve_path_stream(&canon, untracked_mime(&name));
-    let disp = format!("attachment; filename=\"{}\"", name.replace(['"', '\\'], ""));
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        name.replace(['"', '\\', '\r', '\n'], "")
+    );
     if let Ok(v) = disp.parse() {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
@@ -386,6 +398,10 @@ fn booru_fetch_err(e: &crate::url_import::BooruError) -> Response {
         BooruError::RateLimited => err(
             StatusCode::TOO_MANY_REQUESTS,
             "admin.media_management.booru_import.error_booru_api:::Rate limited",
+        ),
+        BooruError::Api(_) => err(
+            StatusCode::BAD_GATEWAY,
+            "admin.media_management.booru_import.error_booru_api:::API error",
         ),
         BooruError::Other(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1092,8 +1108,18 @@ async fn resolve_danbooru_user(
         }
     }
     if let Some(t) = token {
-        if let Some(sub) = auth::decode_token(&t, &secret, auth::now_unix()) {
-            return user_by_username(pool, &sub).await;
+        if let Some((sub, ver)) = auth::decode_token_with_version(&t, &secret, auth::now_unix()) {
+            let db_ver: Option<(i32,)> = sqlx::query_as(
+                "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+            )
+            .bind(&sub)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+            if matches!(db_ver, Some((current,)) if i64::from(current) == ver) {
+                return user_by_username(pool, &sub).await;
+            }
         }
     }
     None
@@ -1916,6 +1942,27 @@ pub async fn danbooru_empty_stub(
     Json(Vec::<Value>::new()).into_response()
 }
 
+/// Wiki stub: upstream registers only `/wiki_pages/{character_name}.json`;
+/// the bare form falls through to its 404 page. Match the status here.
+pub async fn danbooru_wiki_stub(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let pool = match pool(&state).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(r) = danbooru_gate(&state, &pool, &headers, &params).await {
+        return r;
+    }
+    if !name.ends_with(".json") {
+        return err(StatusCode::NOT_FOUND, "Not Found");
+    }
+    Json(Vec::<Value>::new()).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2041,7 +2088,7 @@ mod tests {
             .route("/artist_commentaries.json", get(danbooru_empty_stub))
             .route("/comments.json", get(danbooru_empty_stub))
             .route("/explore/posts/searches.json", get(danbooru_empty_stub))
-            .route("/wiki_pages/{name}", get(danbooru_empty_stub))
+            .route("/wiki_pages/{name}", get(danbooru_wiki_stub))
             .route("/dmails.json", get(danbooru_empty_stub))
             .route("/user_name_change_requests.json", get(danbooru_empty_stub))
             .route("/favorite_groups.json", get(danbooru_empty_stub));

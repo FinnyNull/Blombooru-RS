@@ -103,12 +103,64 @@ pub fn sanitize_filename_max(filename: &str, fallback: &str, max_bytes: usize) -
     format!("{}{}", stem, ext)
 }
 
-/// Port of upstream `get_unique_filename`.
+/// Resolve `rel` under `base`, rejecting absolute paths and any
+/// normalization/canonicalization that escapes `base`. Internal `..`
+/// components that stay inside `base` are normalized away; a `..` that
+/// would pop above `base`, a symlink escape, or a missing base/parent
+/// yields `None` (fail-closed). Normal relative DB paths
+/// (`media/original/...`, `data/...`, ...) resolve to `Some`.
+pub(crate) fn contained_path(base: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let normalized = rel.replace('\\', "/");
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::Normal(c) => parts.push(c.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let base_canon = std::fs::canonicalize(base).ok()?;
+    let mut joined = base_canon.clone();
+    for part in &parts {
+        joined.push(part);
+    }
+    if joined.exists() {
+        let canon = std::fs::canonicalize(&joined).ok()?;
+        if canon.starts_with(&base_canon) {
+            Some(canon)
+        } else {
+            None
+        }
+    } else {
+        let parent = joined.parent()?;
+        let file_name = joined.file_name()?;
+        let parent_canon = std::fs::canonicalize(parent).ok()?;
+        if parent_canon.starts_with(&base_canon) {
+            Some(parent_canon.join(file_name))
+        } else {
+            None
+        }
+    }
+}
+
+/// Port of upstream `get_unique_filename`, hardened to reserve the
+/// chosen name with an empty placeholder file (`create_new`) so
+/// concurrent uploads cannot pick the same name. Callers overwrite the
+/// placeholder via write / `File::create` / rename / copy (which replace
+/// an existing file on Windows and Unix). If the directory does not
+/// exist yet (or is not writable), falls back to the legacy
+/// existence-check behaviour without reserving.
 pub fn get_unique_filename(directory: &Path, filename: &str) -> String {
     let sanitized = sanitize_filename(filename, "file");
-    if !directory.join(&sanitized).exists() {
-        return sanitized;
-    }
     let path = Path::new(&sanitized);
     let stem = path
         .file_stem()
@@ -118,13 +170,28 @@ pub fn get_unique_filename(directory: &Path, filename: &str) -> String {
         Some(e) => format!(".{}", e.to_string_lossy()),
         None => String::new(),
     };
-    let mut counter = 1u32;
+    let mut counter = 0u32;
     loop {
-        let candidate = format!("{}_{}{}", stem, counter, ext);
-        if !directory.join(&candidate).exists() {
-            return candidate;
-        }
+        let candidate = if counter == 0 {
+            sanitized.clone()
+        } else {
+            format!("{}_{}{}", stem, counter, ext)
+        };
         counter += 1;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(&candidate))
+        {
+            Ok(_) => return candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if !directory.join(&candidate).exists() {
+                    return candidate;
+                }
+                continue;
+            }
+        }
     }
 }
 
@@ -178,7 +245,77 @@ mod tests {
         std::fs::write(dir.join("x.png"), b"1").unwrap();
         std::fs::write(dir.join("x_1.png"), b"1").unwrap();
         assert_eq!(get_unique_filename(&dir, "x.png"), "x_2.png");
+        // The chosen name is reserved with a placeholder file.
+        assert!(dir.join("x_2.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn contained_test_base(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("blombooru-contained-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("media/original")).unwrap();
+        std::fs::create_dir_all(dir.join("media/previews")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn contained_path_allows_normal_nested() {
+        let base = contained_test_base("normal");
+        let file = base.join("media/original/x.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let expected = std::fs::canonicalize(&file).unwrap();
+        assert_eq!(
+            contained_path(&base, "media/original/x.jpg"),
+            Some(expected.clone())
+        );
+        // Backslash separators and CurDir are accepted.
+        assert_eq!(
+            contained_path(&base, "media\\original\\x.jpg"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            contained_path(&base, "./media/original/x.jpg"),
+            Some(expected)
+        );
+        // An internal `..` that stays inside the base resolves inside.
+        let file2 = base.join("media/original/y.jpg");
+        std::fs::write(&file2, b"y").unwrap();
+        assert_eq!(
+            contained_path(&base, "media/previews/../original/y.jpg"),
+            Some(std::fs::canonicalize(&file2).unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn contained_path_rejects_traversal_and_absolute() {
+        let base = contained_test_base("trav");
+        for rel in [
+            "../evil.txt",
+            "media/../../evil.txt",
+            "media/original/../../../etc/passwd",
+            "/etc/passwd",
+            "C:/evil.txt",
+            "C:\\evil.txt",
+            "",
+            ".",
+            "media/..",
+        ] {
+            assert_eq!(contained_path(&base, rel), None, "rel={rel:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn contained_path_missing_target_with_existing_parent() {
+        let base = contained_test_base("missing");
+        let got = contained_path(&base, "media/previews/new.webp").expect("parent exists");
+        assert_eq!(got.file_name().unwrap(), "new.webp");
+        assert!(got.starts_with(std::fs::canonicalize(&base).unwrap()));
+        // Missing parent cannot be canonicalized -> None (fail-closed).
+        assert_eq!(contained_path(&base, "media/nope/x.jpg"), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // ---- Property tests (historical invariants) ----
@@ -336,17 +473,28 @@ mod tests {
             let expected = format!("{stem}_{expect_counter}{ext}");
             let got = get_unique_filename(&dir, &base);
             assert_eq!(got, expected);
-            // Pure function of directory contents: a second call agrees,
-            // and the result never collides with an existing file.
-            assert_eq!(get_unique_filename(&dir, &base), expected);
-            assert!(!dir.join(&got).exists());
+            // The name is reserved (placeholder created), so a second
+            // call moves on to the next free counter instead of
+            // colliding with the first reservation.
+            assert!(dir.join(&got).exists());
+            let got2 = get_unique_filename(&dir, &base);
+            assert_ne!(got2, got);
+            // Next reservation skips both pre-existing files and the
+            // first reservation (smallest counter not in `present`
+            // and not the first reservation).
+            let mut expect2 = 1u32;
+            while present.contains(&expect2) || expect2 == expect_counter {
+                expect2 += 1;
+            }
+            assert_eq!(got2, format!("{stem}_{expect2}{ext}"));
             assert_eq!(dir.join(&got).parent(), Some(dir.as_path()));
             // Messy raw names are sanitized first, then uniquified against
-            // the sanitized stem.
+            // the sanitized stem (continuing past the reservations above).
             let messy = format!("{stem} !{ext}");
             let messy_out = get_unique_filename(&dir, &messy);
-            assert!(!dir.join(&messy_out).exists());
-            assert!(messy_out == sanitize_filename(&messy, "file") || messy_out == expected);
+            assert!(dir.join(&messy_out).exists());
+            assert!(messy_out == sanitize_filename(&messy, "file")
+                || messy_out.starts_with(&stem));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -361,7 +509,8 @@ mod tests {
             let input: String = chars.into_iter().collect();
             let got = get_unique_filename(&dir, &input);
             assert_eq!(got, sanitize_filename(&input, "file"));
-            assert!(!dir.join(&got).exists());
+            // Reserved via placeholder creation.
+            assert!(dir.join(&got).exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

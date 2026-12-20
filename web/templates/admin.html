@@ -22,6 +22,11 @@
                 </button>
                 <button type="button"
                     class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
+                    data-tab="toolkit">
+                    Toolkit
+                </button>
+                <button type="button"
+                    class="tab-btn flex-1 sm:flex-none text-center px-4 py-2 text-sm font-bold border-b-2 border-transparent hover:text-primary transition-colors whitespace-nowrap cursor-pointer"
                     data-tab="stats">
                     {{ t('admin.tabs.stats') }}
                 </button>
@@ -41,6 +46,11 @@
         <!-- Content Tab -->
         <div id="tab-content" class="tab-content hidden">
             {% include "admin/content.html" %}
+        </div>
+
+        <!-- Toolkit Tab -->
+        <div id="tab-toolkit" class="tab-content hidden">
+            {% include "admin/toolkit.html" %}
         </div>
 
         <!-- Account Tab -->
@@ -101,5 +111,6 @@
 <script src="/static/js/admin/keybindings.js?v={{ cache_buster }}"></script>
 <script src="/static/js/admin/upload.js?v={{ cache_buster }}"></script>
 <script src="/static/js/admin/url-import.js?v={{ cache_buster }}"></script>
+<script src="/static/js/admin/toolkit.js?v={{ cache_buster }}"></script>
 <script src="/static/js/admin/admin.js?v={{ cache_buster }}"></script>
 {% endblock %}

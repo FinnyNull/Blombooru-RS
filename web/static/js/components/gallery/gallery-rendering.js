@@ -66,9 +66,9 @@ Object.assign(BaseGallery.prototype, {
 
             return `
                 <div class="${isInQuery ? 'popular-tag-item opacity-50' : 'popular-tag-item'}">
-                    <a href="/?${params.toString()}" class="popular-tag-name tag ${data.category || 'general'} tag-text"${tagIdAttr}
+                    <a href="/?${params.toString()}" class="popular-tag-name tag ${escapeHtml(data.category || 'general')} tag-text"${tagIdAttr}
                        ${isInQuery ? 'style="pointer-events: none;"' : ''}>
-                        ${tagName}
+                        ${escapeHtml(tagName)}
                         <span class="popular-tag-count">${data.count}</span>
                     </a>
                 </div>

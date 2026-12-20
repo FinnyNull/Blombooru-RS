@@ -354,15 +354,65 @@ Object.assign(BaseGallery.prototype, {
         const itemCount = this.selectedItems.size;
         if (itemCount === 0) return;
 
+        // Refresh translations first: long-open tabs hold the dictionary
+        // inlined at page load, which predates newer locale keys.
+        try { await window.i18n?.load?.(window.CURRENT_LANGUAGE, true); } catch (e) { /* fall through with cached strings */ }
+
+        // Map children of selected parents so the confirmation can offer
+        // deleting children together with parents. One batch request finds
+        // which selected items are parents (works off-page too); details
+        // are then fetched only for those parents.
+        const parentIds = [];
+        try {
+            const res = await fetch('/api/media/batch', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: [...this.selectedItems] })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                (data.items || []).forEach(m => {
+                    if (m.has_children) parentIds.push(m.id);
+                });
+            }
+        } catch (error) {
+            console.error('Error checking selected parents for delete:', error);
+        }
+        const extraIds = new Set();
+        await Promise.all(parentIds.map(async (pid) => {
+            try {
+                const res = await fetch(`/api/media/${pid}`, { credentials: 'include' });
+                if (!res.ok) return;
+                const media = await res.json();
+                (media.hierarchy || [])
+                    .filter(h => h.parent_id === pid)
+                    .forEach(h => { if (!this.selectedItems.has(h.id)) extraIds.add(h.id); });
+            } catch (error) {
+                console.error('Error loading children for delete:', error);
+            }
+        }));
+        const hasExtra = extraIds.size > 0;
+
         const modal = new ModalHelper({
             id: 'bulk-delete-modal',
             type: 'danger',
             title: itemCount > 1 ? window.i18n.t('modal.bulk_delete.title', { count: itemCount }) : window.i18n.t('modal.bulk_delete.title_single'),
-            message: window.i18n.t('modal.bulk_delete.message', { count: itemCount }),
+            message: `<span id="bulk-delete-msg">${window.i18n.t('modal.bulk_delete.message', { count: itemCount })}</span>`,
+            extraHtml: hasExtra ? `
+                <label class="flex items-center justify-center gap-2 mb-4 cursor-pointer select-none">
+                    <input type="checkbox" id="bulk-delete-include-children" class="w-4 h-4 cursor-pointer">
+                    <span class="text-sm text">${window.i18n.t('modal.bulk_delete.also_children', { count: extraIds.size })}</span>
+                </label>` : '',
             confirmText: window.i18n.t('common.yes_delete'),
             cancelText: window.i18n.t('common.cancel'),
             onConfirm: async () => {
-                for (const id of this.selectedItems) {
+                const includeChildren = hasExtra &&
+                    document.getElementById('bulk-delete-include-children')?.checked;
+                const toDelete = includeChildren
+                    ? [...extraIds, ...this.selectedItems]
+                    : [...this.selectedItems];
+                for (const id of toDelete) {
                     try {
                         await app.apiCall(`/api/media/${id}`, { method: 'DELETE' });
                         const element = document.querySelector(`[data-id="${id}"]`);
@@ -377,6 +427,21 @@ Object.assign(BaseGallery.prototype, {
         });
 
         modal.show();
+
+        if (hasExtra) {
+            const checkbox = document.getElementById('bulk-delete-include-children');
+            const msg = document.getElementById('bulk-delete-msg');
+            const titleEl = document.getElementById('bulk-delete-modal-title');
+            checkbox?.addEventListener('change', () => {
+                const total = checkbox.checked ? itemCount + extraIds.size : itemCount;
+                if (msg) msg.textContent = window.i18n.t('modal.bulk_delete.message', { count: total });
+                if (titleEl) {
+                    titleEl.textContent = total > 1
+                        ? window.i18n.t('modal.bulk_delete.title', { count: total })
+                        : window.i18n.t('modal.bulk_delete.title_single');
+                }
+            });
+        }
     },
 
     // ==================== Drag & Shift Selection ====================

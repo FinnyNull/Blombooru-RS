@@ -80,6 +80,65 @@ pub(crate) fn valid_chunk_id(id: &str) -> bool {
             .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+// ---------------------------------------------------------------------------
+// Upload size/count caps (generous constants, not config): legitimately
+// large media/archives keep working while RAM/disk amplification from a
+// single request or archive is bounded.
+// ---------------------------------------------------------------------------
+
+const MAX_CHUNK_BYTES: u64 = 99 * 1024 * 1024;
+const MAX_TOTAL_CHUNKS: i64 = 100_000;
+const MAX_ASSEMBLED_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const MAX_SESSION_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_EXTRACTED_ENTRY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const MAX_EXTRACTED_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const ZIP_RATIO_MIN_BYTES: u64 = 10 * 1024 * 1024;
+const ZIP_RATIO_MAX: u64 = 1000;
+
+#[allow(dead_code)]
+enum PartStreamError {
+    TooLarge,
+    Read(String),
+    Write(String),
+}
+
+/// Stream one multipart field to `out` chunk-by-chunk (never whole-buffer),
+/// refusing more than `cap` bytes. The caller deletes the partial file.
+async fn stream_field_to_file(
+    mut field: axum::extract::multipart::Field<'_>,
+    out: &mut tokio::fs::File,
+    cap: u64,
+) -> Result<u64, PartStreamError> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut written: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(bytes)) => {
+                written = written.saturating_add(bytes.len() as u64);
+                if written > cap {
+                    return Err(PartStreamError::TooLarge);
+                }
+                out.write_all(&bytes)
+                    .await
+                    .map_err(|e| PartStreamError::Write(e.to_string()))?;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(PartStreamError::Read(e.to_string())),
+        }
+    }
+    Ok(written)
+}
+
+/// Staged-item ids are `[A-Za-z0-9_-]+` (see `new_item_id`); anything else
+/// (path separators, dots) must never reach a filesystem path join.
+fn valid_item_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn now_epoch() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1707,6 +1766,9 @@ pub async fn session_delete(
     if let Err(r) = admin(&state, &headers, &params).await {
         return r;
     }
+    if !valid_chunk_id(&sid) {
+        return err(StatusCode::BAD_REQUEST, "Invalid session id");
+    }
     let _lock = session_lock().lock().await;
     let base = state.settings.read().await.base_dir.clone();
     let dir = session_dir(&base, &sid);
@@ -1733,16 +1795,55 @@ pub async fn session_add_file(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut file_name: Option<String> = None;
+    // The file part streams straight to its staging path (10GB cap,
+    // disk-bound instead of RAM-bound); the item id/basename are known from
+    // the part headers before any bytes arrive.
+    let mut staged_path: Option<PathBuf> = None;
+    let mut staged_item_id: Option<String> = None;
+    let mut staged_clean: Option<String> = None;
     let mut sidecar: Option<(String, Vec<u8>)> = None;
     let mut fields: HashMap<String, String> = HashMap::new();
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = field.name().map(|s| s.to_string());
         match field_name.as_deref() {
             Some("file") => {
-                file_name = field.file_name().map(|s| s.to_string());
-                file_bytes = field.bytes().await.ok().map(|b| b.to_vec());
+                let fname = field.file_name().map(|s| s.to_string());
+                let item_id = staged_item_id.get_or_insert_with(new_item_id);
+                let clean = clean_basename(&fname.unwrap_or_else(|| "file".into()));
+                let raw_dir = session_dir(&base, &sid).join("raw");
+                let _ = tokio::fs::create_dir_all(&raw_dir).await;
+                let path = raw_dir.join(format!("{}_{}", item_id, clean));
+                if let Some(old) = &staged_path {
+                    if old != &path {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+                let mut out = match tokio::fs::File::create(&path).await {
+                    Ok(f) => f,
+                    Err(_) => {
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to stage file")
+                    }
+                };
+                match stream_field_to_file(field, &mut out, MAX_SESSION_FILE_BYTES).await {
+                    Ok(_) => {}
+                    Err(PartStreamError::TooLarge) => {
+                        let _ = std::fs::remove_file(&path);
+                        return err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "File exceeds maximum upload size (10GB)",
+                        );
+                    }
+                    Err(PartStreamError::Read(e)) => {
+                        let _ = std::fs::remove_file(&path);
+                        return err(StatusCode::BAD_REQUEST, &e);
+                    }
+                    Err(PartStreamError::Write(_)) => {
+                        let _ = std::fs::remove_file(&path);
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to stage file");
+                    }
+                }
+                staged_clean = Some(clean);
+                staged_path = Some(path);
             }
             Some("sidecar") => {
                 let n = field.file_name().map(|s| s.to_string()).unwrap_or_default();
@@ -1758,18 +1859,14 @@ pub async fn session_add_file(
             None => {}
         }
     }
-    let Some(bytes) = file_bytes else {
+    let (Some(staged_path), Some(item_id), Some(clean)) =
+        (staged_path, staged_item_id, staged_clean)
+    else {
         return err(StatusCode::BAD_REQUEST, "file is required");
     };
-    let clean = clean_basename(&file_name.unwrap_or_else(|| "file".into()));
-    let item_id = new_item_id();
     let dir = session_dir(&base, &sid);
     let raw_dir = dir.join("raw");
     let _ = std::fs::create_dir_all(&raw_dir);
-    let staged_path = raw_dir.join(format!("{}_{}", item_id, clean));
-    if std::fs::write(&staged_path, &bytes).is_err() {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to stage file");
-    }
     let mut sidecar_list: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some((sname, sbytes)) = &sidecar {
         let _ = std::fs::write(
@@ -2598,8 +2695,16 @@ fn normalize_phash_str(v: Option<&str>) -> Option<String> {
 
 pub async fn item_file(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
     AxumPath((sid, item_id)): AxumPath<(String, String)>,
 ) -> Response {
+    if let Err(r) = crate::api::check_read_access(&state, &headers, &params).await {
+        return r;
+    }
+    if !valid_item_id(&item_id) {
+        return err(StatusCode::BAD_REQUEST, "Invalid item_id");
+    }
     let base = state.settings.read().await.base_dir.clone();
     let Some(meta) = load_meta(&base, &sid) else {
         return err(StatusCode::NOT_FOUND, "Item not found");
@@ -2631,8 +2736,16 @@ pub async fn item_file(
 
 pub async fn item_thumbnail(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
     AxumPath((sid, item_id)): AxumPath<(String, String)>,
 ) -> Response {
+    if let Err(r) = crate::api::check_read_access(&state, &headers, &params).await {
+        return r;
+    }
+    if !valid_item_id(&item_id) {
+        return err(StatusCode::BAD_REQUEST, "Invalid item_id");
+    }
     let base = state.settings.read().await.base_dir.clone();
     let dir = session_dir(&base, &sid);
     let thumb = dir.join("thumbs").join(format!("{}.webp", item_id));
@@ -4197,28 +4310,65 @@ fn bare_filename_ok(name: &str) -> bool {
             .unwrap_or(false)
 }
 
-async fn read_chunk_multipart(
+async fn chunk_upload_handler(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
     mut multipart: Multipart,
-) -> Option<(Vec<u8>, Option<String>, String, String, String)> {
-    let mut file: Option<Vec<u8>> = None;
-    let mut upload_id: Option<String> = None;
-    let (mut chunk_index, mut total_chunks, mut filename) =
+    archive: bool,
+) -> Response {
+    if let Err(r) = admin(state, headers, params).await {
+        return r;
+    }
+    let base = state.settings.read().await.base_dir.clone();
+    let root = chunk_root(&base, archive);
+    let _ = tokio::fs::create_dir_all(&root).await;
+    // Stream the file part to a staging file first: `upload_id`,
+    // `chunk_index` and `filename` may arrive in later multipart fields,
+    // so the final chunk path is only known once the whole body has been
+    // read. The staging file lives in the chunk root, keeping the final
+    // rename on one filesystem. The per-chunk cap is enforced while
+    // streaming, so an oversized chunk is never fully buffered in RAM.
+    let staging_path = root.join(format!(".staging-{}", new_session_id()));
+    let mut staging: Option<PathBuf> = None;
+    let mut upload_id_in: Option<String> = None;
+    let (mut chunk_index_s, mut total_chunks_s, mut filename) =
         (String::new(), String::new(), String::new());
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = field.name().map(|s| s.to_string());
         match field_name.as_deref() {
             Some("file") => {
                 filename = field.file_name().map(|s| s.to_string()).unwrap_or_default();
-                file = field.bytes().await.ok().map(|b| b.to_vec());
+                let mut out = match tokio::fs::File::create(&staging_path).await {
+                    Ok(f) => f,
+                    Err(_) => {
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to store chunk")
+                    }
+                };
+                match stream_field_to_file(field, &mut out, MAX_CHUNK_BYTES).await {
+                    Ok(_) => staging = Some(staging_path.clone()),
+                    Err(PartStreamError::TooLarge) => {
+                        let _ = tokio::fs::remove_file(&staging_path).await;
+                        return err(StatusCode::BAD_REQUEST, "Chunk too large (max 99MB)");
+                    }
+                    Err(PartStreamError::Read(e)) => {
+                        let _ = tokio::fs::remove_file(&staging_path).await;
+                        return err(StatusCode::BAD_REQUEST, &e);
+                    }
+                    Err(PartStreamError::Write(_)) => {
+                        let _ = tokio::fs::remove_file(&staging_path).await;
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to store chunk");
+                    }
+                }
             }
             Some("upload_id") => {
-                upload_id = field.text().await.ok().filter(|s| !s.is_empty());
+                upload_id_in = field.text().await.ok().filter(|s| !s.is_empty());
             }
             Some("chunk_index") => {
-                chunk_index = field.text().await.unwrap_or_default();
+                chunk_index_s = field.text().await.unwrap_or_default();
             }
             Some("total_chunks") => {
-                total_chunks = field.text().await.unwrap_or_default();
+                total_chunks_s = field.text().await.unwrap_or_default();
             }
             Some("filename") => {
                 if let Ok(t) = field.text().await {
@@ -4230,35 +4380,26 @@ async fn read_chunk_multipart(
             _ => {}
         }
     }
-    file.map(|f| (f, upload_id, chunk_index, total_chunks, filename))
-}
-
-async fn chunk_upload_handler(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    params: &HashMap<String, String>,
-    multipart: Multipart,
-    archive: bool,
-) -> Response {
-    if let Err(r) = admin(state, headers, params).await {
-        return r;
-    }
-    let Some((bytes, upload_id_in, chunk_index_s, total_chunks_s, filename)) =
-        read_chunk_multipart(multipart).await
-    else {
+    let Some(staging) = staging else {
         return err(StatusCode::BAD_REQUEST, "file is required");
     };
     let chunk_index: i64 = chunk_index_s.trim().parse().unwrap_or(-1);
     let total_chunks: i64 = total_chunks_s.trim().parse().unwrap_or(0);
-    if total_chunks < 1 || chunk_index < 0 || chunk_index >= total_chunks {
+    if !(1..=MAX_TOTAL_CHUNKS).contains(&total_chunks)
+        || chunk_index < 0
+        || chunk_index >= total_chunks
+    {
+        let _ = tokio::fs::remove_file(&staging).await;
         return err(StatusCode::BAD_REQUEST, "Invalid chunk_index");
     }
     if !bare_filename_ok(&filename) {
+        let _ = tokio::fs::remove_file(&staging).await;
         return err(StatusCode::BAD_REQUEST, "Invalid filename");
     }
     if archive {
         let lower = filename.to_lowercase();
         if !(lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
+            let _ = tokio::fs::remove_file(&staging).await;
             return err(StatusCode::BAD_REQUEST, "Unsupported archive format");
         }
     }
@@ -4267,14 +4408,13 @@ async fn chunk_upload_handler(
     } else {
         match upload_id_in {
             Some(id) if valid_chunk_id(&id) => id,
-            _ => return err(StatusCode::BAD_REQUEST, "Invalid or missing upload_id"),
+            _ => {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return err(StatusCode::BAD_REQUEST, "Invalid or missing upload_id");
+            }
         }
     };
-    if bytes.len() as u64 > 99 * 1024 * 1024 {
-        return err(StatusCode::BAD_REQUEST, "Chunk too large (max 99MB)");
-    }
-    let base = state.settings.read().await.base_dir.clone();
-    let dir = chunk_root(&base, archive).join(&upload_id);
+    let dir = root.join(&upload_id);
     let _ = tokio::fs::create_dir_all(&dir).await;
     if chunk_index == 0 {
         let meta = json!({"filename": filename, "total_chunks": total_chunks});
@@ -4283,7 +4423,8 @@ async fn chunk_upload_handler(
         }
     }
     let chunk_path = dir.join(format!("chunk_{}", chunk_index));
-    if tokio::fs::write(&chunk_path, &bytes).await.is_err() {
+    if tokio::fs::rename(&staging, &chunk_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&staging).await;
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to store chunk");
     }
     Json(json!({
@@ -4327,18 +4468,34 @@ pub(crate) fn read_chunk_meta(dir: &Path) -> Result<(String, i64), String> {
         .unwrap_or("")
         .to_string();
     let total = v.get("total_chunks").and_then(Value::as_i64).unwrap_or(0);
-    if filename.is_empty() || total < 1 {
+    if filename.is_empty() || !(1..=MAX_TOTAL_CHUNKS).contains(&total) {
         return Err("Invalid upload metadata".into());
     }
     Ok((filename, total))
 }
 
 pub(crate) fn assemble_chunks<W: Write>(dir: &Path, total: i64, out: &mut W) -> Result<(), String> {
+    if !(1..=MAX_TOTAL_CHUNKS).contains(&total) {
+        return Err("Invalid chunk count".into());
+    }
+    // Cumulative assembled-size cap, checked from chunk sizes before any
+    // bytes are copied.
+    let mut assembled: u64 = 0;
     for i in 0..total {
         let p = dir.join(format!("chunk_{}", i));
         if !p.is_file() {
             return Err(format!("Missing chunk {}", i));
         }
+        let len = std::fs::metadata(&p).map_err(|e| e.to_string())?.len();
+        assembled = assembled
+            .checked_add(len)
+            .ok_or_else(|| "Assembled upload too large".to_string())?;
+        if assembled > MAX_ASSEMBLED_BYTES {
+            return Err("Assembled upload too large".into());
+        }
+    }
+    for i in 0..total {
+        let p = dir.join(format!("chunk_{}", i));
         let mut f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
         std::io::copy(&mut f, out).map_err(|e| e.to_string())?;
     }
@@ -4363,6 +4520,12 @@ fn sanitize_entry_rel(name: &str) -> Option<String> {
 }
 
 /// Extract assembled archive into `dest_dir` (sanitized). Err(detail) on failure.
+/// Caps: entry count, per-entry extracted size, cumulative extracted size,
+/// and (ZIP) compression ratio. Names still go through
+/// `sanitize_entry_rel` with its existing skip-on-invalid semantics; cap
+/// violations reject the whole archive. ZIP is two-pass (the assembled
+/// file is seekable): validate names/sizes first, then extract. tar.gz
+/// validates streaming with cumulative counters.
 fn extract_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let magic = {
         let mut buf = [0u8; 4];
@@ -4375,11 +4538,17 @@ fn extract_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
         let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|_| "Invalid or corrupted zip file".to_string())?;
+        if archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err("Archive contains too many entries".into());
+        }
+        // Pass 1: validate names, symlink entries, declared sizes and the
+        // compression-ratio guard before writing anything to disk.
+        let mut plan: Vec<(usize, String)> = Vec::new();
+        let mut declared_total: u64 = 0;
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|_| "Invalid or corrupted zip file".to_string())?;
-            let entry_name = entry.name().to_string();
             if entry.is_dir() {
                 continue;
             }
@@ -4394,27 +4563,73 @@ fn extract_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
                     return Err("Archive contains unsupported file type".into());
                 }
             }
-            let Some(rel) = sanitize_entry_rel(&entry_name) else {
+            let size = entry.size();
+            let compressed = entry.compressed_size();
+            if size > MAX_EXTRACTED_ENTRY_BYTES {
+                return Err("Archive entry too large".into());
+            }
+            if compressed > 0
+                && size > ZIP_RATIO_MIN_BYTES
+                && (size as u128) > (compressed as u128) * (ZIP_RATIO_MAX as u128)
+            {
+                return Err("Archive entry compression ratio too high".into());
+            }
+            let Some(rel) = sanitize_entry_rel(entry.name()) else {
                 continue;
             };
+            declared_total = declared_total
+                .checked_add(size)
+                .ok_or_else(|| "Archive extracted size too large".to_string())?;
+            if declared_total > MAX_EXTRACTED_TOTAL_BYTES {
+                return Err("Archive extracted size too large".into());
+            }
+            plan.push((i, rel));
+        }
+        // Pass 2: extract with an actual-bytes counting copy.
+        let mut extracted_total: u64 = 0;
+        for (idx, rel) in plan {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|_| "Invalid or corrupted zip file".to_string())?;
             let dest = dest_dir.join(&rel);
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let n = std::io::copy(
+                &mut entry.by_ref().take(MAX_EXTRACTED_ENTRY_BYTES + 1),
+                &mut out,
+            )
+            .map_err(|e| e.to_string())?;
+            if n > MAX_EXTRACTED_ENTRY_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Archive entry too large".into());
+            }
+            extracted_total = extracted_total
+                .checked_add(n)
+                .ok_or_else(|| "Archive extracted size too large".to_string())?;
+            if extracted_total > MAX_EXTRACTED_TOTAL_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Archive extracted size too large".into());
+            }
         }
         Ok(())
     } else {
-        // tar.gz
+        // tar.gz: validate during streaming with cumulative counters.
         let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
         let gz = flate2::read::GzDecoder::new(file);
         let mut tar = tar::Archive::new(gz);
         let entries = tar
             .entries()
             .map_err(|_| "Invalid or corrupted tar.gz file".to_string())?;
+        let mut entry_count: usize = 0;
+        let mut extracted_total: u64 = 0;
         for entry in entries {
             let mut entry = entry.map_err(|_| "Invalid or corrupted tar.gz file".to_string())?;
+            entry_count += 1;
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err("Archive contains too many entries".into());
+            }
             let etype = entry.header().entry_type();
             if etype == tar::EntryType::Symlink || etype == tar::EntryType::Link {
                 return Err("Archive contains unsupported link entries".into());
@@ -4429,12 +4644,30 @@ fn extract_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
             let Some(rel) = sanitize_entry_rel(&raw_path) else {
                 continue;
             };
+            let declared = entry.header().size().unwrap_or(0);
+            if declared > MAX_EXTRACTED_ENTRY_BYTES {
+                return Err("Archive entry too large".into());
+            }
+            extracted_total = extracted_total
+                .checked_add(declared)
+                .ok_or_else(|| "Archive extracted size too large".to_string())?;
+            if extracted_total > MAX_EXTRACTED_TOTAL_BYTES {
+                return Err("Archive extracted size too large".into());
+            }
             let dest = dest_dir.join(&rel);
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let n = std::io::copy(
+                &mut entry.by_ref().take(MAX_EXTRACTED_ENTRY_BYTES + 1),
+                &mut out,
+            )
+            .map_err(|e| e.to_string())?;
+            if n > MAX_EXTRACTED_ENTRY_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Archive entry too large".into());
+            }
         }
         Ok(())
     }
@@ -4676,12 +4909,11 @@ pub async fn archive_cleanup(
     if let Err(r) = admin(&state, &headers, &params).await {
         return r;
     }
+    if !valid_chunk_id(&upload_id) {
+        return err(StatusCode::BAD_REQUEST, "Invalid upload_id");
+    }
     let base = state.settings.read().await.base_dir.clone();
-    let safe = Path::new(&upload_id)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dir = chunk_root(&base, true).join(&safe);
+    let dir = chunk_root(&base, true).join(&upload_id);
     let _ = std::fs::remove_dir_all(&dir);
     Json(json!({"message": "Cleaned up"})).into_response()
 }

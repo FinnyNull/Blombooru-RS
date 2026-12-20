@@ -1,6 +1,8 @@
 //! P2 write path (subset): media upload, metadata/tag PATCH, DELETE.
 //! Auth mirrors upstream `require_admin_mode`: cookie sessions also need the
-//! `admin_mode` cookie; API keys need `write` or `admin` permission.
+//! `admin_mode` cookie. The write gate accepts `write`/`admin` API keys;
+//! the strict admin gate (`require_strict_admin`) accepts `admin` keys only
+//! (session cookies pass both gates identically).
 
 use crate::api::{fetch_media_by_id, fetch_media_tags, media_to_json};
 use crate::auth;
@@ -51,11 +53,48 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         })
 }
 
-/// Returns the acting username for write operations.
-pub(crate) async fn require_write_admin(
+/// CSRF guard for cookie-session authentication (shared by both gates):
+/// a cross-origin `Origin` (authority != `Host`), or
+/// `Sec-Fetch-Site: cross-site`, is rejected. Only applied when the caller
+/// authenticated via the `admin_token` cookie — Bearer/API-key callers are
+/// not ambient-authority requests and are unaffected.
+fn cookie_csrf_check(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let authority = origin
+                .split("://")
+                .nth(1)
+                .unwrap_or(origin)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !authority.eq_ignore_ascii_case(host.trim()) {
+                return Err(err(StatusCode::FORBIDDEN, "Cross-origin request rejected"));
+            }
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if site.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(err(StatusCode::FORBIDDEN, "Cross-origin request rejected"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the acting username for an admin/write operation. With
+/// `strict = false` (write gate) a session JWT (cookie + `admin_mode`, or
+/// Bearer) or an API key with `admin`/`write` permission passes. With
+/// `strict = true` only a session JWT or an API key whose permission is
+/// exactly `admin` passes — a `write` API key is rejected. Session JWTs
+/// must additionally carry the user's current `token_version` (`ver`
+/// claim, missing = 0); a mismatch (e.g. after a password change) is
+/// unauthenticated. Cookie-authenticated calls are CSRF-checked.
+async fn require_admin_inner(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
+    strict: bool,
 ) -> Result<String, Response> {
     let pool = pool(state).await?;
     let secret = state.settings.read().await.secret_key();
@@ -90,7 +129,7 @@ pub(crate) async fn require_write_admin(
         .ok()
         .flatten();
         return match row {
-            Some((username, perm)) if perm == "admin" || perm == "write" => {
+            Some((username, perm)) if perm == "admin" || (!strict && perm == "write") => {
                 let _ = sqlx::query(
                     "UPDATE blombooru_api_keys SET last_used_at = now() WHERE key_hash = $1",
                 )
@@ -99,6 +138,10 @@ pub(crate) async fn require_write_admin(
                 .await;
                 Ok(username)
             }
+            Some(_) if strict => Err(err(
+                StatusCode::FORBIDDEN,
+                "This API key does not have admin access",
+            )),
             Some(_) => Err(err(
                 StatusCode::FORBIDDEN,
                 "This API key has read-only access",
@@ -115,18 +158,24 @@ pub(crate) async fn require_write_admin(
     let Some(token) = token else {
         return Err(unauthenticated());
     };
-    let Some(sub) = auth::decode_token(&token, &secret, auth::now_unix()) else {
+    if from_cookie {
+        cookie_csrf_check(headers)?;
+    }
+    let Some((sub, ver)) = auth::decode_token_with_version(&token, &secret, auth::now_unix())
+    else {
         return Err(unauthenticated());
     };
-    let exists: Option<(i32,)> =
-        sqlx::query_as("SELECT id FROM blombooru_users WHERE username = $1")
-            .bind(&sub)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten();
-    if exists.is_none() {
-        return Err(unauthenticated());
+    let db_ver: Option<(i32,)> = sqlx::query_as(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(&sub)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    match db_ver {
+        Some((current,)) if i64::from(current) == ver => {}
+        _ => return Err(unauthenticated()),
     }
     if from_cookie && cookie_value(headers, "admin_mode").as_deref() != Some("true") {
         return Err(err(
@@ -137,6 +186,30 @@ pub(crate) async fn require_write_admin(
     Ok(sub)
 }
 
+/// Write-level gate: session JWT or `admin`/`write` API key. Content
+/// mutations (media/tags/albums/uploads/implications CRUD, AI-tagger
+/// predict/jobs/load) use this gate.
+pub(crate) async fn require_write_admin(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<String, Response> {
+    require_admin_inner(state, headers, query, false).await
+}
+
+/// Strict admin gate: session JWT (exactly as in the write gate) or an API
+/// key with permission `admin` only — `write` keys are rejected. Admin-only
+/// handlers (all `/api/admin/*`, API-key CRUD, settings, backup
+/// export/import, system update, credential changes, AI-tagger
+/// settings/custom-model/model-download, maintenance triggers) use this.
+pub(crate) async fn require_strict_admin(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<String, Response> {
+    require_admin_inner(state, headers, query, true).await
+}
+
 fn unauthenticated() -> Response {
     let mut r = err(StatusCode::UNAUTHORIZED, "Not authenticated");
     r.headers_mut()
@@ -145,6 +218,14 @@ fn unauthenticated() -> Response {
 }
 
 const CATEGORIES: &[&str] = &["general", "artist", "character", "copyright", "meta"];
+
+/// Reject tag tokens that could break out of HTML text/attribute
+/// contexts when rendered (defense in depth alongside output escaping).
+fn tag_token_is_valid(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '\'' | '&') || c.is_control())
+}
 
 /// Parse a tag string/list entries like `artist:foo bar` → (name, category hint).
 fn parse_tag_input(inputs: &[String]) -> Vec<(String, Option<String>)> {
@@ -242,6 +323,10 @@ pub(crate) fn sniff_type(path: &std::path::Path) -> (String, String) {
         Some(("image", "image/webp"))
     } else if &head[4..8] == b"ftyp" && matches!(&head[8..12], b"avif" | b"avis") {
         Some(("image", "image/avif"))
+    } else if &head[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+        || head.starts_with(&[0xFF, 0x0A])
+    {
+        Some(("image", "image/jxl"))
     } else if head[4..8] == *b"ftyp" {
         Some(("video", "video/mp4"))
     } else if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -260,6 +345,7 @@ pub(crate) fn sniff_type(path: &std::path::Path) -> (String, String) {
         "webp" => pair("image", "image/webp"),
         "bmp" => pair("image", "image/bmp"),
         "avif" => pair("image", "image/avif"),
+        "jxl" => pair("image", "image/jxl"),
         "mp4" | "m4v" => pair("video", "video/mp4"),
         "webm" => pair("video", "video/webm"),
         "mov" => pair("video", "video/quicktime"),
@@ -268,12 +354,177 @@ pub(crate) fn sniff_type(path: &std::path::Path) -> (String, String) {
     }
 }
 
+/// Raster bounds mirroring the wallpaper validation in
+/// `endpoints_admin.rs` (`MAX_WALLPAPER_DIMENSION`/`MAX_WALLPAPER_PIXELS`):
+/// oversized rasters are rejected from their headers before any decode.
+const MAX_IMAGE_DIMENSION: u32 = 16384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// Timeout for short ffprobe/ffmpeg probe + thumbnail operations. Long
+/// full-transcode jobs (`run_ffmpeg_transcode`) are deliberately exempt.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn image_dims_exceed(w: u32, h: u32) -> bool {
+    w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIMENSION
+        || h > MAX_IMAGE_DIMENSION
+        || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS
+}
+
+/// Run a short-lived command with a hard timeout (std has no timed wait):
+/// stdout/stderr are drained on threads while `try_wait` is polled, and the
+/// child is killed once the deadline passes. `None` on timeout or spawn
+/// failure. Only for probe/frame/thumbnail-scale commands.
+pub(crate) fn run_sync_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_thread = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = stdout_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    status.map(|s| std::process::Output {
+        status: s,
+        stdout,
+        stderr,
+    })
+}
+
+/// Thumbnail/dimension fallback for formats the `image` crate cannot
+/// decode (JPEG XL) via ffmpeg, mirroring the video thumbnail path.
+fn probe_image_ffmpeg(
+    path: &std::path::Path,
+    thumb_path: &std::path::Path,
+) -> (Option<i32>, Option<i32>, bool) {
+    let mut dims: (Option<i32>, Option<i32>) = (None, None);
+    let mut probe_cmd = std::process::Command::new("ffprobe");
+    probe_cmd
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(path);
+    if let Some(out) = run_sync_with_timeout(&mut probe_cmd, PROBE_TIMEOUT) {
+        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+            if let Some(stream) = v.get("streams").and_then(Value::as_array).and_then(|ss| {
+                ss.iter()
+                    .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+            }) {
+                let w_i = stream.get("width").and_then(Value::as_i64);
+                let h_i = stream.get("height").and_then(Value::as_i64);
+                dims = (
+                    w_i.map(|n| n.clamp(0, i32::MAX as i64) as i32),
+                    h_i.map(|n| n.clamp(0, i32::MAX as i64) as i32),
+                );
+                // Reject oversized rasters before ffmpeg decodes them.
+                let exceed = match (w_i, h_i) {
+                    (Some(w), Some(h)) => {
+                        w < 0
+                            || h < 0
+                            || w > MAX_IMAGE_DIMENSION as i64
+                            || h > MAX_IMAGE_DIMENSION as i64
+                            || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS
+                    }
+                    _ => false,
+                };
+                if exceed {
+                    return (dims.0, dims.1, false);
+                }
+            }
+        }
+    }
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:320:force_original_aspect_ratio=decrease",
+            "-c:v",
+            "libwebp",
+            "-quality",
+            "80",
+        ])
+        .arg(thumb_path);
+    let ok = run_sync_with_timeout(&mut cmd, PROBE_TIMEOUT)
+        .map(|o| o.status.success() && thumb_path.exists())
+        .unwrap_or(false);
+    (dims.0, dims.1, ok)
+}
+
 pub(crate) fn probe_image(
     path: &std::path::Path,
     thumb_path: &std::path::Path,
 ) -> (Option<i32>, Option<i32>, bool) {
-    let Ok(img) = image::open(path) else {
-        return (None, None, false);
+    // Dimension pre-check from headers only: no full decode (and no
+    // decompression-bomb allocation) for oversized rasters. Formats the
+    // `image` crate cannot even probe (e.g. JPEG XL) fall through to the
+    // ffmpeg path, which applies the same caps to ffprobe dimensions.
+    let dims = (|| -> Option<(u32, u32)> {
+        let reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        reader.into_dimensions().ok()
+    })();
+    let Some((w_px, h_px)) = dims else {
+        return probe_image_ffmpeg(path, thumb_path);
+    };
+    if image_dims_exceed(w_px, h_px) {
+        return (
+            Some(w_px.min(i32::MAX as u32) as i32),
+            Some(h_px.min(i32::MAX as u32) as i32),
+            false,
+        );
+    }
+    // Decode with an explicit allocation limit (the `image` default);
+    // the dimension/pixel caps above are the binding constraint.
+    let img = (|| -> Option<image::DynamicImage> {
+        let mut reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(512 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().ok()
+    })();
+    let Some(img) = img else {
+        return probe_image_ffmpeg(path, thumb_path);
     };
     let (w, h) = (Some(img.width() as i32), Some(img.height() as i32));
     let thumb = img.thumbnail(320, 320);
@@ -289,7 +540,8 @@ pub(crate) async fn probe_video(
     path: &std::path::Path,
     thumb_path: &std::path::Path,
 ) -> (Option<i32>, Option<i32>, Option<f64>, bool) {
-    let Ok(out) = tokio::process::Command::new("ffprobe")
+    let mut probe_cmd = tokio::process::Command::new("ffprobe");
+    probe_cmd
         .args([
             "-v",
             "quiet",
@@ -299,9 +551,11 @@ pub(crate) async fn probe_video(
             "-show_format",
         ])
         .arg(path)
-        .output()
-        .await
-    else {
+        .kill_on_drop(true);
+    let Ok(out) = tokio::time::timeout(PROBE_TIMEOUT, probe_cmd.output()).await else {
+        return (None, None, None, false);
+    };
+    let Ok(out) = out else {
         return (None, None, None, false);
     };
     let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
@@ -324,7 +578,8 @@ pub(crate) async fn probe_video(
         .and_then(|f| f.get("duration"))
         .and_then(Value::as_str)
         .and_then(|d| d.parse::<f64>().ok());
-    let thumb_ok = tokio::process::Command::new("ffmpeg")
+    let mut thumb_cmd = tokio::process::Command::new("ffmpeg");
+    thumb_cmd
         .args(["-y", "-v", "error", "-ss", "0", "-i"])
         .arg(path)
         .args([
@@ -340,10 +595,11 @@ pub(crate) async fn probe_video(
         .arg(thumb_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success() && thumb_path.exists())
-        .unwrap_or(false);
+        .kill_on_drop(true);
+    let thumb_ok = match tokio::time::timeout(PROBE_TIMEOUT, thumb_cmd.status()).await {
+        Ok(Ok(s)) => s.success() && thumb_path.exists(),
+        _ => false,
+    };
     (w, h, duration, thumb_ok)
 }
 
@@ -468,7 +724,10 @@ pub(crate) async fn process_and_insert(
     let rating = search::normalize_rating(rating_input)
         .unwrap_or("safe")
         .to_string();
-    let parsed_tags = parse_tag_input(&[tags_str.to_string()]);
+    let parsed_tags: Vec<(String, Option<String>)> = parse_tag_input(&[tags_str.to_string()])
+        .into_iter()
+        .filter(|(name, _)| tag_token_is_valid(name))
+        .collect();
 
     let mut tx = pool
         .begin()
@@ -946,8 +1205,17 @@ pub async fn delete_media(
         media.thumbnail_path.as_deref().unwrap_or(""),
     ] {
         if !rel.is_empty() {
-            let path = base_dir.join(rel.replace('\\', "/"));
-            let _ = tokio::fs::remove_file(path).await;
+            match media_helpers::contained_path(&base_dir, rel) {
+                Some(path) => {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                None => {
+                    tracing::warn!(
+                        "delete_media: skipping removal of path outside base_dir: {}",
+                        rel
+                    );
+                }
+            }
         }
     }
     let _ =

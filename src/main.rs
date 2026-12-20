@@ -71,19 +71,39 @@ async fn onboarding(State(state): State<Arc<AppState>>, Json(payload): Json<Valu
     onboarding_inner(&state, payload).await
 }
 
+/// Security headers on every response, set only when absent. No HSTS
+/// (request scheme is not reliably known behind proxies) and no CSP
+/// default-src (templates rely on inline scripts).
+async fn security_headers(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    const SECURITY_HEADERS: [(&str, &str); 5] = [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "same-origin"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("content-security-policy", "frame-ancestors 'self'"),
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=()",
+        ),
+    ];
+    for (name, value) in SECURITY_HEADERS {
+        let name = axum::http::HeaderName::from_static(name);
+        if !headers.contains_key(&name) {
+            if let Ok(v) = axum::http::HeaderValue::from_str(value) {
+                headers.insert(name, v);
+            }
+        }
+    }
+    res
+}
+
 /// Compatible subset of upstream onboarding: test DB connection, create
 /// schema + admin, persist settings, flip first_run.
 pub(crate) async fn onboarding_inner(state: &Arc<AppState>, payload: Value) -> Response {
-    {
-        let settings = state.settings.read().await;
-        if !settings.is_first_run() {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(json!({"detail": "Onboarding already completed"})),
-            )
-                .into_response();
-        }
-    }
     let username = payload
         .get("admin_username")
         .and_then(Value::as_str)
@@ -113,17 +133,26 @@ pub(crate) async fn onboarding_inner(state: &Arc<AppState>, payload: Value) -> R
             .into_response();
     }
 
-    let (db_cfg, redis_cfg) = {
-        let settings = state.settings.read().await;
-        let fallback = settings.database();
-        (
-            DbConfig::from_value_or(payload.get("database"), &fallback),
-            payload
-                .get("redis")
-                .cloned()
-                .unwrap_or_else(|| settings.redis_config()),
+    // Hold the settings write lock across the first-run check, admin
+    // creation, and settings save so concurrent onboarding attempts are
+    // serialized: a loser re-checks is_first_run only after the winner has
+    // persisted first_run=false, and is rejected.
+    let mut settings = state.settings.write().await;
+    if !settings.is_first_run() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Onboarding already completed"})),
         )
-    };
+            .into_response();
+    }
+    let fallback = settings.database();
+    let (db_cfg, redis_cfg) = (
+        DbConfig::from_value_or(payload.get("database"), &fallback),
+        payload
+            .get("redis")
+            .cloned()
+            .unwrap_or_else(|| settings.redis_config()),
+    );
 
     let pool = match db::connect(&db_cfg).await {
         Ok(p) => p,
@@ -149,18 +178,16 @@ pub(crate) async fn onboarding_inner(state: &Arc<AppState>, payload: Value) -> R
             .into_response();
     }
 
-    {
-        let mut settings = state.settings.write().await;
-        let mut patch = json!({
-            "database": db_cfg.to_json(),
-            "redis": redis_cfg,
-            "first_run": false,
-        });
-        if let Some(name) = app_name {
-            patch["app_name"] = Value::String(name);
-        }
-        settings.save_settings(patch);
+    let mut patch = json!({
+        "database": db_cfg.to_json(),
+        "redis": redis_cfg,
+        "first_run": false,
+    });
+    if let Some(name) = app_name {
+        patch["app_name"] = Value::String(name);
     }
+    settings.save_settings(patch);
+    drop(settings);
     *state.pool.write().await = Some(pool);
     Json(json!({"message_key": "notifications.admin.onboarding_completed"})).into_response()
 }
@@ -183,6 +210,28 @@ fn cookie_header(
         s.push_str("; Secure");
     }
     HeaderValue::from_str(&s).expect("cookie value is ascii")
+}
+
+/// Whether session cookies on this response should carry `Secure`: only
+/// when the (trusted) front proxy reports HTTPS. `X-Forwarded-Proto` is
+/// honoured only if trusted proxies are configured (same parsing the login
+/// rate limiter uses), so a direct client cannot spoof its way into — or
+/// out of — the flag. Used by login and mirrored by logout clearing.
+pub(crate) fn secure_cookie_flag(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    if state.login_limiter.trusted_proxies().is_empty() {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+        .unwrap_or(false)
 }
 
 /// POST /api/admin/login — upstream-compatible: returns bearer token and sets
@@ -230,6 +279,9 @@ async fn login(
         }
     };
     let Some(stored) = stored else {
+        // Unknown username: burn one full PBKDF2 verification against a
+        // fixed dummy hash so timing matches the wrong-password path.
+        auth::verify_password_dummy(&password);
         let remaining = state
             .login_limiter
             .record_failed_attempt_for_request(&headers, Some(peer));
@@ -252,14 +304,38 @@ async fn login(
     state
         .login_limiter
         .clear_failed_attempts_for_request(&headers, Some(peer));
+    // Transparent PBKDF2 upgrade: persist a v2 hash when the stored one is
+    // legacy. Best-effort — a failed upgrade never blocks a valid login.
+    if auth::password_hash_needs_upgrade(&stored) {
+        let upgraded = auth::hash_password(&password);
+        if let Err(e) =
+            sqlx::query("UPDATE blombooru_users SET password_hash = $1 WHERE username = $2")
+                .bind(&upgraded)
+                .bind(&username)
+                .execute(&pool)
+                .await
+        {
+            tracing::warn!(
+                "password hash upgrade on login failed for {}: {}",
+                username,
+                e
+            );
+        }
+    }
     let secret = state.settings.read().await.secret_key();
     let exp = auth::now_unix() + auth::ACCESS_TOKEN_EXPIRE_MINUTES * 60;
-    let token = auth::create_token(&username, &secret, exp);
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == "https")
-        .unwrap_or(false);
+    let token_version: i64 = sqlx::query_as::<_, (i32,)>(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(&username)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|(v,)| i64::from(v))
+    .unwrap_or(0);
+    let token = auth::create_token_with_version(&username, &secret, exp, token_version);
+    let secure = secure_cookie_flag(&state, &headers);
     let max_age = auth::ACCESS_TOKEN_EXPIRE_MINUTES * 60;
     let mut response = Json(json!({"access_token": token, "token_type": "bearer"})).into_response();
     let headers = response.headers_mut();
@@ -282,7 +358,7 @@ async fn update_admin_password(
     Query(params): Query<std::collections::HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let username = match crate::write::require_write_admin(&state, &headers, &params).await {
+    let username = match crate::write::require_strict_admin(&state, &headers, &params).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -324,12 +400,23 @@ async fn update_admin_password(
         }
     };
     let hash = auth::hash_password(&new_password);
-    match sqlx::query("UPDATE blombooru_users SET password_hash = $1 WHERE username = $2")
+    // Rotate the hash and bump token_version in one transaction: every
+    // session JWT issued before this change (including the caller's) stops
+    // validating at the gates, forcing a fresh login with the new password.
+    let result: Result<(), sqlx::Error> = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "UPDATE blombooru_users SET password_hash = $1, \
+             token_version = COALESCE(token_version, 0) + 1 WHERE username = $2",
+        )
         .bind(&hash)
         .bind(&username)
-        .execute(&pool)
-        .await
-    {
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+    .await;
+    match result {
         Ok(_) => {
             tracing::info!("password updated for user: {}", username);
             Json(json!({"message_key": "notifications.admin.password_updated"})).into_response()
@@ -346,12 +433,21 @@ async fn update_admin_password(
 }
 
 /// POST /api/admin/logout — clears session cookies (upstream-compatible).
-async fn logout() -> Response {
+/// The clearing cookies mirror the login `Secure` decision so the browser
+/// matches (and actually drops) the cookies it stored.
+async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let secure = secure_cookie_flag(&state, &headers);
     let mut response =
         Json(json!({"message_key": "notifications.admin.logged_out"})).into_response();
     let headers = response.headers_mut();
-    headers.append(SET_COOKIE, cookie_header("admin_token", "", 0, true, false));
-    headers.append(SET_COOKIE, cookie_header("admin_mode", "", 0, false, false));
+    headers.append(
+        SET_COOKIE,
+        cookie_header("admin_token", "", 0, true, secure),
+    );
+    headers.append(
+        SET_COOKIE,
+        cookie_header("admin_mode", "", 0, false, secure),
+    );
     response
 }
 
@@ -616,6 +712,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/media/{id}/file", get(api::media_file))
         .route("/api/media/{id}/thumbnail", get(api::media_thumbnail))
+        .route("/api/media/{id}/preview", get(api::media_preview))
         .route(
             "/api/media/{id}/children/reorder",
             axum::routing::put(endpoints_misc::media_children_reorder_put)
@@ -838,7 +935,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/wiki_pages/{name}",
-            get(endpoints_misc::danbooru_empty_stub),
+            get(endpoints_misc::danbooru_wiki_stub),
         )
         .route("/dmails.json", get(endpoints_misc::danbooru_empty_stub))
         .route(
@@ -1163,6 +1260,7 @@ async fn main() -> anyhow::Result<()> {
             get(interface_api::custom_background_file),
         )
         .fallback(pages::not_found_page)
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port());

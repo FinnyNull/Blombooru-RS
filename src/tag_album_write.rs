@@ -44,6 +44,14 @@ async fn admin(
     crate::write::require_write_admin(state, headers, params).await
 }
 
+async fn admin_strict(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<String, Response> {
+    crate::write::require_strict_admin(state, headers, params).await
+}
+
 fn tag_ids(payload: &Value) -> Vec<i32> {
     payload
         .get("tag_ids")
@@ -122,7 +130,7 @@ pub async fn admin_tag_get(
     Path(id): Path<i32>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -142,7 +150,7 @@ pub async fn admin_tag_put(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -361,7 +369,7 @@ pub async fn admin_tag_delete(
     Path(id): Path<i32>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -441,7 +449,7 @@ pub async fn admin_tag_merge(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -751,7 +759,7 @@ pub async fn admin_tags_bulk_category(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -790,7 +798,7 @@ pub async fn admin_tags_bulk_rating(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -823,7 +831,7 @@ pub async fn admin_bulk_create_tags(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -902,7 +910,7 @@ pub async fn admin_clear_tags(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -935,7 +943,7 @@ pub async fn admin_search_tags(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -980,7 +988,7 @@ pub async fn admin_check_alias(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1007,7 +1015,7 @@ pub async fn admin_cleanup_aliased_tags(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1096,7 +1104,7 @@ pub async fn admin_import_tags_csv(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(r) = admin(&state, &headers, &params).await {
+    if let Err(r) = admin_strict(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1358,7 +1366,7 @@ async fn simulate_handler(
     job_name: &'static str,
     simulate_aliases_job: bool,
 ) -> Response {
-    if let Err(r) = admin(state, headers, params).await {
+    if let Err(r) = admin_strict(state, headers, params).await {
         return r;
     }
     let pool = match pool(state).await {

@@ -476,7 +476,7 @@ Object.assign(AdminContent.prototype, {
                             title="${window.i18n.t('admin.tags_management.manage_tag')}">
                             ${window.Icons.tagMenu({ size: 14 })}
                         </button>
-                        <a href="/?q=${encodeURIComponent(tag.name)}" class="tag ${tag.category} tag-text overflow-hidden whitespace-nowrap text-ellipsis"${tagIdAttr} data-tag-rating="${tagRatingVal}">${tag.name}</a>
+                        <a href="/?q=${encodeURIComponent(tag.name)}" class="tag ${tag.category} tag-text overflow-hidden whitespace-nowrap text-ellipsis"${tagIdAttr} data-tag-rating="${tagRatingVal}">${escapeHtml(tag.name)}</a>
                     </div>
                     <div class="flex justify-between items-center gap-2 flex-1">
                         <span class="text-xs text-secondary">(${tag.post_count})</span>

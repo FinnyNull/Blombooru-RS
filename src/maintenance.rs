@@ -116,7 +116,7 @@ async fn admin(
     headers: &HeaderMap,
     params: &HashMap<String, String>,
 ) -> Result<String, Response> {
-    crate::write::require_write_admin(state, headers, params).await
+    crate::write::require_strict_admin(state, headers, params).await
 }
 
 pub(crate) fn background_wanted(params: &HashMap<String, String>) -> bool {
@@ -131,8 +131,9 @@ pub(crate) fn background_wanted(params: &HashMap<String, String>) -> bool {
 // ---------------------------------------------------------------------------
 
 pub(crate) const SUPPORTED_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "tif", "tiff", "heic", "heif", "mp4",
-    "m4v", "webm", "mov", "mkv", "avi", "mpg", "mpeg", "wmv", "flv", "ts", "m2ts", "3gp", "ogv",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "jxl", "tif", "tiff", "heic", "heif",
+    "mp4", "m4v", "webm", "mov", "mkv", "avi", "mpg", "mpeg", "wmv", "flv", "ts", "m2ts", "3gp",
+    "ogv",
 ];
 
 fn is_supported(path: &Path) -> bool {
@@ -656,7 +657,12 @@ pub(crate) fn transcode_target_ext(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("heic") | Some("heif") => ".webp",
-        Some(ext) if ["png", "jpg", "jpeg", "gif", "bmp", "avif", "tiff", "tif"].contains(&ext) => {
+        Some(ext)
+            if [
+                "png", "jpg", "jpeg", "gif", "bmp", "avif", "jxl", "tiff", "tif",
+            ]
+            .contains(&ext) =>
+        {
             ".webp"
         }
         _ => ".mp4",
@@ -664,12 +670,18 @@ pub(crate) fn transcode_target_ext(path: &Path) -> &'static str {
 }
 
 async fn probe_codecs(path: &Path) -> Option<(String, String, String, Vec<String>)> {
-    let out = tokio::process::Command::new("ffprobe")
+    // Short probe only: 30s cap with kill-on-drop. Full transcodes via
+    // `run_ffmpeg_transcode` deliberately remain untimed.
+    let mut probe_cmd = tokio::process::Command::new("ffprobe");
+    probe_cmd
         .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
         .arg(path)
-        .output()
-        .await
-        .ok()?;
+        .kill_on_drop(true);
+    let out =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), probe_cmd.output()).await {
+            Ok(Ok(o)) => o,
+            _ => return None,
+        };
     if !out.status.success() {
         return None;
     }
@@ -1106,18 +1118,21 @@ async fn require_login_user(
             .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         return Err(r);
     };
-    let Some(sub) = auth::decode_token(&token, &secret, auth::now_unix()) else {
+    let Some((sub, ver)) = auth::decode_token_with_version(&token, &secret, auth::now_unix())
+    else {
         return Err(err(StatusCode::UNAUTHORIZED, "Not authenticated"));
     };
-    let exists: Option<(i32,)> =
-        sqlx::query_as("SELECT id FROM blombooru_users WHERE username = $1")
-            .bind(&sub)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten();
-    if exists.is_none() {
-        return Err(err(StatusCode::UNAUTHORIZED, "Not authenticated"));
+    let db_ver: Option<(i32,)> = sqlx::query_as(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(&sub)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    match db_ver {
+        Some((current,)) if i64::from(current) == ver => {}
+        _ => return Err(err(StatusCode::UNAUTHORIZED, "Not authenticated")),
     }
     Ok(sub)
 }
@@ -1140,11 +1155,7 @@ pub async fn toggle_admin_mode(
             )
         }
     };
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == "https")
-        .unwrap_or(false);
+    let secure = crate::secure_cookie_flag(&state, &headers);
     let cookie = if enabled {
         let mut c = format!(
             "admin_mode=true; Max-Age={}; Path=/; SameSite=Lax",
@@ -1216,12 +1227,17 @@ pub async fn update_admin_username(
     // otherwise the next request would fail user lookup.
     let secret = state.settings.read().await.secret_key();
     let exp = auth::now_unix() + auth::ACCESS_TOKEN_EXPIRE_MINUTES * 60;
-    let token = auth::create_token(&new_username, &secret, exp);
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == "https")
-        .unwrap_or(false);
+    let ver: (i32,) = sqlx::query_as(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(&new_username)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or((0,));
+    let token = auth::create_token_with_version(&new_username, &secret, exp, i64::from(ver.0));
+    let secure = crate::secure_cookie_flag(&state, &headers);
     let mut cookie = format!(
         "admin_token={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax",
         token,

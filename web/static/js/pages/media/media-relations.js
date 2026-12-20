@@ -567,6 +567,27 @@ Object.assign(MediaViewer.prototype, {
             console.error('Error loading related items for related media section:', e);
         }
 
+        // No hierarchy/related items (e.g. untagged media): fall back to
+        // recent uploads so untagged files are still pickable here.
+        if (items.length === 0) {
+            try {
+                const res = await fetch('/api/search?limit=24&order=id_desc', {
+                    credentials: 'include'
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    (data.items || []).forEach(item => {
+                        if (item.id !== currentId && !addedIds.has(item.id)) {
+                            items.push(item);
+                            addedIds.add(item.id);
+                        }
+                    });
+                }
+            } catch (e) {
+                console.error('Error loading recent items for relation modal:', e);
+            }
+        }
+
         return items;
     },
 

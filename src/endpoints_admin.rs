@@ -36,15 +36,14 @@ fn err(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
 }
 
-/// Upstream `require_admin_mode`: identical to the write-admin gate used by
-/// the existing Rust handlers (cookie session + `admin_mode`, or an API key
-/// with `write`/`admin` permission).
+/// Strict admin gate: cookie session + `admin_mode`, or an API key with
+/// `admin` permission only (write keys are rejected — upstream parity).
 async fn admin(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
 ) -> Result<String, Response> {
-    crate::write::require_write_admin(state, headers, params).await
+    crate::write::require_strict_admin(state, headers, params).await
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -201,7 +200,7 @@ fn is_valid_background_filename(filename: &str) -> bool {
 
 /// Resolve a validated background filename inside `dir`, rejecting symlinks
 /// and traversal (upstream `get_background_file_path`).
-fn get_background_file_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+pub(crate) fn get_background_file_path(dir: &Path, filename: &str) -> Option<PathBuf> {
     if !is_valid_background_filename(filename) {
         return None;
     }
@@ -283,13 +282,47 @@ fn cleanup_orphaned_backgrounds(dir: &Path, keep: &[String], max_age_seconds: u6
     }
 }
 
+/// Top-level keys writable via PATCH /api/admin/settings: the upstream
+/// `SettingsUpdate` schema fields (backend/app/schemas.py), plus the
+/// Rust-port extensions the shipped frontend saves through this endpoint
+/// (`toolkit`, `wd_tagger`). Everything else — notably `first_run`,
+/// `database`, and `secret_key` — is stripped from PATCH input only.
+/// Loading settings.json still accepts every key (unknown keys survive
+/// forever), and internal callers (onboarding, env bootstrap, the
+/// near-duplicates PUT) persist via `save_settings` directly, unaffected.
+const SETTINGS_PATCH_ALLOWLIST: &[&str] = &[
+    "app_name",
+    "items_per_page",
+    "default_sort",
+    "default_order",
+    "popular_tags_mode",
+    "popular_tags_limit",
+    "theme",
+    "language",
+    "external_share_url",
+    "require_auth",
+    "redis",
+    "shared_tags",
+    "sidebar_filter_mode",
+    "sidebar_custom_buttons",
+    "media_type_tags",
+    "auto_apply_ai_tags",
+    "custom_background",
+    "similarity_weights",
+    "stripped_cache_max_mb",
+    "booru_proxy_url",
+    "blur_explicit_thumbnails",
+    // Rust-port additions saved by the shipped frontend via this endpoint:
+    "toolkit",
+    "wd_tagger",
+];
+
 /// Prepare a settings PATCH payload exactly like upstream `update_settings`:
-/// `***` unmasking for redis/shared_tags/wd_tagger.external (plus database
-/// as a defensive extra), `secret_key` removal, and custom_background
-/// sanitization + uploaded-file existence check. Keys present in the
-/// payload are the "set" keys (exclude-unset equivalent for raw JSON);
-/// unknown keys are passed through so `Settings::save_settings` merge
-/// semantics (unknown keys survive) are preserved.
+/// allowlist filtering (see `SETTINGS_PATCH_ALLOWLIST`), `***` unmasking for
+/// redis/shared_tags/wd_tagger.external (plus database as a defensive
+/// extra), `secret_key` removal, and custom_background sanitization +
+/// uploaded-file existence check. Keys present in the payload are the
+/// "set" keys (exclude-unset equivalent for raw JSON).
 fn prepare_settings_update(
     mut update: Value,
     stored: &StoredSecrets,
@@ -298,6 +331,14 @@ fn prepare_settings_update(
     let Some(obj) = update.as_object_mut() else {
         return Err("Settings update must be a JSON object".to_string());
     };
+    let disallowed: Vec<String> = obj
+        .keys()
+        .filter(|k| !SETTINGS_PATCH_ALLOWLIST.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for k in disallowed {
+        obj.remove(&k);
+    }
     let unmask = |section: &str, key: &str, stored_value: &str, obj: &mut Map<String, Value>| {
         if let Some(sec) = obj.get_mut(section).and_then(Value::as_object_mut) {
             if sec.get(key).and_then(Value::as_str) == Some("***") {
@@ -2048,7 +2089,8 @@ async fn github_get_text(
         let mut req = client
             .get(&url)
             .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "Blombooru/1.0");
         if with_token {
             if let Some(t) = &token {
                 req = req.header("Authorization", format!("Bearer {}", t));
@@ -2086,6 +2128,25 @@ pub async fn system_update_check(
         .trim()
         .trim_start_matches('v')
         .to_string();
+    // Local/source deployments have no upstream release channel to check;
+    // report the running version gracefully instead of calling GitHub.
+    if deployment != "ghcr" {
+        return Json(json!({
+            "current_version": format!("v{}", current_version),
+            "latest_version": format!("v{}", current_version),
+            "update_available": false,
+            "release_url": Value::Null,
+            "compare_url": Value::Null,
+            "releases": [],
+            "commits": [],
+            "notices": [],
+            "config_files_changed": false,
+            "changed_config_files": [],
+            "asset_urls": {},
+            "deployment_type": deployment,
+        }))
+        .into_response();
+    }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -2761,7 +2822,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_unmask_preserves_unknown_and_drops_secret() {
+    fn settings_unmask_allowlist_drops_unknown_database_and_secret() {
         let dir = temp_dir("settings-unmask");
         let update = json!({
             "secret_key": "attacker-controlled",
@@ -2774,11 +2835,12 @@ mod tests {
         });
         let out = prepare_settings_update(update, &stored(), &dir).unwrap();
         assert!(out.get("secret_key").is_none());
-        assert_eq!(out["custom_future_key"], json!({"x": 1}));
+        // Allowlist: unknown keys and `database` are stripped on PATCH.
+        assert!(out.get("custom_future_key").is_none());
+        assert!(out.get("database").is_none());
         assert_eq!(out["redis"]["password"], json!("redispw"));
         assert_eq!(out["shared_tags"]["password"], json!("sharedpw"));
         assert_eq!(out["wd_tagger"]["external"]["api_key"], json!("wdkey"));
-        assert_eq!(out["database"]["password"], json!("dbpw"));
         assert_eq!(out["items_per_page"], json!(32));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3205,9 +3267,10 @@ mod prop_tests {
             let dir = std::env::temp_dir().join("blombooru-admin-prop-no-bg");
             let out = prepare_settings_update(update, &stored, &dir).unwrap();
             assert!(out.get("secret_key").is_none());
-            assert_eq!(out["custom_future_key"], json!({"x": unknown}));
+            // Allowlist: unknown keys and `database` are stripped on PATCH.
+            assert!(out.get("custom_future_key").is_none());
+            assert!(out.get("database").is_none());
             assert_eq!(out["items_per_page"], json!(unknown));
-            assert_eq!(out["database"]["password"], json!(if mask_db { stored.database_password.clone() } else { format!("new-{}", new_pw) }));
             if mask_redis {
                 assert_eq!(out["redis"]["password"], json!(stored.redis_password.clone()));
             } else {

@@ -911,15 +911,18 @@ pub(crate) fn extract_prompt_tags(prompt: &str) -> Vec<String> {
                 continue;
             }
         }
-        if is_prose_segment(&unwrapped) {
+        // Explicitly quoted segments are tags, not prose — even when their
+        // words are stopwords (e.g. `"a, a"` normalizes to one tag).
+        let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
+        if !quoted && is_prose_segment(&unwrapped) {
             continue;
         }
         let mut cleaned_seg = unwrapped.trim_matches(|c| " ,;\"'".contains(c)).to_string();
         while cleaned_seg.ends_with('.') && !cleaned_seg.ends_with("..") {
             cleaned_seg.pop();
         }
-        // strip one leading conjunction/article
-        {
+        // strip one leading conjunction/article (never inside quoted tags)
+        if !quoted {
             let lower = cleaned_seg.to_lowercase();
             for conj in ["and ", "with ", "a ", "an ", "the "] {
                 if lower.starts_with(conj) {
@@ -2667,7 +2670,7 @@ mod tests {
                 );
                 prop_assert!(out.contains(&"café".to_string()), "{:?}", out);
                 prop_assert!(
-                    !out.iter().any(|t| t.contains("some_model") || t.contains("lora")),
+                    !out.iter().any(|t| t == "some_model" || t.starts_with("lora:")),
                     "directive leaked into {:?}",
                     out
                 );

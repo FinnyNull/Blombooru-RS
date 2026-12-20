@@ -47,12 +47,36 @@ pub async fn count_users(pool: &PgPool) -> anyhow::Result<i64> {
 
 pub async fn create_admin(pool: &PgPool, username: &str, password: &str) -> anyhow::Result<()> {
     let hash = crate::auth::hash_password(password);
+    // Serialize first-admin creation: hold a tx-scoped advisory lock and
+    // re-check that no users exist inside the transaction before inserting,
+    // so racing onboarding / env-bootstrap attempts cannot both succeed.
+    let mut tx = pool
+        .begin()
+        .await
+        .context("begin create-admin transaction")?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(4_727_272_727i64)
+        .execute(&mut *tx)
+        .await
+        .context("lock for create-admin")?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blombooru_users")
+        .fetch_one(&mut *tx)
+        .await
+        .context("count users in create-admin transaction")?;
+    if count != 0 {
+        return Err(anyhow::anyhow!(
+            "users already exist; refusing to create another initial admin"
+        ));
+    }
     sqlx::query("INSERT INTO blombooru_users (username, password_hash) VALUES ($1, $2)")
         .bind(username)
         .bind(hash)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("create admin user")?;
+    tx.commit()
+        .await
+        .context("commit create-admin transaction")?;
     Ok(())
 }
 
@@ -91,7 +115,14 @@ pub async fn init(settings: &mut Settings) -> Option<PgPool> {
         Ok(0) => {
             let user = std::env::var("BLOMBOORU_ADMIN_USERNAME").unwrap_or_default();
             let pass = std::env::var("BLOMBOORU_ADMIN_PASSWORD").unwrap_or_default();
-            if !user.is_empty() && !pass.is_empty() {
+            // CHANGE_ME* placeholder (compose default) means "not set":
+            // skip env bootstrap so the onboarding page flow is used.
+            if pass.starts_with("CHANGE_ME") {
+                tracing::warn!(
+                    "BLOMBOORU_ADMIN_PASSWORD is still the CHANGE_ME placeholder; \
+                     skipping env admin bootstrap — complete onboarding instead"
+                );
+            } else if !user.is_empty() && !pass.is_empty() {
                 match create_admin(&pool, &user, &pass).await {
                     Ok(()) => {
                         tracing::info!("created admin user '{}' from environment", user);

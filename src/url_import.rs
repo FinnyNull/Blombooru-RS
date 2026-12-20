@@ -220,6 +220,9 @@ pub(crate) fn build_client(
         let proxy =
             reqwest::Proxy::all(p.trim()).map_err(|_| fe(StatusCode::BAD_GATEWAY, K_CONNECTION))?;
         builder = builder.proxy(proxy);
+    } else {
+        // Never inherit HTTP(S)_PROXY from the environment implicitly.
+        builder = builder.no_proxy();
     }
     builder
         .build()
@@ -569,6 +572,9 @@ pub async fn url_import_proxy(
     if let Err(r) = admin(&state, &headers, &params).await {
         return r;
     }
+    if !params.contains_key("url") {
+        return err_response(&fe(StatusCode::UNPROCESSABLE_ENTITY, K_INVALID_URL));
+    }
     let Some(url_str) = params.get("url").filter(|s| !s.trim().is_empty()) else {
         return err_response(&fe(StatusCode::BAD_REQUEST, K_INVALID_URL));
     };
@@ -648,6 +654,46 @@ pub async fn url_import_proxy(
     response
 }
 
+/// Maximum streamed download size for `download_url_to_temp` (generous
+/// constant, not config): large media imports keep working while a rogue
+/// or lying origin cannot fill the temp disk unboundedly.
+const MAX_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Create a private download temp file (`create_new`, 0600 on unix, uuid
+/// suffix) retrying name collisions a few times.
+fn create_download_temp(suffix: &str) -> Result<(PathBuf, std::fs::File), FetchError> {
+    let conn_err = || {
+        fe(
+            StatusCode::BAD_GATEWAY,
+            "admin.media_management.url_import.error_connection",
+        )
+    };
+    let mut last = conn_err();
+    for _ in 0..3 {
+        let tmp = std::env::temp_dir().join(format!(
+            "blombooru-dl-{}-{}{}",
+            std::process::id(),
+            crate::uploads::new_session_id(),
+            suffix
+        ));
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            oo.mode(0o600);
+        }
+        match oo.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = conn_err();
+            }
+            Err(_) => return Err(conn_err()),
+        }
+    }
+    Err(last)
+}
+
 /// Download a URL to a temp file (used by update-from-source).
 /// Errors are already mapped FetchErrors (upstream UrlFetchError passthrough).
 pub(crate) async fn download_url_to_temp(
@@ -670,21 +716,29 @@ pub(crate) async fn download_url_to_temp(
     if status.as_u16() >= 400 {
         return Err(map_status(status));
     }
-    let tmp = std::env::temp_dir().join(format!(
-        "blombooru-dl-{}-{}{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_millis(),
-        suffix
-    ));
-    let mut out = std::fs::File::create(&tmp).map_err(|_| {
-        fe(
-            StatusCode::BAD_GATEWAY,
-            "admin.media_management.url_import.error_connection",
-        )
-    })?;
+    if resp
+        .content_length()
+        .map(|n| n > MAX_DOWNLOAD_BYTES)
+        .unwrap_or(false)
+    {
+        return Err(fe(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "admin.media_management.url_import.error_too_large:::Downloaded file exceeds the maximum size",
+        ));
+    }
+    let (tmp, mut out) = create_download_temp(suffix)?;
+    let mut written: u64 = 0;
     loop {
         match resp.chunk().await {
             Ok(Some(bytes)) => {
+                written = written.saturating_add(bytes.len() as u64);
+                if written > MAX_DOWNLOAD_BYTES {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(fe(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "admin.media_management.url_import.error_too_large:::Downloaded file exceeds the maximum size",
+                    ));
+                }
                 if out.write_all(&bytes).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(fe(StatusCode::BAD_GATEWAY, K_CONNECTION));
@@ -709,6 +763,8 @@ pub(crate) enum BooruError {
     NotFound,
     Auth,
     RateLimited,
+    /// Upstream booru API returned an HTTP error status (upstream: 502).
+    Api(String),
     Other(String),
 }
 
@@ -727,6 +783,13 @@ impl BooruError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "admin.media_management.booru_import.error_booru_api:::Rate limited",
             ),
+            BooruError::Api(msg) => {
+                tracing::debug!("booru api failed: {}", msg);
+                fe(
+                    StatusCode::BAD_GATEWAY,
+                    "admin.media_management.booru_import.error_booru_api:::API error",
+                )
+            }
             BooruError::Other(msg) => {
                 tracing::debug!("booru fetch failed: {}", msg);
                 fe(
@@ -982,6 +1045,11 @@ async fn booru_get_json(
     headers: &[(String, String)],
     max_retries: u32,
 ) -> Result<Value, BooruError> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| BooruError::Other(K_INVALID_URL.to_string()))?;
+    ssrf_validate(&parsed, false)
+        .await
+        .map_err(|e| BooruError::Other(e.detail))?;
     let mut attempt: u32 = 0;
     loop {
         let mut req = client.get(url);
@@ -1016,7 +1084,7 @@ async fn booru_get_json(
                             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                             continue;
                         }
-                        return Err(BooruError::Other(format!(
+                        return Err(BooruError::Api(format!(
                             "Failed to fetch from booru after {} attempts: HTTP {}",
                             attempt + 1,
                             status.as_u16()
@@ -1255,7 +1323,7 @@ async fn fetch_gelbooru(
                             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                             continue;
                         }
-                        return Err(BooruError::Other(format!("HTTP {}", status.as_u16())));
+                        return Err(BooruError::Api(format!("HTTP {}", status.as_u16())));
                     }
                 }
             }
@@ -1600,6 +1668,7 @@ async fn fetch_shimmie(
         if let Ok(login_client) = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .cookie_store(true)
+            .no_proxy()
             .build()
         {
             let body = format!(
@@ -1996,6 +2065,14 @@ pub(crate) async fn fetch_booru_post(
     let client = build_client(proxy_url, Duration::from_secs(5), Duration::from_secs(10))
         .map_err(|e| BooruError::Other(e.detail))?;
     let base = api_base_for(url);
+    // Validate the derived booru origin before any fetch against it
+    // (covers the direct gelbooru/shimmie client.get sites too, which
+    // share this base).
+    let base_url =
+        reqwest::Url::parse(&base).map_err(|_| BooruError::Other(K_INVALID_URL.to_string()))?;
+    ssrf_validate(&base_url, false)
+        .await
+        .map_err(|e| BooruError::Other(e.detail))?;
     match kind {
         BooruKind::Danbooru => fetch_danbooru(&client, &base, post_id, &creds, url).await,
         BooruKind::Gelbooru => fetch_gelbooru(&client, &base, post_id, &creds, url).await,

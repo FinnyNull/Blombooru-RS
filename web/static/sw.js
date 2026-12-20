@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blombooru-__APP_VERSION__';
+const CACHE_NAME = 'blombooru-v2-__APP_VERSION__-2';
 const IS_DEBUG = __DEBUG__;
 
 const STATIC_ASSETS = [
@@ -157,7 +157,25 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Cache-first for static assets with query-string ignoring and error response guard
+    // JavaScript and locales: network-first so app updates reach existing
+    // clients immediately (the ?v= cache buster is version-constant, and a
+    // cache-first hit here once served stale admin scripts indefinitely).
+    if (url.pathname.startsWith('/static/') && (url.pathname.endsWith('.js') || url.pathname.startsWith('/static/locales/'))) {
+        event.respondWith(
+            fetch(event.request).then((fetchResponse) => {
+                if (fetchResponse && fetchResponse.ok) {
+                    const responseClone = fetchResponse.clone();
+                    caches.open(CACHE_NAME).then((cache) => {
+                        cache.put(event.request, responseClone).catch(() => {});
+                    }).catch(() => {});
+                }
+                return fetchResponse;
+            }).catch(() => caches.match(event.request, { ignoreSearch: true }))
+        );
+        return;
+    }
+
+    // Cache-first for remaining static assets with query-string ignoring and error response guard
     if (url.pathname.startsWith('/static/')) {
         event.respondWith(
             caches.match(event.request, { ignoreSearch: true }).then((response) => {

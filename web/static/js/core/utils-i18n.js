@@ -146,8 +146,8 @@ class I18n {
         }
     }
 
-    async load(lang = null) {
-        if (this.loaded && (!lang || lang === this.currentLang)) {
+    async load(lang = null, force = false) {
+        if (this.loaded && !force && (!lang || lang === this.currentLang)) {
             return;
         }
 

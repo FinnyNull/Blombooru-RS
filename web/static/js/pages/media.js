@@ -462,7 +462,10 @@ class MediaViewer extends MediaViewerBase {
             container.appendChild(video);
         } else {
             const img = document.createElement('img');
-            img.src = `/api/media/${media.id}/file${media.hash ? '?v=' + media.hash : ''}`;
+            const previewEligible = /\.(png|jpe?g|avif|jxl|heic|heif)$/i.test(media.filename || '');
+            img.src = previewEligible
+                ? `/api/media/${media.id}/preview${media.hash ? '?v=' + media.hash : ''}`
+                : `/api/media/${media.id}/file${media.hash ? '?v=' + media.hash : ''}`;
             img.alt = media.filename;
             img.id = 'main-media-image';
             img.style.cursor = 'pointer';

@@ -174,9 +174,18 @@ fn parse_tiff_tags(tiff: &[u8]) -> HashMap<u16, String> {
     };
     let mut ifds = vec![ifd0];
     let mut idx = 0;
+    let mut visited: HashSet<usize> = HashSet::new();
     while idx < ifds.len() {
         let ifd_off = ifds[idx];
         idx += 1;
+        // Cap total IFDs visited and break offset cycles (crafted EXIF
+        // offsets can otherwise loop forever).
+        if !visited.insert(ifd_off) {
+            continue;
+        }
+        if visited.len() > 4 {
+            break;
+        }
         let Some(count) = u16_at(ifd_off, tiff).map(|v| v as usize) else {
             continue;
         };
@@ -1581,7 +1590,21 @@ async fn create_stripped_cache(base: &Path, media: &MediaRow, max_mb: i64) -> Op
             let animated: Option<bool> = std::fs::File::open(&src).ok().and_then(|f| {
                 let decoder =
                     image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).ok()?;
-                let frames: Vec<_> = decoder.into_frames().collect::<Result<_, _>>().ok()?;
+                // Cap frame count and cumulative pixels so a crafted GIF
+                // cannot force unbounded allocation; over-cap fails cache
+                // creation and the caller falls back to the original file.
+                let mut frames: Vec<image::Frame> = Vec::new();
+                let mut total_pixels: u64 = 0;
+                for next in decoder.into_frames() {
+                    let frame = next.ok()?;
+                    total_pixels = total_pixels.checked_add(
+                        (frame.buffer().width() as u64) * (frame.buffer().height() as u64),
+                    )?;
+                    if frames.len() >= 600 || total_pixels > 256_000_000 {
+                        return None;
+                    }
+                    frames.push(frame);
+                }
                 if frames.len() <= 1 {
                     return Some(false);
                 }
@@ -2114,6 +2137,9 @@ pub async fn media_batch_get(
     if let Err(r) = check_read_access(&state, &headers, &params).await {
         return r;
     }
+    if !params.contains_key("ids") {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "ids is required");
+    }
     let pool = match pool(&state).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2155,6 +2181,9 @@ pub async fn media_batch_post(
 ) -> Response {
     if let Err(r) = check_read_access(&state, &headers, &params).await {
         return r;
+    }
+    if payload.get("ids").is_none() {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "ids is required");
     }
     let pool = match pool(&state).await {
         Ok(p) => p,
@@ -3400,7 +3429,10 @@ pub async fn shared_file(
         return err(StatusCode::NOT_FOUND, "Shared media not found");
     };
     let base = state.settings.read().await.base_dir.clone();
-    let effective = base.join(effective_rel(&media));
+    let effective = match crate::media::contained_path(&base, &effective_rel(&media)) {
+        Some(p) => p,
+        None => return err(StatusCode::NOT_FOUND, "File not found"),
+    };
     if !effective.is_file() {
         return err(StatusCode::NOT_FOUND, "File not found");
     }
@@ -3452,7 +3484,10 @@ pub async fn shared_thumbnail(
         return err(StatusCode::NOT_FOUND, "Thumbnail not found");
     };
     let base = state.settings.read().await.base_dir.clone();
-    let p = base.join(rel_slashes(tp));
+    let p = match crate::media::contained_path(&base, tp) {
+        Some(p) => p,
+        None => return err(StatusCode::NOT_FOUND, "Thumbnail file not found"),
+    };
     if !p.is_file() {
         return err(StatusCode::NOT_FOUND, "Thumbnail file not found");
     }
@@ -3482,7 +3517,10 @@ pub async fn shared_metadata(
         return err(StatusCode::FORBIDDEN, "AI metadata not shared");
     }
     let base = state.settings.read().await.base_dir.clone();
-    let p = base.join(rel_slashes(&media.path));
+    let p = match crate::media::contained_path(&base, &media.path) {
+        Some(p) => p,
+        None => return err(StatusCode::NOT_FOUND, "Media file not found"),
+    };
     if !p.is_file() {
         return err(StatusCode::NOT_FOUND, "Media file not found");
     }

@@ -56,6 +56,26 @@ pub struct Settings {
     file: Value,
 }
 
+fn default_toolkit_settings() -> Value {
+    json!({
+        "features": {
+            "bigger-previews": {"enabled": true, "settings": {"size": "240"}},
+            "sharp-tiles": {"enabled": true, "settings": {"mode": "auto", "maxSize": "1024", "parallel": "2"}},
+            "infinite-scroll": {"enabled": true, "settings": {"distance": "800", "limit": "500", "pager": "hide"}},
+            "hide-child-posts": {"enabled": true, "settings": {}},
+            "child-count-badge": {"enabled": true, "settings": {}},
+            "post-meta": {"enabled": true, "settings": {"tags": "merge"}},
+            "booru-meta-only": {"enabled": true, "settings": {}},
+            "save-as-jpg": {"enabled": true, "settings": {"format": "jpeg", "quality": 92}},
+            "prefetch-neighbours": {"enabled": true, "settings": {}},
+            "collapse-memory": {"enabled": true, "settings": {}},
+            "sticky-sidebar": {"enabled": true, "settings": {}},
+            "copy-tools": {"enabled": true, "settings": {}}
+        },
+        "booru_meta_only": true
+    })
+}
+
 fn default_settings() -> Value {
     json!({
         "app_name": "Blombooru-RS",
@@ -85,6 +105,7 @@ fn default_settings() -> Value {
         },
         "similarity_weights": {"artist": 5.0, "character": 4.0, "general": 1.0, "copyright": 0.5, "meta": 0.05},
         "blur_explicit_thumbnails": false,
+        "toolkit": default_toolkit_settings(),
     })
 }
 
@@ -109,12 +130,13 @@ impl Settings {
         let mut settings = Settings { base_dir, file };
         // Upstream: persist a generated secret_key immediately so removing it
         // from the file can't silently rotate it (and invalidate sessions).
-        if settings
-            .file
-            .get("secret_key")
-            .and_then(Value::as_str)
-            .is_none()
-        {
+        // Empty/whitespace secret_key counts as missing (regenerate): tokens
+        // signed with an empty secret must not remain valid.
+        let secret_missing = match settings.file.get("secret_key").and_then(Value::as_str) {
+            Some(s) => s.trim().is_empty(),
+            None => true,
+        };
+        if secret_missing {
             let secret = crate::auth::generate_secret_key();
             if let Some(obj) = settings.file.as_object_mut() {
                 obj.insert("secret_key".into(), Value::String(secret));
@@ -145,7 +167,23 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n")
+        // settings.json holds secret_key + DB/redis passwords: create it
+        // owner-only (0600) on unix and tighten pre-existing loose files.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        use std::io::Write;
+        f.write_all((serde_json::to_string_pretty(value).unwrap() + "\n").as_bytes())
     }
 
     /// Merge a patch into the file settings and persist the merged result.
@@ -299,6 +337,71 @@ impl Settings {
             .map(str::to_string)
             .or_else(|| env_nonempty("APP_NAME"))
             .unwrap_or_else(|| "Blombooru-RS".into())
+    }
+
+    pub fn toolkit_config(&self) -> Value {
+        let mut cfg = default_toolkit_settings();
+        let Some(saved) = self.file.get("toolkit").and_then(Value::as_object) else {
+            return cfg;
+        };
+        if let Some(features) = saved.get("features").and_then(Value::as_object) {
+            for (id, sf) in features {
+                let Some(df) = cfg
+                    .get_mut("features")
+                    .and_then(|f| f.get_mut(id))
+                    .and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                if let Some(enabled) = sf.get("enabled").and_then(Value::as_bool) {
+                    df.insert("enabled".into(), json!(enabled));
+                }
+                if let (Some(ds), Some(ss)) = (
+                    df.get_mut("settings").and_then(Value::as_object_mut),
+                    sf.get("settings").and_then(Value::as_object),
+                ) {
+                    for (k, v) in ss {
+                        if ds.contains_key(k) && !v.is_null() {
+                            ds.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Be forgiving of the flat `{ "on": {...}, "s": { "feature.key": val } }`
+        // shape found in some early settings files.
+        if let Some(on) = saved.get("on").and_then(Value::as_object) {
+            for (id, v) in on {
+                if let (Some(df), Some(enabled)) = (
+                    cfg.get_mut("features")
+                        .and_then(|f| f.get_mut(id))
+                        .and_then(Value::as_object_mut),
+                    v.as_bool(),
+                ) {
+                    df.insert("enabled".into(), json!(enabled));
+                }
+            }
+        }
+        if let Some(s) = saved.get("s").and_then(Value::as_object) {
+            for (path, v) in s {
+                if let Some((id, key)) = path.split_once('.') {
+                    if let Some(ds) = cfg
+                        .get_mut("features")
+                        .and_then(|f| f.get_mut(id))
+                        .and_then(|f| f.get_mut("settings"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        if ds.contains_key(key) && !v.is_null() {
+                            ds.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(b) = saved.get("booru_meta_only").and_then(Value::as_bool) {
+            cfg["booru_meta_only"] = json!(b);
+        }
+        cfg
     }
 
     fn parse_bool(v: Option<&Value>) -> Option<bool> {

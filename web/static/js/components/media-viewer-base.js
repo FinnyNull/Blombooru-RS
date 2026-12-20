@@ -8,6 +8,15 @@ class MediaViewerBase {
         return document.getElementById(id);
     }
 
+    safeSourceHref(url) {
+        try {
+            const protocol = new URL(url).protocol;
+            return ['http:', 'https:', 'mailto:'].includes(protocol) ? url : '#';
+        } catch {
+            return '#';
+        }
+    }
+
     initFullscreenViewer() {
         this.fullscreenViewer = new FullscreenMediaViewer();
     }
@@ -109,7 +118,7 @@ class MediaViewerBase {
 
         if (isAdmin) {
             const sourceDisplayHtml = media.source
-                ? `<a href="${escapeAttr(media.source)}" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+                ? `<a href="${escapeAttr(this.safeSourceHref(media.source))}" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
                        class="text-primary hover:underline block truncate" title="${escapeHtml(media.source)}">
                         ${escapeHtml(media.source)}
                    </a>`
@@ -140,7 +149,7 @@ class MediaViewerBase {
                 <div class="info-row">
                     <span class="flex-shrink-0 mr-4">${window.i18n.t('media.info.source')}</span>
                     <strong class="truncate min-w-0 text-right flex-1">
-                        <a href="${escapeAttr(media.source)}" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+                        <a href="${escapeAttr(this.safeSourceHref(media.source))}" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
                            class="text-primary hover:underline block truncate" title="${escapeHtml(media.source)}">
                             ${escapeHtml(media.source)}
                         </a>
@@ -176,8 +185,8 @@ class MediaViewerBase {
                         ${tags.map(tag => {
                 const tagIdAttr = tag.id != null ? ` data-tag-id="${escapeHtml(String(tag.id))}"` : '';
                 return clickable
-                    ? `<a href="/?q=${encodeURIComponent(tag.name)}" class="tag ${category} tag-text"${tagIdAttr} data-tag-rating="${tag.rating || 'none'}">${tag.name}</a>`
-                    : `<span class="tag ${category} tag-text"${tagIdAttr} data-tag-rating="${tag.rating || 'none'}">${tag.name}</span>`;
+                    ? `<a href="/?q=${encodeURIComponent(tag.name)}" class="tag ${category} tag-text"${tagIdAttr} data-tag-rating="${tag.rating || 'none'}">${escapeHtml(tag.name)}</a>`
+                    : `<span class="tag ${category} tag-text"${tagIdAttr} data-tag-rating="${tag.rating || 'none'}">${escapeHtml(tag.name)}</span>`;
             }).join('')}
                     </div>
                 </div>

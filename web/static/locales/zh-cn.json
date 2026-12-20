@@ -1067,7 +1067,8 @@
         "bulk_delete": {
             "message": "您确定要删除这 {count} 个项目吗？此操作无法撤销。",
             "title": "删除 {count} 个项目",
-            "title_single": "删除项目"
+            "title_single": "删除项目",
+            "also_children": "同时删除子项"
         },
         "bulk_remove_from_album": {
             "message": "您确定要从该相册中移除这 {count} 个项目吗？",

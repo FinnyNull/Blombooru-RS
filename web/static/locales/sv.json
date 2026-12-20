@@ -1067,7 +1067,8 @@
         "bulk_delete": {
             "message": "Är du säker på att du vill radera {count} objekt? Denna åtgärd kan inte ångras.",
             "title": "Radera {count} objekt",
-            "title_single": "Radera objekt"
+            "title_single": "Radera objekt",
+            "also_children": "Radera även barnen"
         },
         "bulk_remove_from_album": {
             "message": "Är du säker på att du vill ta bort {count} objekt från detta album?",

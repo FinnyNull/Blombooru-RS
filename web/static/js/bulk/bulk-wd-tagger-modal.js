@@ -196,9 +196,10 @@ class BulkWDTaggerModal extends BulkTagModalBase {
 
         this.selectedItems = new Set(selectedItems);
         this.reset();
-        this.totalCount = this.selectedItems.size;
         this.isCancelled = false;
         this.abortController = new AbortController();
+        this.selectedItems = new Set(await this.expandSelectedWithChildren([...this.selectedItems]));
+        this.totalCount = this.selectedItems.size;
 
         // Keep bulk modal hidden while checking or downloading model
         this.modalElement.style.display = 'none';

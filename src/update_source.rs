@@ -373,16 +373,33 @@ pub async fn update_file_finalize(
         }
     };
     let target_path = original_dir.join(&target_filename);
-    if target_path
-        .canonicalize()
-        .ok()
-        .and_then(|c| c.parent().map(|p| p.to_path_buf()))
-        .map(|p| {
-            !p.starts_with(
-                std::fs::canonicalize(&original_dir).unwrap_or_else(|_| original_dir.clone()),
-            )
-        })
-        .unwrap_or(false)
+    // Lexical containment: the target must normalize to a single file
+    // directly inside the (canonical) original dir. The previous
+    // canonicalize-based check was vacuous for not-yet-existing targets.
+    let canon_original =
+        std::fs::canonicalize(&original_dir).unwrap_or_else(|_| original_dir.clone());
+    let mut lexical = PathBuf::new();
+    let mut lexical_ok = true;
+    for comp in Path::new(&target_filename).components() {
+        match comp {
+            std::path::Component::Normal(c) => lexical.push(c),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !lexical.pop() {
+                    lexical_ok = false;
+                    break;
+                }
+            }
+            _ => {
+                lexical_ok = false;
+                break;
+            }
+        }
+    }
+    let lexical_target = canon_original.join(&lexical);
+    if !lexical_ok
+        || lexical.file_name().is_none()
+        || lexical_target.parent() != Some(canon_original.as_path())
     {
         let _ = std::fs::remove_dir_all(&dir);
         return err(StatusCode::BAD_REQUEST, "Invalid target filename");

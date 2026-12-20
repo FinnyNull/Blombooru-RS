@@ -30,7 +30,11 @@ pub const ALL_PREFIXES: &[&str] = &[
 ];
 
 const REDIS_TTL_SECS: usize = 3600;
-const L1_TTL: Duration = Duration::from_secs(60);
+// Kept very short: the in-process layer cannot be invalidated by another
+// process sharing the same database (e.g. upstream Python deleting a post),
+// so cross-process changes must become visible almost immediately. Redis
+// (when connected) is the shared layer both apps invalidate coherently.
+const L1_TTL: Duration = Duration::from_secs(1);
 const L1_MAX_ENTRIES: usize = 1024;
 const L1_MAX_BYTES: usize = 64 * 1024 * 1024;
 

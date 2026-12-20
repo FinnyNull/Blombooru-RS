@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 macro_rules! bind_all {
     ($q:expr, $binds:expr) => {{
@@ -93,8 +93,20 @@ pub(crate) async fn check_read_access(
         }
     }
     if let Some(t) = token {
-        if auth::decode_token(&t, &secret, auth::now_unix()).is_some() {
-            return Ok(());
+        if let Some((sub, ver)) = auth::decode_token_with_version(&t, &secret, auth::now_unix()) {
+            if let Some(p) = &pool_opt {
+                let db_ver: Option<(i32,)> = sqlx::query_as(
+                    "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+                )
+                .bind(&sub)
+                .fetch_optional(p)
+                .await
+                .ok()
+                .flatten();
+                if matches!(db_ver, Some((current,)) if i64::from(current) == ver) {
+                    return Ok(());
+                }
+            }
         }
     }
     // API key (header or query)
@@ -591,9 +603,8 @@ pub async fn media_detail(
     crate::cache::response_from_bytes(bytes, "application/json")
 }
 
-fn resolve_rel(base: &std::path::Path, rel: &str) -> std::path::PathBuf {
-    let normalized = rel.replace('\\', "/");
-    base.join(normalized)
+fn resolve_rel(base: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    crate::media::contained_path(base, rel)
 }
 
 fn mime_for_path(path: &std::path::Path, fallback: &Option<String>) -> String {
@@ -606,6 +617,8 @@ fn mime_for_path(path: &std::path::Path, fallback: &Option<String>) -> String {
         "jpg" | "jpeg" => "image/jpeg".into(),
         "png" => "image/png".into(),
         "webp" => "image/webp".into(),
+        "avif" => "image/avif".into(),
+        "jxl" => "image/jxl".into(),
         "gif" => "image/gif".into(),
         "mp4" => "video/mp4".into(),
         "webm" => "video/webm".into(),
@@ -643,7 +656,10 @@ async fn serve_file_kind(
             let Some(t) = &media.thumbnail_path else {
                 return err(StatusCode::NOT_FOUND, "Thumbnail not found");
             };
-            let p = resolve_rel(&base, t);
+            let p = match resolve_rel(&base, t) {
+                Some(p) => p,
+                None => return err(StatusCode::NOT_FOUND, "Thumbnail file not found"),
+            };
             let mime = if p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -669,8 +685,8 @@ async fn serve_file_kind(
                 )
             } else {
                 let t = media.transcoded_path.clone().unwrap();
-                let tp = resolve_rel(&base, &t);
-                if tp.exists() {
+                // An escaping/missing transcoded path falls back to the original.
+                if let Some(tp) = resolve_rel(&base, &t).filter(|p| p.exists()) {
                     let m = mime_for_path(&tp, &media.mime_type);
                     (t, m, "Media file not found")
                 } else {
@@ -686,7 +702,10 @@ async fn serve_file_kind(
             }
         }
     };
-    let path = resolve_rel(&base, &rel);
+    let path = match resolve_rel(&base, &rel) {
+        Some(p) => p,
+        None => return err(StatusCode::NOT_FOUND, not_found_detail),
+    };
     if kind != "thumbnail" && !download {
         if !path.is_file() {
             return err(StatusCode::NOT_FOUND, not_found_detail);
@@ -707,10 +726,19 @@ async fn serve_file_kind(
         mime.parse()
             .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
     );
+    if kind == "thumbnail" {
+        if let Some(cc) =
+            cache_control_for(params.get("v").map(|s| s.as_str()), media.hash.as_deref())
+        {
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, cc.parse().unwrap());
+        }
+    }
     if download && kind != "thumbnail" {
         let disp = format!(
             "attachment; filename=\"{}\"",
-            media.filename.replace('"', "")
+            media.filename.replace(['"', '\\', '\r', '\n'], "")
         );
         if let Ok(v) = disp.parse() {
             response
@@ -737,6 +765,175 @@ pub async fn media_thumbnail(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     serve_file_kind(&state, &headers, &params, id, "thumbnail").await
+}
+
+/// Immutable caching is only safe when the URL is fingerprinted with the
+/// media's current content hash (`?v=<hash>`, as the frontend sends).
+fn cache_control_for(v: Option<&str>, hash: Option<&str>) -> Option<&'static str> {
+    match (v, hash) {
+        (Some(v), Some(h)) if !h.is_empty() && v == h => {
+            Some("public, max-age=31536000, immutable")
+        }
+        _ => None,
+    }
+}
+
+/// Media ids whose preview generation already failed this process
+/// lifetime; prevents re-running ffmpeg on every request for a
+/// permanently failing source.
+static PREVIEW_FAILURES: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+
+fn preview_is_failed(id: i32) -> bool {
+    PREVIEW_FAILURES
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|s| s.contains(&id))
+        .unwrap_or(false)
+}
+
+fn mark_preview_failed(id: i32) {
+    if let Ok(mut s) = PREVIEW_FAILURES
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+    {
+        s.insert(id);
+    }
+}
+
+/// Lazily generate a ≤2048px WebP preview (ffmpeg libwebp) so the media
+/// page does not have to download/decode the full-size original. Fail-open:
+/// any generation problem falls back to serving the original.
+async fn generate_preview(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    if tokio::fs::create_dir_all(parent).await.is_err() {
+        return false;
+    }
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = parent.join(format!(".preview-{unique}.tmp.webp"));
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command
+        .args(["-y", "-v", "error", "-i"])
+        .arg(src)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=w='min(2048,iw)':h='min(2048,ih)':force_original_aspect_ratio=decrease",
+            "-c:v",
+            "libwebp",
+            "-quality",
+            "82",
+        ])
+        .arg(&tmp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), command.status()).await;
+    match status {
+        Ok(Ok(s)) if s.success() && tmp.is_file() => tokio::fs::rename(&tmp, dst).await.is_ok(),
+        _ => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            false
+        }
+    }
+}
+
+/// GET /api/media/{id}/preview — mid-size WebP derivative for still images
+/// whose originals are slow to download/decode in the browser. Generated
+/// lazily into media/previews/ on first request; all other media (and any
+/// generation failure) fall back to the original file.
+pub async fn media_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = check_read_access(&state, &headers, &params).await {
+        return r;
+    }
+    let pool = match pool(&state).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(media) = fetch_media_by_id(&pool, id).await else {
+        return err(StatusCode::NOT_FOUND, "Media not found");
+    };
+    let base = state.settings.read().await.base_dir.clone();
+    let orig_path = match resolve_rel(&base, &media.path) {
+        Some(p) => p,
+        None => return err(StatusCode::NOT_FOUND, "Media file not found"),
+    };
+    let ext = std::path::Path::new(&media.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let eligible = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "avif" | "jxl" | "heic" | "heif"
+    );
+    let fallback = |orig_path: std::path::PathBuf, mime: String| {
+        let headers = headers.clone();
+        async move {
+            if !orig_path.is_file() {
+                return err(StatusCode::NOT_FOUND, "Media file not found");
+            }
+            crate::batch_share::serve_media_range(&orig_path, &mime, false, &headers).await
+        }
+    };
+    if !eligible {
+        let mime = media
+            .mime_type
+            .clone()
+            .unwrap_or_else(|| mime_for_path(&orig_path, &None));
+        return fallback(orig_path, mime).await;
+    }
+    let stem = std::path::Path::new(&media.filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let preview_path = base.join("media/previews").join(format!("{stem}.webp"));
+    if !preview_path.is_file()
+        && !preview_is_failed(id)
+        && !generate_preview(&orig_path, &preview_path).await
+    {
+        mark_preview_failed(id);
+    }
+    match tokio::fs::read(&preview_path).await {
+        Ok(bytes) => {
+            let mut response = Response::new(axum::body::Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                "image/webp"
+                    .parse()
+                    .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
+            );
+            if let Some(cc) =
+                cache_control_for(params.get("v").map(|s| s.as_str()), media.hash.as_deref())
+            {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, cc.parse().unwrap());
+            }
+            response
+        }
+        Err(_) => {
+            let mime = media
+                .mime_type
+                .clone()
+                .unwrap_or_else(|| mime_for_path(&orig_path, &None));
+            fallback(orig_path, mime).await
+        }
+    }
 }
 
 // ---------------- tags ----------------
@@ -2244,16 +2441,17 @@ async fn resolve_access_level(
         }
     }
     if let Some(t) = token {
-        if let Some(sub) = auth::decode_token(&t, &secret, auth::now_unix()) {
+        if let Some((sub, ver)) = auth::decode_token_with_version(&t, &secret, auth::now_unix()) {
             if let Some(pool) = state.pool.read().await.clone() {
-                let exists: Option<(i32,)> =
-                    sqlx::query_as("SELECT id FROM blombooru_users WHERE username = $1")
-                        .bind(&sub)
-                        .fetch_optional(&pool)
-                        .await
-                        .ok()
-                        .flatten();
-                if exists.is_some() {
+                let db_ver: Option<(i32,)> = sqlx::query_as(
+                    "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+                )
+                .bind(&sub)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten();
+                if matches!(db_ver, Some((current,)) if i64::from(current) == ver) {
                     return "admin".to_string();
                 }
             } else {
@@ -2302,7 +2500,7 @@ pub async fn admin_settings(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = crate::write::require_write_admin(&state, &headers, &params).await {
+    if let Err(r) = crate::write::require_strict_admin(&state, &headers, &params).await {
         return r;
     }
     let s = state.settings.read().await;
@@ -2327,6 +2525,7 @@ pub async fn admin_settings(
         }
         obj.remove("secret_key");
         obj.insert("custom_background".into(), s.custom_background());
+        obj.insert("toolkit".into(), s.toolkit_config());
     }
     Json(safe).into_response()
 }
@@ -2335,6 +2534,16 @@ pub async fn admin_settings(
 mod property_tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn cache_control_only_immutable_for_matching_fingerprint() {
+        let immutable = Some("public, max-age=31536000, immutable");
+        assert_eq!(cache_control_for(Some("abc"), Some("abc")), immutable);
+        assert_eq!(cache_control_for(Some("abc"), Some("xyz")), None);
+        assert_eq!(cache_control_for(None, Some("abc")), None);
+        assert_eq!(cache_control_for(Some(""), Some("")), None);
+        assert_eq!(cache_control_for(Some("abc"), None), None);
+    }
 
     fn like_pat() -> impl Strategy<Value = String> {
         prop::collection::vec(prop::char::any(), 0..64).prop_map(|c| c.into_iter().collect())

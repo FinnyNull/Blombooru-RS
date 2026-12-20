@@ -9,6 +9,7 @@ class AdminPanel {
         this.content = new AdminContent(this);
         this.account = new AdminAccount(this);
         this.keybindings = new AdminKeybindings(this);
+        this.toolkit = typeof AdminToolkit !== 'undefined' ? new AdminToolkit(this) : null;
 
         this.themeSelect = null;
         this.languageSelect = null;
@@ -23,6 +24,7 @@ class AdminPanel {
         this.setupEventListeners();
         this.setupUnsavedChangesTracking();
         const settingsPromise = this.system.loadSettings();
+        this.toolkit?.load();
         this.content.loadAITaggerSettings();
         this.content.loadAITaggerJobs();
         this.content.loadNearDuplicateSettings();
@@ -74,6 +76,7 @@ class AdminPanel {
                 .sort()
         });
         window.trackUnsavedForm('admin-near-duplicates', '#near-duplicates-settings-form', { deferBaseline: true });
+        window.trackUnsavedForm('admin-toolkit', '#toolkit-settings-form', { deferBaseline: true });
         window.trackUnsavedForm('admin-create-album', '#create-album-form', { deferBaseline: true });
         window.setUnsavedChanges('admin-password', () => Boolean(document.getElementById('new-admin-password')?.value));
         window.setUnsavedChanges('admin-username', () => Boolean(document.getElementById('new-admin-username')?.value.trim()));

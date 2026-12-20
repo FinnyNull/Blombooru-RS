@@ -6,6 +6,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}{{ app_name }}{% endblock %}</title>
+    <script>window.BLOMBOORU_TOOLKIT = {{ toolkit_settings | tojson | safe }};</script>
+    <script defer src="/static/js/toolkit.js?v={{ cache_buster }}"></script>
     {% set _robots_is_shared = is_shared_page if is_shared_page is defined else false %}
     {% set _robots_is_home_or_search = (request.url.path == '/') %}
     {% if _robots_is_shared %}

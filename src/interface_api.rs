@@ -50,6 +50,14 @@ async fn admin_auth(
     crate::write::require_write_admin(state, headers, params).await
 }
 
+async fn admin_strict_auth(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<String, Response> {
+    crate::write::require_strict_admin(state, headers, params).await
+}
+
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -65,6 +73,9 @@ pub async fn qualifier_autocomplete(
 ) -> Response {
     if let Err(r) = check_read_access(&state, &headers, &params).await {
         return r;
+    }
+    if !params.contains_key("qualifier") {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "qualifier is required");
     }
     let pool = match pool(&state).await {
         Ok(p) => p,
@@ -1154,9 +1165,14 @@ pub async fn media_related(
 pub(crate) fn parse_png_text_ordered(path: &std::path::Path) -> Vec<(String, String)> {
     use std::io::Read as _;
     let decompress_zlib = |data: &[u8]| -> Option<Vec<u8>> {
-        let mut decoder = flate2::read::ZlibDecoder::new(data);
+        let decoder = flate2::read::ZlibDecoder::new(data);
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out).ok().map(|_| out)
+        // Cap inflated size (1 MiB); oversized chunks are dropped,
+        // matching this parser's fail-open per-chunk behaviour.
+        match decoder.take(1_048_577).read_to_end(&mut out) {
+            Ok(_) if out.len() <= 1_048_576 => Some(out),
+            _ => None,
+        }
     };
     let mut out = Vec::new();
     let Ok(data) = std::fs::read(path) else {
@@ -1406,7 +1422,7 @@ pub async fn booru_config_list(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1447,7 +1463,7 @@ pub async fn booru_config_upsert(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1510,7 +1526,7 @@ pub async fn booru_config_delete(
     Path(domain): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1549,7 +1565,7 @@ pub async fn booru_test_proxy(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let proxy_url = payload
@@ -1562,22 +1578,40 @@ pub async fn booru_test_proxy(
         return Json(json!({"success": false, "error": "Proxy URL cannot be empty"}))
             .into_response();
     }
-    let out = tokio::process::Command::new("curl")
-        .args(["-s", "-m", "8", "-x", &proxy_url, "https://jsonip.com"])
-        .output()
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .proxy(match reqwest::Proxy::all(&proxy_url) {
+            Ok(p) => p,
+            Err(e) => {
+                return Json(json!({"success": false, "error": e.to_string()})).into_response()
+            }
+        })
+        .build();
+    let client = match client {
+        Ok(c) => c,
+        Err(e) => return Json(json!({"success": false, "error": e.to_string()})).into_response(),
+    };
+    let resp = client
+        .get("https://jsonip.com")
+        .header("User-Agent", "Blombooru/1.0 (proxy-test)")
+        .send()
         .await;
-    match out {
-        Ok(o) if o.status.success() => {
-            let ip = serde_json::from_slice::<Value>(&o.stdout)
-                .ok()
-                .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_string));
-            let msg = match &ip {
-                Some(ip) => format!("Connected successfully (IP: {})", ip),
-                None => "Connected successfully".to_string(),
-            };
-            Json(json!({"success": true, "origin_ip": ip, "message": msg})).into_response()
-        }
-        Ok(o) => Json(json!({"success": false, "error": String::from_utf8_lossy(&o.stderr).trim().to_string()})).into_response(),
+    match resp {
+        Ok(r) => match r.error_for_status() {
+            Ok(r) => {
+                let ip = r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_string));
+                let msg = match &ip {
+                    Some(ip) => format!("Connected successfully (IP: {})", ip),
+                    None => "Connected successfully".to_string(),
+                };
+                Json(json!({"success": true, "origin_ip": ip, "message": msg})).into_response()
+            }
+            Err(e) => Json(json!({"success": false, "error": e.to_string()})).into_response(),
+        },
         Err(e) => Json(json!({"success": false, "error": e.to_string()})).into_response(),
     }
 }
@@ -1624,13 +1658,13 @@ pub async fn tag_implications_list(
         ));
     }
     if let Some(search) = params.get("search").filter(|s| !s.trim().is_empty()) {
-        let term = format!("%{}%", search.trim().to_lowercase());
+        let term = format!("%{}%", escape_like(&search.trim().to_lowercase()));
         binds.push(Bind::Text(term.clone()));
         let p = binds.len();
         clauses.push(format!(
-            "(EXISTS (SELECT 1 FROM blombooru_implication_targets t JOIN blombooru_tags tg ON tg.id = t.tag_id WHERE t.implication_id = blombooru_tag_implications.id AND lower(tg.name) LIKE ${}) \
-              OR EXISTS (SELECT 1 FROM blombooru_implication_implied t JOIN blombooru_tags tg ON tg.id = t.tag_id WHERE t.implication_id = blombooru_tag_implications.id AND lower(tg.name) LIKE ${}) \
-              OR target_tag_patterns::text ILIKE ${})",
+            "(EXISTS (SELECT 1 FROM blombooru_implication_targets t JOIN blombooru_tags tg ON tg.id = t.tag_id WHERE t.implication_id = blombooru_tag_implications.id AND lower(tg.name) LIKE ${} ESCAPE '\\') \
+              OR EXISTS (SELECT 1 FROM blombooru_implication_implied t JOIN blombooru_tags tg ON tg.id = t.tag_id WHERE t.implication_id = blombooru_tag_implications.id AND lower(tg.name) LIKE ${} ESCAPE '\\') \
+              OR target_tag_patterns::text ILIKE ${} ESCAPE '\\')",
             p, p, p
         ));
     }
@@ -1739,7 +1773,7 @@ pub async fn admin_media_stats(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1769,7 +1803,7 @@ pub async fn admin_tag_stats(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1797,7 +1831,7 @@ pub async fn admin_stats(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -1984,7 +2018,7 @@ pub async fn admin_builtin_themes(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     Json(json!({"themes": pages::builtin_theme_dicts()})).into_response()
@@ -1995,7 +2029,7 @@ pub async fn admin_custom_themes(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let (current, meta) = {
@@ -2048,10 +2082,10 @@ pub async fn admin_translations(
     if let Err(r) = check_read_access(&state, &headers, &params).await {
         return r;
     }
-    let lang = params
-        .get("lang")
-        .cloned()
-        .unwrap_or_else(|| state.settings.blocking_read().current_language());
+    let lang = match params.get("lang") {
+        Some(l) => l.clone(),
+        None => state.settings.read().await.current_language(),
+    };
     let web_dir = state.web_dir.clone();
     Json(pages::translations_for(&web_dir, &lang)).into_response()
 }
@@ -2190,7 +2224,7 @@ pub async fn admin_keybindings_get(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let saved = state.settings.read().await.keybindings();
@@ -2209,7 +2243,7 @@ pub async fn admin_keybindings_put(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let updates = payload
@@ -2302,7 +2336,7 @@ pub async fn admin_keybindings_reset(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let mut saved = state
@@ -2336,7 +2370,7 @@ pub async fn admin_api_keys_list(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -2381,7 +2415,7 @@ pub async fn admin_api_keys_create(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let username = match admin_auth(&state, &headers, &params).await {
+    let username = match admin_strict_auth(&state, &headers, &params).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -2455,7 +2489,7 @@ pub async fn admin_api_keys_patch(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -2533,7 +2567,7 @@ pub async fn admin_api_keys_delete(
     Path(id): Path<i32>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -2621,7 +2655,7 @@ pub async fn maintenance_status_all(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let mut jobs = maintenance_jobs();
@@ -2640,7 +2674,7 @@ pub async fn maintenance_status_one(
     Path(job): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     if let Some(v) = crate::maintenance::job_status(&job) {
@@ -2665,7 +2699,7 @@ pub async fn near_duplicates_get(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -2870,7 +2904,7 @@ pub async fn ai_tagger_settings_get(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let current = state.settings.read().await.wd_tagger_settings();
@@ -2883,7 +2917,7 @@ pub async fn ai_tagger_settings_update(
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let (ctx, mut current) = ai_ctx(&state).await;
@@ -3133,26 +3167,33 @@ pub async fn custom_background_file(
         return err(StatusCode::NOT_FOUND, "Custom background not enabled");
     }
     if let Some(uploaded) = bg.get("uploaded_filename").and_then(Value::as_str) {
-        let fname = std::path::Path::new(uploaded)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path = backgrounds_dir.join(&fname);
-        if path.exists() {
-            return serve_bytes(&path, &fname);
+        match crate::endpoints_admin::get_background_file_path(&backgrounds_dir, uploaded) {
+            Some(path) => {
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return serve_bytes(&path, &fname);
+            }
+            None => return err(StatusCode::NOT_FOUND, "Custom background file not found"),
         }
-        return err(StatusCode::NOT_FOUND, "Custom background file not found");
     }
     if let Some(mid) = bg.get("media_id").and_then(Value::as_i64) {
         if mid > 0 {
             if let Some(pool) = state.pool.read().await.clone() {
                 if let Some(m) = fetch_media_by_id(&pool, mid as i32).await {
-                    let p = base_dir.join(m.path.replace('\\', "/"));
-                    let fname = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    return serve_bytes(&p, &fname);
+                    match crate::media::contained_path(&base_dir, &m.path) {
+                        Some(p) => {
+                            let fname = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            return serve_bytes(&p, &fname);
+                        }
+                        None => {
+                            return err(StatusCode::NOT_FOUND, "Custom background file not found")
+                        }
+                    }
                 }
             }
         }
@@ -3196,7 +3237,7 @@ pub async fn cache_stats(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let dir = state.settings.read().await.stripped_cache_dir();
@@ -3219,7 +3260,7 @@ pub async fn clear_cache(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let pool = match pool(&state).await {
@@ -3639,7 +3680,7 @@ pub async fn ai_tagger_test(
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let (ctx, wd) = ai_ctx(&state).await;
@@ -4346,7 +4387,7 @@ pub async fn ai_tagger_external_test_connection(
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let wd = state.settings.read().await.wd_tagger_settings();
@@ -4424,7 +4465,7 @@ pub async fn ai_tagger_model_delete(
     Path(model_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
@@ -4574,7 +4615,7 @@ pub async fn ai_tagger_download(
     Path(model_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let (ctx, wd) = ai_ctx(&state).await;
@@ -4647,7 +4688,7 @@ pub async fn ai_tagger_download_cancel(
     Path(model_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let wd = state.settings.read().await.wd_tagger_settings();
@@ -4679,7 +4720,7 @@ pub async fn ai_tagger_cancel_downloads(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let wd = state.settings.read().await.wd_tagger_settings();
@@ -4707,7 +4748,7 @@ pub async fn ai_tagger_custom_model_upload(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(r) = admin_auth(&state, &headers, &params).await {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
         return r;
     }
     let (ctx, wd) = ai_ctx(&state).await;

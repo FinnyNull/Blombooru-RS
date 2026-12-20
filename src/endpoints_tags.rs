@@ -1114,6 +1114,12 @@ pub(crate) async fn create_tag(
     if name.is_empty() {
         return err(StatusCode::UNPROCESSABLE_ENTITY, "name is required");
     }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '\'' | '&') || c.is_control())
+    {
+        return err(StatusCode::BAD_REQUEST, "Invalid tag name");
+    }
     let category = payload
         .get("category")
         .and_then(Value::as_str)

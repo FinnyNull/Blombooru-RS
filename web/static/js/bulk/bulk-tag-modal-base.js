@@ -362,6 +362,59 @@ class BulkTagModalBase {
         });
     }
 
+    // Bulk editors include the children of any selected parent so a parent
+    // tile's whole set is reviewable/editable together. Fail-open: any error
+    // keeps the original selection. Admin prefill flows pass explicit item
+    // sets and are left untouched.
+    async expandSelectedWithChildren(ids) {
+        if (this.options.prefillTags || this.options.removeTags || this.options.prefillRatings) {
+            return ids;
+        }
+        const unique = [...new Set(ids || [])];
+        if (!unique.length) return unique;
+        try {
+            const parents = [];
+            for (let i = 0; i < unique.length; i += 50) {
+                const chunk = unique.slice(i, i + 50);
+                const res = await this.fetchWithAbort('/api/media/batch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: chunk })
+                });
+                if (!res.ok) return unique;
+                const data = await res.json();
+                for (const item of (data.items || [])) {
+                    if (item.has_children) parents.push(item.id);
+                }
+            }
+            if (!parents.length) return unique;
+
+            const childrenByParent = new Map();
+            for (const pid of parents) {
+                const res = await this.fetchWithAbort(`/api/media/${pid}`);
+                if (!res.ok) continue;
+                const detail = await res.json();
+                const hier = Array.isArray(detail.hierarchy) ? detail.hierarchy : [];
+                childrenByParent.set(pid, hier
+                    .filter(h => h && h.id !== pid && h.parent_id === pid)
+                    .map(h => h.id));
+            }
+
+            const expanded = [];
+            const seen = new Set();
+            for (const id of unique) {
+                if (!seen.has(id)) { seen.add(id); expanded.push(id); }
+                for (const cid of (childrenByParent.get(id) || [])) {
+                    if (!seen.has(cid)) { seen.add(cid); expanded.push(cid); }
+                }
+            }
+            return expanded;
+        } catch (e) {
+            if (e.name === 'AbortError') throw e;
+            return unique;
+        }
+    }
+
     async fetchMediaInChunks(mediaIds, options = {}) {
         const {
             chunkSize = 50,
@@ -780,7 +833,15 @@ class BulkTagModalBase {
         document.body.style.overflow = 'hidden';
         document.documentElement.style.overflow = 'hidden';
 
-        this.onShow();
+        this.expandSelectedWithChildren([...this.selectedItems])
+            .then(expanded => {
+                if (this.isCancelled || !this.isVisible) return;
+                this.selectedItems = new Set(expanded);
+                return this.onShow();
+            })
+            .catch(() => {
+                if (!this.isCancelled && this.isVisible) return this.onShow();
+            });
 
         return this;
     }

@@ -33,7 +33,10 @@ pub const MODEL_FILENAME: &str = "model.onnx";
 pub const LABEL_FILENAME: &str = "selected_tags.csv";
 
 pub const AVAILABLE_MODELS: &[(&str, &str)] = &[
-    ("pixai-tagger-v1.0", "noaione/pixai-tagger-v1.0-onnx"),
+    (
+        "pixai-tagger-v1.0",
+        "Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8",
+    ),
     (
         "wd-eva02-large-tagger-v3",
         "SmilingWolf/wd-eva02-large-tagger-v3",
@@ -47,11 +50,22 @@ pub const AVAILABLE_MODELS: &[(&str, &str)] = &[
     ("wd-vit-tagger-v3", "SmilingWolf/wd-vit-tagger-v3"),
 ];
 
-const LEGACY_MODEL_VARIANTS: &[(&str, &[&str])] =
-    &[("pixai-tagger-v1.0", &["A1yCE/pixai-tagger-v1.0-onnx-fp16"])];
+const LEGACY_MODEL_VARIANTS: &[(&str, &[&str])] = &[(
+    "pixai-tagger-v1.0",
+    &[
+        "noaione/pixai-tagger-v1.0-onnx",
+        "A1yCE/pixai-tagger-v1.0-onnx-fp16",
+    ],
+)];
 
 fn repo_spec(repo_id: &str) -> Option<(&'static [&'static str], &'static str, &'static str, u64)> {
     match repo_id {
+        "Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8" => Some((
+            &["model_fp16.onnx", "selected_tags.csv"],
+            "model_fp16.onnx",
+            "selected_tags.csv",
+            992_916_002,
+        )),
         "noaione/pixai-tagger-v1.0-onnx" => Some((
             &["model.onnx", "model.onnx.data", "tags.json"],
             "model.onnx",
@@ -124,7 +138,7 @@ fn download_size_bytes(model: &str, repo_id: &str) -> u64 {
         "wd-swinv2-tagger-v3" => 445.3,
         "wd-eva02-large-tagger-v3" => 850.3,
         "wd-vit-large-tagger-v3" => 1200.3,
-        "pixai-tagger-v1.0" => 1980.0,
+        "pixai-tagger-v1.0" => 946.8,
         _ => 500.0,
     };
     (mb * 1024.0 * 1024.0) as u64
@@ -308,7 +322,9 @@ pub fn builtin_default_config(model: &str) -> Option<ModelInferenceConfig> {
             resize_mode: "pad_black".into(),
             interpolation: "bilinear".into(),
             normalization: "minus_one_to_one".into(),
-            output_activation: "sigmoid".into(),
+            // Mexes FP16 bakes sigmoid in; legacy FP32 emits logits. "auto"
+            // resolves per output range for whichever repo is active.
+            output_activation: "auto".into(),
             ..ModelInferenceConfig::default()
         });
     }
@@ -1926,6 +1942,19 @@ fn idle_timeout_secs(env_val: Option<&str>) -> u64 {
     }
 }
 
+/// Return freed heap pages to the OS after a large session is dropped.
+/// Glibc malloc otherwise retains freed arenas, so RSS stays at the
+/// session peak long after unload.
+fn trim_malloc() {
+    #[cfg(all(unix, target_os = "linux"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 fn idle_timeout() -> u64 {
     idle_timeout_secs(
         std::env::var("BLOMBOORU_WD_TAGGER_IDLE_TIMEOUT")
@@ -1993,13 +2022,17 @@ impl TaggerService {
                 continue;
             };
             let taken = inner.loaded.lock().ok().and_then(|mut g| g.take());
-            if taken.is_some() {
+            let was_loaded = taken.is_some();
+            if was_loaded {
                 tracing::info!(
                     "AI tagger idle for {}s; unloading model to free RAM/VRAM",
                     timeout
                 );
             }
             drop(taken);
+            if was_loaded {
+                trim_malloc();
+            }
         });
         TaggerService { inner }
     }
@@ -2041,6 +2074,9 @@ impl TaggerService {
         // Session/arena teardown happens outside the lock.
         let was_loaded = taken.is_some();
         drop(taken);
+        if was_loaded {
+            trim_malloc();
+        }
         was_loaded
     }
 
@@ -2883,11 +2919,10 @@ fn mean_abs_diff(a: &[f32], b: &[f32]) -> f64 {
 }
 
 fn probe_duration(path: &Path) -> Option<f64> {
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-i"])
-        .arg(path)
-        .output()
-        .ok()?;
+    // Short probe: hard 30s cap (sync helper kills the child on timeout).
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-i"]).arg(path);
+    let out = crate::write::run_sync_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
     let text = String::from_utf8_lossy(&out.stderr);
     let idx = text.find("Duration:")?;
     let rest = &text[idx + "Duration:".len()..];
@@ -2911,34 +2946,34 @@ fn probe_duration(path: &Path) -> Option<f64> {
 }
 
 fn extract_video_frame(path: &Path, t: f64) -> Option<image::DynamicImage> {
-    let out = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-ss",
-        ])
-        .arg(format!("{:.3}", t.max(0.0)))
-        .arg("-i")
-        .arg(path)
-        .args([
-            "-map",
-            "0:V:0",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=w='min(768,iw)':h='min(768,ih)':force_original_aspect_ratio=decrease",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "png",
-            "pipe:1",
-        ])
-        .output()
-        .ok()?;
+    // Single-frame extraction: hard 30s cap (sync helper kills on timeout).
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-ss",
+    ])
+    .arg(format!("{:.3}", t.max(0.0)))
+    .arg("-i")
+    .arg(path)
+    .args([
+        "-map",
+        "0:V:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=w='min(768,iw)':h='min(768,ih)':force_original_aspect_ratio=decrease",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "png",
+        "pipe:1",
+    ]);
+    let out = crate::write::run_sync_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }

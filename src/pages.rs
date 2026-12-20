@@ -2,7 +2,7 @@
 //! (web/templates/) with upstream static assets (web/static/).
 //! Mirrors upstream `backend/app/main.py` page routes + template globals.
 
-use crate::api::{fetch_media_by_id, media_to_json};
+use crate::api::{check_read_access, fetch_media_by_id, media_to_json};
 use crate::auth;
 use crate::AppState;
 use axum::extract::{Path, Query, State};
@@ -356,7 +356,22 @@ async fn compute_is_admin(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         });
     let Some(token) = token else { return false };
     let secret = state.settings.read().await.secret_key();
-    auth::decode_token(&token, &secret, auth::now_unix()).is_some()
+    let Some((sub, ver)) = auth::decode_token_with_version(&token, &secret, auth::now_unix())
+    else {
+        return false;
+    };
+    let Some(pool) = state.pool.read().await.clone() else {
+        return false;
+    };
+    let db_ver: Option<(i32,)> = sqlx::query_as(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(&sub)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    matches!(db_ver, Some((current,)) if i64::from(current) == ver)
 }
 
 struct PageEnvValues {
@@ -366,6 +381,7 @@ struct PageEnvValues {
     require_auth: bool,
     blur: bool,
     backgrounds_dir: PathBuf,
+    toolkit: Value,
 }
 
 async fn load_page_env_values(
@@ -381,6 +397,7 @@ async fn load_page_env_values(
         require_auth: s.require_auth(),
         blur: s.blur_explicit_thumbnails(),
         backgrounds_dir: s.custom_backgrounds_dir(),
+        toolkit: s.toolkit_config(),
     }
 }
 
@@ -511,7 +528,7 @@ async fn render_inner(
         None
     } else {
         let material = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             status.as_u16(),
             template,
             host,
@@ -525,7 +542,8 @@ async fn render_inner(
             is_admin,
             cache_buster(),
             values.backgrounds_dir.display(),
-            APP_VERSION
+            APP_VERSION,
+            values.toolkit
         );
         Some(crate::cache::cache_key("page", &material))
     };
@@ -585,6 +603,7 @@ async fn render_inner(
             .unwrap_or("localhost");
         let base_url = format!("{}://{}/", proto, host);
         if let Some(obj) = context.as_object_mut() {
+            obj.insert("toolkit_settings".into(), values.toolkit.clone());
             obj.insert(
                 "request".into(),
                 json!({"url": {"path": path}, "base_url": base_url}),
@@ -642,12 +661,16 @@ pub async fn index_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         (s.is_first_run(), s.app_name())
     };
     if first_run {
-        let settings_val = state.settings.read().await.merged();
+        // The onboarding template only interpolates uppercase settings.*
+        // keys (APP_NAME, DB_HOST, ...) that full merged settings never
+        // provide, so those fields render empty today. Pass an empty
+        // object rather than the full merged settings, which carry the
+        // DB/redis passwords and secret_key.
         return render(
             &state,
             &headers,
             "onboarding.html",
-            json!({"app_name": app_name, "settings": settings_val}),
+            json!({"app_name": app_name, "settings": Value::Object(serde_json::Map::new())}),
             StatusCode::OK,
         )
         .await;
@@ -747,6 +770,19 @@ async fn media_page_inner(
     id: i32,
     album_id: Option<i32>,
 ) -> Response {
+    // This page embeds media data (media_to_json), so when require_auth
+    // is on, unauthenticated visitors are sent to login — same gating
+    // the media APIs apply via check_read_access.
+    if check_read_access(&state, &headers, &HashMap::new())
+        .await
+        .is_err()
+    {
+        let login_url = match album_id {
+            Some(aid) => format!("/login?return=%2Falbum%2F{}%2Fmedia%2F{}", aid, id),
+            None => format!("/login?return=%2Fmedia%2F{}", id),
+        };
+        return axum::response::Redirect::to(&login_url).into_response();
+    }
     if !media_exists(&state, id).await {
         return not_found_page(State(state), headers).await;
     }

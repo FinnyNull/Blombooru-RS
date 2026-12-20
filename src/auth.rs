@@ -1,9 +1,11 @@
 //! Legacy-compatible auth primitives (upstream `backend/app/auth.py`).
 //!
-//! - Passwords: PBKDF2-HMAC-SHA256, 100_000 iterations, stored as
-//!   `<salt_hex>$<hash_hex>` where the salt passed to PBKDF2 is the UTF-8 bytes
-//!   of the 64-char hex salt string (not the raw random bytes).
-//! - Sessions: HS256 JWTs, payload `{"sub": username, "exp": unix}`.
+//! - Passwords: PBKDF2-HMAC-SHA256. New hashes use
+//!   `v2$600000$<salt_hex>$<hash_hex>`; legacy `<salt_hex>$<hash_hex>`
+//!   (100_000 iterations) still verifies. The salt passed to PBKDF2 is the
+//!   UTF-8 bytes of the 64-char hex salt string (not the raw random bytes).
+//! - Sessions: HS256 JWTs, payload `{"sub": username, "exp": unix,
+//!   "ver": token_version}`. Tokens without `ver` (legacy) decode as ver 0.
 //! - API keys: stored as `sha256("blom_…")` hex.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -12,8 +14,19 @@ use pbkdf2::pbkdf2;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// Legacy PBKDF2 iteration count (upstream format, still accepted on verify).
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
+/// Iteration count for new `v2$…` password hashes.
+pub const PBKDF2_V2_ITERATIONS: u32 = 600_000;
+/// Upper bound accepted for a stored v2 iteration count (defence against a
+/// corrupted/hostile stored hash pinning the login path for minutes).
+const PBKDF2_V2_MAX_ITERATIONS: u32 = 2_000_000;
 pub const ACCESS_TOKEN_EXPIRE_MINUTES: i64 = 43_200; // 30 days
+
+/// Fixed dummy stored hash (salt = 64 `'0'` chars, password is the literal
+/// `dummy-password-for-timing-equalization`, 600k iterations) used to spend
+/// equivalent PBKDF2 time on the unknown-username login path.
+const DUMMY_PASSWORD_HASH: &str = "v2$600000$0000000000000000000000000000000000000000000000000000000000000000$e51faa9edd5c7c8fa20e5b10313b29e147cec81126b2073346c81672699e672d";
 
 fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
@@ -36,35 +49,68 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Hash a password in the exact upstream format: `<salt_hex>$<hash_hex>`.
+/// Hash a password in the v2 format: `v2$600000$<salt_hex>$<hash_hex>`.
 pub fn hash_password(password: &str) -> String {
     let salt = random_hex(32); // 64 hex chars, as upstream secrets.token_hex(32)
     let mut out = [0u8; 32];
     let _ = pbkdf2::<Hmac<Sha256>>(
         password.as_bytes(),
         salt.as_bytes(),
-        PBKDF2_ITERATIONS,
+        PBKDF2_V2_ITERATIONS,
         &mut out,
     );
-    format!("{}${}", salt, hex::encode(out))
+    format!("v2${}${}${}", PBKDF2_V2_ITERATIONS, salt, hex::encode(out))
 }
 
-/// Verify a plaintext password against an upstream-format stored hash.
+/// Parse a stored hash into `(iterations, salt, expected_hex)`: v2 hashes
+/// carry their iteration count; legacy `<salt>$<hash>` implies 100_000.
+fn parse_password_hash(stored: &str) -> Option<(u32, &str, &str)> {
+    if let Some(rest) = stored.strip_prefix("v2$") {
+        let (iter_s, rest) = rest.split_once('$')?;
+        let iterations: u32 = iter_s.parse().ok()?;
+        if iterations == 0 || iterations > PBKDF2_V2_MAX_ITERATIONS {
+            return None;
+        }
+        let (salt, expected_hex) = rest.split_once('$')?;
+        if salt.is_empty() || expected_hex.is_empty() {
+            return None;
+        }
+        Some((iterations, salt, expected_hex))
+    } else {
+        let (salt, expected_hex) = stored.split_once('$')?;
+        Some((PBKDF2_ITERATIONS, salt, expected_hex))
+    }
+}
+
+/// Verify a plaintext password against a stored hash in either the legacy
+/// upstream format (`<salt>$<hash>`, 100k iterations) or v2
+/// (`v2$<iterations>$<salt>$<hash>`).
 pub fn verify_password(plain: &str, stored: &str) -> bool {
-    let Some((salt, expected_hex)) = stored.split_once('$') else {
+    let Some((iterations, salt, expected_hex)) = parse_password_hash(stored) else {
         return false;
     };
     let Ok(expected) = hex::decode(expected_hex) else {
         return false;
     };
     let mut out = [0u8; 32];
-    let _ = pbkdf2::<Hmac<Sha256>>(
-        plain.as_bytes(),
-        salt.as_bytes(),
-        PBKDF2_ITERATIONS,
-        &mut out,
-    );
+    let _ = pbkdf2::<Hmac<Sha256>>(plain.as_bytes(), salt.as_bytes(), iterations, &mut out);
     ct_eq(&out, &expected)
+}
+
+/// True when `stored` is not a current-strength v2 hash (legacy format or a
+/// lower v2 iteration count) and should be transparently upgraded on login.
+pub fn password_hash_needs_upgrade(stored: &str) -> bool {
+    match parse_password_hash(stored) {
+        Some((iterations, _, _)) => !stored.starts_with("v2$") || iterations < PBKDF2_V2_ITERATIONS,
+        None => true,
+    }
+}
+
+/// Run a real PBKDF2 verification against a fixed dummy hash and discard the
+/// result, so the unknown-username login path costs the same as a genuine
+/// password check (no user-enumeration timing oracle).
+pub fn verify_password_dummy(plain: &str) {
+    let _ = verify_password(plain, DUMMY_PASSWORD_HASH);
 }
 
 fn sign(secret: &str, data: &str) -> Vec<u8> {
@@ -73,20 +119,40 @@ fn sign(secret: &str, data: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// Create an HS256 JWT exactly like upstream (`sub` + `exp` claims).
-pub fn create_token(username: &str, secret: &str, expires_at_unix: i64) -> String {
+/// Create an HS256 JWT with `sub`, `exp` and token-version (`ver`) claims.
+/// Callers issuing session tokens must pass the user's current
+/// `token_version` (see `create_token_with_version`).
+pub fn create_token_with_version(
+    username: &str,
+    secret: &str,
+    expires_at_unix: i64,
+    version: i64,
+) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let payload_obj = json!({"sub": username, "exp": expires_at_unix});
+    let payload_obj = json!({"sub": username, "exp": expires_at_unix, "ver": version});
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload_obj).unwrap());
     let unsigned = format!("{}.{}", header, payload);
     let sig = URL_SAFE_NO_PAD.encode(sign(secret, &unsigned));
     format!("{}.{}", unsigned, sig)
 }
 
-/// Verify an HS256 JWT; returns the `sub` claim if valid and unexpired at `now`.
-// Used by auth middleware in P1.
+/// Create an HS256 JWT with version 0 (legacy-compatible helper for
+/// non-session callers/tests; the login path uses
+/// [`create_token_with_version`] with the user's DB `token_version`).
 #[allow(dead_code)]
-pub fn decode_token(token: &str, secret: &str, now_unix: i64) -> Option<String> {
+pub fn create_token(username: &str, secret: &str, expires_at_unix: i64) -> String {
+    create_token_with_version(username, secret, expires_at_unix, 0)
+}
+
+/// Verify an HS256 JWT; returns `(sub, ver)` if valid and unexpired at
+/// `now`. A missing `ver` claim (legacy tokens) decodes as 0; a present but
+/// non-integer or negative `ver` is rejected.
+#[allow(dead_code)]
+pub fn decode_token_with_version(
+    token: &str,
+    secret: &str,
+    now_unix: i64,
+) -> Option<(String, i64)> {
     let mut parts = token.split('.');
     let header = parts.next()?;
     let payload = parts.next()?;
@@ -110,10 +176,23 @@ pub fn decode_token(token: &str, secret: &str, now_unix: i64) -> Option<String> 
     if exp <= now_unix {
         return None;
     }
-    claims
-        .get("sub")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    let sub = claims.get("sub").and_then(Value::as_str)?.to_string();
+    let ver = match claims.get("ver") {
+        None => 0,
+        Some(v) => v.as_i64()?,
+    };
+    if ver < 0 {
+        return None;
+    }
+    Some((sub, ver))
+}
+
+/// Verify an HS256 JWT; returns the `sub` claim if valid and unexpired at
+/// `now` (version-agnostic wrapper kept for existing callers; gates that
+/// enforce revocation use [`decode_token_with_version`]).
+#[allow(dead_code)]
+pub fn decode_token(token: &str, secret: &str, now_unix: i64) -> Option<String> {
+    decode_token_with_version(token, secret, now_unix).map(|(sub, _)| sub)
 }
 
 /// Upstream API keys: `blom_` + 43-char urlsafe token (32 random bytes).
@@ -170,12 +249,56 @@ mod tests {
     }
 
     #[test]
-    fn hash_password_roundtrip_uses_upstream_format() {
+    fn hash_password_roundtrip_uses_v2_format() {
         let stored = hash_password("hunter2-hunter2");
-        let (salt, hash) = stored.split_once('$').unwrap();
-        assert_eq!(salt.len(), 64);
-        assert_eq!(hash.len(), 64);
+        let parts: Vec<&str> = stored.split('$').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "v2");
+        assert_eq!(parts[1], "600000");
+        assert_eq!(parts[2].len(), 64);
+        assert_eq!(parts[3].len(), 64);
         assert!(verify_password("hunter2-hunter2", &stored));
+        assert!(!password_hash_needs_upgrade(&stored));
+        assert!(password_hash_needs_upgrade(&stored_vector()));
+    }
+
+    #[test]
+    fn verify_password_v2_vector_and_dummy() {
+        // PBKDF2-HMAC-SHA256, salt = "ab" * 32, 600k iterations.
+        let stored = format!(
+            "v2$600000${}$7926445b69ec4e0773796b883ac4963b993a5f8746bacf046e512d7a9634fa00",
+            "ab".repeat(32)
+        );
+        assert!(verify_password("correct horse battery staple", &stored));
+        assert!(!verify_password("wrong password", &stored));
+        // Dummy constant is a well-formed v2 hash of its fixed password and
+        // rejects others (verify_password_dummy discards the result).
+        assert!(verify_password(
+            "dummy-password-for-timing-equalization",
+            DUMMY_PASSWORD_HASH
+        ));
+        assert!(!verify_password("anything-else", DUMMY_PASSWORD_HASH));
+        verify_password_dummy("anything-else");
+    }
+
+    #[test]
+    fn token_version_claim_roundtrip_and_legacy() {
+        let t = create_token_with_version("alice", "s3cret", 2_000_000_000, 3);
+        assert_eq!(
+            decode_token_with_version(&t, "s3cret", 1_700_000_000),
+            Some(("alice".to_string(), 3))
+        );
+        // create_token defaults to ver 0.
+        let t0 = create_token("alice", "s3cret", 2_000_000_000);
+        assert_eq!(
+            decode_token_with_version(&t0, "s3cret", 1_700_000_000),
+            Some(("alice".to_string(), 0))
+        );
+        // Legacy upstream vector has no `ver` claim -> 0.
+        assert_eq!(
+            decode_token_with_version(JWT, "test-secret-key", 1_700_000_000),
+            Some(("admin".to_string(), 0))
+        );
     }
 
     #[test]
@@ -214,23 +337,28 @@ mod tests {
         chars.into_iter().collect()
     }
 
-    // PBKDF2 at 100k iterations costs ~0.3s per call in debug builds, so
+    // PBKDF2 at 600k iterations costs ~1.8s per call in debug builds, so
     // the password properties run fewer cases (each still exercises a
     // fresh hash + verify); the cheap crypto properties below run 48.
+    // Cases reduced from 16 to 8 to offset the higher v2 iteration count.
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(16))]
+        #![proptest_config(ProptestConfig::with_cases(8))]
 
         /// hash_password format + verify roundtrip for arbitrary passwords
-        /// (including empty / unicode): `<64-hex>$<64-hex>`, correct password
-        /// verifies, and a second hash of the same password differs (fresh
-        /// random salt) while keeping the same format.
+        /// (including empty / unicode): `v2$600000$<64-hex>$<64-hex>`, correct
+        /// password verifies, and a second hash of the same password differs
+        /// (fresh random salt) while keeping the same format.
         #[test]
         fn prop_password_hash_roundtrip(
             pw_chars in prop::collection::vec(any::<char>(), 0..20),
         ) {
             let pw = cred_string(pw_chars);
             let stored = hash_password(&pw);
-            let (salt, hash) = stored.split_once('$').expect("salt$hash format");
+            let parts: Vec<&str> = stored.split('$').collect();
+            assert_eq!(parts.len(), 4, "v2 format: {stored}");
+            assert_eq!(parts[0], "v2");
+            assert_eq!(parts[1], "600000");
+            let (salt, hash) = (parts[2], parts[3]);
             assert_eq!(salt.len(), 64);
             assert_eq!(hash.len(), 64);
             assert!(salt.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
@@ -241,9 +369,10 @@ mod tests {
 
             let stored2 = hash_password(&pw);
             assert_ne!(stored, stored2);
-            let (salt2, hash2) = stored2.split_once('$').expect("salt$hash format");
-            assert_eq!(salt2.len(), 64);
-            assert_eq!(hash2.len(), 64);
+            let parts2: Vec<&str> = stored2.split('$').collect();
+            assert_eq!(parts2.len(), 4);
+            assert_eq!(parts2[2].len(), 64);
+            assert_eq!(parts2[3].len(), 64);
         }
 
         /// Wrong passwords (anything != the vector password) never verify
@@ -369,12 +498,12 @@ mod tests {
 
         /// alg-confusion / claim-shape forgeries are rejected even when the
         /// signature is valid for the forged content: wrong alg, missing or
-        /// non-integer exp, missing sub.
+        /// non-integer exp, missing sub, non-integer or negative ver.
         #[test]
         fn prop_jwt_forged_claims_rejected(
             user_chars in prop::collection::vec(any::<char>(), 1..12),
             secret_chars in prop::collection::vec(any::<char>(), 1..12),
-            which in 0..5u32,
+            which in 0..7u32,
         ) {
             let user = cred_string(user_chars);
             let secret = cred_string(secret_chars);
@@ -384,7 +513,9 @@ mod tests {
                 1 => (URL_SAFE_NO_PAD.encode(br#"{"alg":"HS512","typ":"JWT"}"#), json!({"sub": user, "exp": 2_000_000_000i64})),
                 2 => (header_b64.clone(), json!({"sub": user})),
                 3 => (header_b64.clone(), json!({"sub": user, "exp": "2000000000"})),
-                _ => (header_b64.clone(), json!({"exp": 2_000_000_000i64})),
+                4 => (header_b64.clone(), json!({"exp": 2_000_000_000i64})),
+                5 => (header_b64.clone(), json!({"sub": user, "exp": 2_000_000_000i64, "ver": "0"})),
+                _ => (header_b64.clone(), json!({"sub": user, "exp": 2_000_000_000i64, "ver": -1i64})),
             };
             let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload_obj).unwrap());
             let unsigned = format!("{header}.{payload}");

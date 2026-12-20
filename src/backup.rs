@@ -30,6 +30,59 @@ use tokio::io::AsyncRead;
 const SCHEMA_VERSION: i64 = 19;
 const APP_VERSION: &str = "2.1.0";
 const MAX_BACKGROUND_BYTES: u64 = 25 * 1024 * 1024;
+/// Import-side caps (generous constants, not config): the uploaded backup
+/// ZIP streams to a temp file (disk-bound, not RAM), `backup.json` /
+/// `tags.csv` reads are capped, and each extracted entry is copied with a
+/// counting `take`.
+const MAX_BACKUP_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const MAX_BACKUP_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BACKUP_ENTRY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+#[allow(dead_code)]
+enum PartStreamError {
+    TooLarge,
+    Read(String),
+    Write(String),
+}
+
+/// Stream one multipart field to `out` chunk-by-chunk (never whole-buffer),
+/// refusing more than `cap` bytes. The caller deletes the partial file.
+async fn stream_field_to_file(
+    mut field: axum::extract::multipart::Field<'_>,
+    out: &mut tokio::fs::File,
+    cap: u64,
+) -> Result<u64, PartStreamError> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut written: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(bytes)) => {
+                written = written.saturating_add(bytes.len() as u64);
+                if written > cap {
+                    return Err(PartStreamError::TooLarge);
+                }
+                out.write_all(&bytes)
+                    .await
+                    .map_err(|e| PartStreamError::Write(e.to_string()))?;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(PartStreamError::Read(e.to_string())),
+        }
+    }
+    Ok(written)
+}
+
+/// Copy `src` to `out` counting actual bytes; Err(InvalidData) past `cap`.
+fn copy_capped<R: Read>(src: &mut R, out: &mut std::fs::File, cap: u64) -> std::io::Result<u64> {
+    let n = std::io::copy(&mut src.by_ref().take(cap + 1), out)?;
+    if n > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "backup entry exceeds maximum size",
+        ));
+    }
+    Ok(n)
+}
 
 fn err(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
@@ -40,7 +93,7 @@ async fn admin(
     headers: &HeaderMap,
     params: &HashMap<String, String>,
 ) -> Result<String, Response> {
-    crate::write::require_write_admin(state, headers, params).await
+    crate::write::require_strict_admin(state, headers, params).await
 }
 
 fn iso(dt: &DateTime<Utc>) -> String {
@@ -208,12 +261,9 @@ pub(crate) fn serve_temp_file(
             .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
     );
     if let Some(filename) = filename {
-        resp.headers_mut().insert(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename={}", filename)
-                .parse()
-                .unwrap(),
-        );
+        if let Ok(v) = format!("attachment; filename={}", filename).parse() {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
     }
     resp
 }
@@ -247,14 +297,40 @@ pub(crate) fn serve_path_stream(path: &Path, content_type: &str) -> Response {
     resp
 }
 
-fn temp_zip_path(kind: &str) -> PathBuf {
-    let ms = chrono::Utc::now().timestamp_millis();
-    std::env::temp_dir().join(format!(
-        "blombooru-{}-{}-{}.zip",
-        kind,
-        std::process::id(),
-        ms
-    ))
+/// Create a private temp file (`create_new`, 0600 on unix, random suffix)
+/// retrying name collisions a few times. Returns path + open handle so
+/// callers never race a predictable temp name.
+fn create_temp_file(prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..3 {
+        let path = std::env::temp_dir().join(format!(
+            "blombooru-{}-{}-{}{}",
+            prefix,
+            std::process::id(),
+            crate::ai_tagger::random_hex(8),
+            suffix
+        ));
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            oo.mode(0o600);
+        }
+        match oo.open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temp file name collision",
+        )
+    }))
 }
 
 fn zip_filename(prefix: &str) -> String {
@@ -829,9 +905,8 @@ pub async fn backup_media(
     }
     let original_dir = state.settings.read().await.original_dir();
     let entries = collect_media_files(&original_dir);
-    let tmp = temp_zip_path("media");
-    let file = match std::fs::File::create(&tmp) {
-        Ok(f) => f,
+    let (tmp, file) = match create_temp_file("media-backup", ".zip") {
+        Ok(v) => v,
         Err(_) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -886,9 +961,8 @@ pub async fn backup_full(
     let csv = tags_csv_text(&pool).await;
     let metadata_text = serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| "{}".into());
 
-    let tmp = temp_zip_path("full");
-    let file = match std::fs::File::create(&tmp) {
-        Ok(f) => f,
+    let (tmp, file) = match create_temp_file("full-backup", ".zip") {
+        Ok(v) => v,
         Err(_) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1231,7 +1305,7 @@ async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
 async fn import_media(
     pool: &PgPool,
     state: &Arc<AppState>,
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<std::fs::File>,
     names: &HashSet<String>,
     names_ordered: &[String],
     media_list: &[Value],
@@ -1316,7 +1390,7 @@ async fn import_media(
                         Ok(f) => f,
                         Err(_) => continue,
                     };
-                    match std::io::copy(&mut e, &mut out) {
+                    match copy_capped(&mut e, &mut out, MAX_BACKUP_ENTRY_BYTES) {
                         Ok(n) => n as i64,
                         Err(_) => {
                             let _ = std::fs::remove_file(&target);
@@ -1894,7 +1968,7 @@ async fn import_booru_configs(pool: &PgPool, list: &[Value]) -> Value {
 
 async fn import_custom_themes(
     state: &Arc<AppState>,
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<std::fs::File>,
     names: &[String],
     themes_list: &[Value],
 ) -> Value {
@@ -1906,7 +1980,9 @@ async fn import_custom_themes(
                 let dest = themes_dir.join(fname);
                 if let Ok(mut entry) = archive.by_name(name) {
                     if let Ok(mut out) = std::fs::File::create(&dest) {
-                        let _ = std::io::copy(&mut entry, &mut out);
+                        if copy_capped(&mut entry, &mut out, MAX_BACKUP_ENTRY_BYTES).is_err() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
                     }
                 }
             }
@@ -1958,7 +2034,7 @@ async fn import_custom_themes(
 async fn import_settings(
     pool: &PgPool,
     state: &Arc<AppState>,
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<std::fs::File>,
     names: &HashSet<String>,
     settings_data: &Value,
 ) -> Value {
@@ -2131,12 +2207,18 @@ async fn import_settings(
 }
 
 /// Full restore. Returns Ok(stats-value) or Err(detail) for a 400 response.
+/// The archive is read from a seekable temp file on disk (streamed there
+/// by the import handlers), never fully buffered in RAM.
 pub(crate) async fn import_full_backup(
     state: &Arc<AppState>,
     pool: &PgPool,
-    zip_bytes: Vec<u8>,
+    zip_path: &Path,
 ) -> Result<Value, String> {
-    let mut archive = match zip::ZipArchive::new(Cursor::new(zip_bytes)) {
+    let file = match std::fs::File::open(zip_path) {
+        Ok(f) => f,
+        Err(_) => return Err("Invalid ZIP file".into()),
+    };
+    let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
         Err(_) => return Err("Invalid ZIP file".into()),
     };
@@ -2152,7 +2234,15 @@ pub(crate) async fn import_full_backup(
     if names_set.contains("tags.csv") {
         let mut text = String::new();
         if let Ok(mut e) = archive.by_name("tags.csv") {
-            let _ = e.read_to_string(&mut text);
+            if let Ok(n) = e
+                .by_ref()
+                .take(MAX_BACKUP_TEXT_BYTES + 1)
+                .read_to_string(&mut text)
+            {
+                if n as u64 > MAX_BACKUP_TEXT_BYTES {
+                    return Err("tags.csv exceeds maximum size".into());
+                }
+            }
         }
         tag_stats = import_tags_csv_text(pool.clone(), &text).await;
     }
@@ -2161,7 +2251,15 @@ pub(crate) async fn import_full_backup(
     if names_set.contains("backup.json") {
         let mut text = String::new();
         if let Ok(mut e) = archive.by_name("backup.json") {
-            let _ = e.read_to_string(&mut text);
+            if let Ok(n) = e
+                .by_ref()
+                .take(MAX_BACKUP_TEXT_BYTES + 1)
+                .read_to_string(&mut text)
+            {
+                if n as u64 > MAX_BACKUP_TEXT_BYTES {
+                    return Err("backup.json exceeds maximum size".into());
+                }
+            }
         }
         backup_data = serde_json::from_str::<Value>(&text)
             .map_err(|e| format!("Error parsing backup.json: {}", e))?;
@@ -2274,16 +2372,64 @@ pub async fn import_full(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let mut contents: Option<Vec<u8>> = None;
+    // Stream the upload to a private temp file (10GB cap) instead of
+    // buffering the whole backup in RAM.
+    let (tmp_path, tmp_file) = match create_temp_file("backup-import", ".zip") {
+        Ok(v) => v,
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to create temporary file",
+            )
+        }
+    };
+    let mut out = tokio::fs::File::from_std(tmp_file);
+    let mut saw_file = false;
     while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() == Some("file") {
-            contents = field.bytes().await.ok().map(|b| b.to_vec());
+        let is_file = field.name() == Some("file");
+        if is_file {
+            if saw_file {
+                // Duplicate file part: last one wins, like the old
+                // whole-buffer read.
+                use tokio::io::AsyncSeekExt as _;
+                let _ = out.set_len(0).await;
+                let _ = out.seek(std::io::SeekFrom::Start(0)).await;
+            }
+            saw_file = true;
+            match stream_field_to_file(field, &mut out, MAX_BACKUP_UPLOAD_BYTES).await {
+                Ok(_) => {}
+                Err(PartStreamError::TooLarge) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Backup file exceeds maximum upload size (10GB)",
+                    );
+                }
+                Err(PartStreamError::Read(e)) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return err(StatusCode::BAD_REQUEST, &e);
+                }
+                Err(PartStreamError::Write(_)) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to store backup file",
+                    );
+                }
+            }
         }
     }
-    let Some(bytes) = contents else {
+    drop(out);
+    if !saw_file {
+        let _ = std::fs::remove_file(&tmp_path);
         return err(StatusCode::BAD_REQUEST, "file is required");
-    };
-    match import_full_backup(&state, &pool, bytes).await {
+    }
+    let result = import_full_backup(&state, &pool, &tmp_path).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    match result {
         Ok(v) => Json(v).into_response(),
         Err(detail) => err(StatusCode::BAD_REQUEST, &detail),
     }
@@ -2293,9 +2439,23 @@ pub async fn onboarding_import(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Response {
+    // Reject non-first-run callers before reading/streaming any body.
+    if !state.settings.read().await.is_first_run() {
+        return err(StatusCode::BAD_REQUEST, "Onboarding already completed");
+    }
     let mut data_text: Option<String> = None;
-    let mut file_bytes: Option<Vec<u8>> = None;
     let mut file_name: Option<String> = None;
+    let (tmp_path, tmp_file) = match create_temp_file("backup-import", ".zip") {
+        Ok(v) => v,
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to create temporary file",
+            )
+        }
+    };
+    let mut out = tokio::fs::File::from_std(tmp_file);
+    let mut saw_file = false;
     while let Ok(Some(field)) = multipart.next_field().await {
         match field.name() {
             Some("data") => {
@@ -2303,47 +2463,88 @@ pub async fn onboarding_import(
             }
             Some("file") => {
                 file_name = field.file_name().map(|s| s.to_string());
-                file_bytes = field.bytes().await.ok().map(|b| b.to_vec());
+                if saw_file {
+                    use tokio::io::AsyncSeekExt as _;
+                    let _ = out.set_len(0).await;
+                    let _ = out.seek(std::io::SeekFrom::Start(0)).await;
+                }
+                saw_file = true;
+                match stream_field_to_file(field, &mut out, MAX_BACKUP_UPLOAD_BYTES).await {
+                    Ok(_) => {}
+                    Err(PartStreamError::TooLarge) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "Backup file exceeds maximum upload size (10GB)",
+                        );
+                    }
+                    Err(PartStreamError::Read(e)) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return err(StatusCode::BAD_REQUEST, &e);
+                    }
+                    Err(PartStreamError::Write(_)) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to store backup file",
+                        );
+                    }
+                }
             }
             _ => {}
         }
     }
+    drop(out);
     let Some(data_text) = data_text else {
+        let _ = std::fs::remove_file(&tmp_path);
         return err(StatusCode::BAD_REQUEST, "data is required");
     };
     let payload: Value = match serde_json::from_str(&data_text) {
         Ok(v) => v,
         Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
             return err(
                 StatusCode::BAD_REQUEST,
                 &format!("Invalid onboarding configuration data: {}", e),
-            )
+            );
         }
     };
     let resp = crate::onboarding_inner(&state, payload).await;
     if !resp.status().is_success() {
+        let _ = std::fs::remove_file(&tmp_path);
         return resp;
     }
     let Some(fname) = file_name else {
+        let _ = std::fs::remove_file(&tmp_path);
         return err(
             StatusCode::BAD_REQUEST,
             "Uploaded backup file must be a ZIP archive",
         );
     };
     if !fname.to_lowercase().ends_with(".zip") {
+        let _ = std::fs::remove_file(&tmp_path);
         return err(
             StatusCode::BAD_REQUEST,
             "Uploaded backup file must be a ZIP archive",
         );
     }
-    let Some(bytes) = file_bytes else {
+    if !saw_file {
+        let _ = std::fs::remove_file(&tmp_path);
         return err(StatusCode::BAD_REQUEST, "file is required");
-    };
+    }
     let pool = match pool(&state).await {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return r;
+        }
     };
-    match import_full_backup(&state, &pool, bytes).await {
+    let result = import_full_backup(&state, &pool, &tmp_path).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    match result {
         Ok(stats) => Json(json!({
             "message_key": "notifications.admin.onboarding_completed",
             "stats": stats,

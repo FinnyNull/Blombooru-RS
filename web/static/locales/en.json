@@ -977,7 +977,7 @@
             "parent_badge": "PARENT",
             "remove_children": "Remove {count} Child(ren)",
             "remove_selected": "Remove Selected",
-            "search_hint": "Showing items related by tags. Use search to find more.",
+            "search_hint": "Showing items related by tags. Search by tag, filename, or media ID to find more.",
             "search_results": "Search results for: {query}",
             "selected": "{count} selected",
             "set_parent": "Set as Parent",
@@ -1067,7 +1067,8 @@
         "bulk_delete": {
             "message": "Are you sure you want to delete {count} item(s)?",
             "title": "Delete {count} Items",
-            "title_single": "Delete Item"
+            "title_single": "Delete Item",
+            "also_children": "Also delete children"
         },
         "bulk_remove_from_album": {
             "message": "Are you sure you want to remove {count} item(s) from this album?",
