@@ -267,8 +267,8 @@
 .bbtp-toast.ok { border-left-color: var(--green, #a6e3a1); }
 .bbtp-toast.err { border-left-color: var(--red, #f38ba8); }
 @keyframes bbtp-toast-in { from { opacity: 0; transform: translateY(6px); } }
-.bbtp-copy-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border, #45475a); }
-.bbtp-copy-row .bbtp-btn { flex: 1 1 auto; }
+.bbtp-copy-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border, #45475a); }
+.bbtp-copy-row .bbtp-btn { flex: 1 1 0; min-width: 0; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--text, #cdd6f4) 35%, var(--surface, #1e1e2e)); border-radius: 6px; background: color-mix(in srgb, var(--text, #cdd6f4) 12%, var(--surface, #1e1e2e)); color: var(--text, #cdd6f4); font-size: 12px; font-weight: 600; text-align: center; }
 `;
 
   function addUiStyle() {
