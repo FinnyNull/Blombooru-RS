@@ -199,6 +199,205 @@ pub fn unique_path(directory: &Path, filename: &str) -> PathBuf {
     directory.join(get_unique_filename(directory, filename))
 }
 
+/// Extract an embedded ICC profile from image header bytes: JPEG APP2
+/// `ICC_PROFILE` segments (reassembled in sequence order) or a WebP
+/// `ICCP` chunk. PNG `iCCP` (zlib-compressed) and AVIF/JXL color boxes
+/// are not handled; those return `None`. Fail-open by design — callers
+/// keep the unmodified derivative when this returns `None`.
+pub fn extract_icc_profile(header: &[u8]) -> Option<Vec<u8>> {
+    if header.starts_with(&[0xFF, 0xD8]) {
+        return extract_jpeg_icc(header);
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        let mut i = 12;
+        while i + 8 <= header.len() {
+            let size = u32::from_le_bytes(header[i + 4..i + 8].try_into().ok()?) as usize;
+            let start = i + 8;
+            if &header[i..i + 4] == b"ICCP" {
+                return (start + size <= header.len())
+                    .then(|| header[start..start + size].to_vec());
+            }
+            i = start + size + (size & 1);
+        }
+    }
+    None
+}
+
+fn extract_jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
+    let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut i = 2usize;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < data.len() && data[j] == 0xFF {
+            j += 1;
+        }
+        if j >= data.len() {
+            break;
+        }
+        let marker = data[j];
+        i = j + 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break; // SOS / EOI: no more header segments
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue; // standalone markers carry no length field
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if len < 2 || i + len > data.len() {
+            break;
+        }
+        let seg = &data[i + 2..i + len];
+        if marker == 0xE2 && seg.len() > 14 && &seg[0..12] == b"ICC_PROFILE\0" {
+            chunks.push((seg[12], seg[14..].to_vec()));
+        }
+        i += len;
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    chunks.sort_by_key(|(seq, _)| *seq);
+    let mut icc = Vec::new();
+    for (expected, (seq, payload)) in chunks.iter().enumerate() {
+        if *seq != (expected + 1) as u8 {
+            return None;
+        }
+        icc.extend_from_slice(payload);
+    }
+    if icc.len() >= 4 {
+        let declared = u32::from_be_bytes(icc[0..4].try_into().ok()?) as usize;
+        if declared != icc.len() {
+            return None;
+        }
+    }
+    (icc.len() >= 128).then_some(icc)
+}
+
+/// Embed an ICC profile into WebP bytes as VP8X + ICCP chunks so browsers
+/// color-manage the derivative exactly like the original file (ffmpeg /
+/// the `image` crate otherwise re-tag Adobe RGB / Display P3 pixels as
+/// sRGB, rendering them oversaturated). Returns `None` (keep original
+/// bytes) for malformed input or when an ICCP chunk already exists.
+pub fn webp_embed_icc(webp: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
+    if icc.len() < 128 || webp.len() < 20 || &webp[0..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
+        return None;
+    }
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+        v.extend_from_slice(tag);
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+    let mut vp8x_end: Option<usize> = None;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut i = 12usize;
+    while i + 8 <= webp.len() {
+        let size = u32::from_le_bytes(webp[i + 4..i + 8].try_into().ok()?) as usize;
+        let start = i + 8;
+        let end = start + size;
+        if end > webp.len() {
+            return None;
+        }
+        match &webp[i..i + 4] {
+            b"ICCP" => return None,
+            b"VP8X" => vp8x_end = Some(end + (size & 1)),
+            b"VP8 " if dims.is_none() && size >= 10 => {
+                let p = &webp[start..end];
+                if p[3..6] == [0x9d, 0x01, 0x2a] {
+                    dims = Some((
+                        u32::from(u16::from_le_bytes([p[6], p[7]])) & 0x3fff,
+                        u32::from(u16::from_le_bytes([p[8], p[9]])) & 0x3fff,
+                    ));
+                }
+            }
+            b"VP8L" if dims.is_none() && size >= 5 => {
+                let p = &webp[start..end];
+                if p[0] == 0x2f {
+                    let v = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+                    dims = Some(((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1));
+                }
+            }
+            _ => {}
+        }
+        i = end + (size & 1);
+    }
+    let mut out = webp.to_vec();
+    let iccp = chunk(b"ICCP", icc);
+    let insert_at = match vp8x_end {
+        Some(end) => {
+            out[12 + 8] |= 0x20; // VP8X ICC flag
+            end
+        }
+        None => {
+            let (w, h) = dims?;
+            let mut vp8x = vec![0x20u8, 0, 0, 0];
+            vp8x.extend_from_slice(&(w.saturating_sub(1)).to_le_bytes()[0..3]);
+            vp8x.extend_from_slice(&(h.saturating_sub(1)).to_le_bytes()[0..3]);
+            let mut insert = chunk(b"VP8X", &vp8x);
+            insert.extend_from_slice(&iccp);
+            out.splice(12..12, insert);
+            12
+        }
+    };
+    if vp8x_end.is_some() {
+        out.splice(insert_at..insert_at, iccp);
+    }
+    let riff_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Some(out)
+}
+
+fn read_header_prefix(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+/// Embed the source file's ICC profile (if any) into the WebP file at
+/// `webp_path`, in place. Returns false when nothing was embedded
+/// (no profile, malformed input, or I/O error) — never fatal.
+pub fn embed_icc_into_webp_file(source: &Path, webp_path: &Path) -> bool {
+    let Some(header) = read_header_prefix(source, 1 << 20) else {
+        return false;
+    };
+    let Some(icc) = extract_icc_profile(&header) else {
+        return false;
+    };
+    let Ok(webp) = std::fs::read(webp_path) else {
+        return false;
+    };
+    let Some(out) = webp_embed_icc(&webp, &icc) else {
+        return false;
+    };
+    std::fs::write(webp_path, out).is_ok()
+}
+
+/// In-memory variant of [`embed_icc_into_webp_file`] for bytes that have
+/// not been written yet; returns the input unchanged on any failure.
+pub fn webp_bytes_with_source_icc(source: &Path, webp: &[u8]) -> Vec<u8> {
+    let Some(header) = read_header_prefix(source, 1 << 20) else {
+        return webp.to_vec();
+    };
+    let Some(icc) = extract_icc_profile(&header) else {
+        return webp.to_vec();
+    };
+    webp_embed_icc(webp, &icc).unwrap_or_else(|| webp.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +414,105 @@ mod tests {
             "900150983cd24fb0d6963f7d28e17f72"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_icc(len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        v[0..4].copy_from_slice(&(len as u32).to_be_bytes());
+        v[4..8].copy_from_slice(b"fake");
+        v
+    }
+
+    fn jpeg_with_icc(icc: &[u8], chunk_payload: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        out.extend_from_slice(b"JFIF\0");
+        out.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 0]);
+        let chunks: Vec<&[u8]> = icc.chunks(chunk_payload).collect();
+        let count = chunks.len() as u8;
+        for (idx, part) in chunks.iter().enumerate() {
+            let seg_len = 2 + 14 + part.len();
+            out.extend_from_slice(&[0xFF, 0xE2]);
+            out.extend_from_slice(&(seg_len as u16).to_be_bytes());
+            out.extend_from_slice(b"ICC_PROFILE\0");
+            out.push((idx + 1) as u8);
+            out.push(count);
+            out.extend_from_slice(part);
+        }
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0]);
+        out
+    }
+
+    #[test]
+    fn extract_jpeg_icc_reassembles_chunks() {
+        let icc = fake_icc(300);
+        let jpg = jpeg_with_icc(&icc, 128);
+        assert_eq!(extract_icc_profile(&jpg), Some(icc));
+        // No ICC segments -> None; bad sequence -> None.
+        assert_eq!(extract_icc_profile(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        let mut bad = jpeg_with_icc(&fake_icc(200), 100);
+        // Corrupt the second chunk's sequence number (starts after SOI+APP0+first seg).
+        bad[2 + 18 + 4 + 12] = 7;
+        assert_eq!(extract_icc_profile(&bad), None);
+    }
+
+    fn minimal_vp8_webp(w: u16, h: u16) -> Vec<u8> {
+        let mut vp8 = vec![0u8; 3]; // frame tag (keyframe)
+        vp8.extend_from_slice(&[0x9d, 0x01, 0x2a]);
+        vp8.extend_from_slice(&w.to_le_bytes());
+        vp8.extend_from_slice(&h.to_le_bytes());
+        vp8.extend_from_slice(&[7, 8, 9]);
+        let mut inner = b"WEBP".to_vec();
+        inner.extend_from_slice(b"VP8 ");
+        inner.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+        inner.extend_from_slice(&vp8);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    fn webp_chunks(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(
+            (data.len() - 8) as u32,
+            u32::from_le_bytes(data[4..8].try_into().unwrap())
+        );
+        let mut i = 12;
+        let mut out = Vec::new();
+        while i + 8 <= data.len() {
+            let tag = String::from_utf8_lossy(&data[i..i + 4]).into_owned();
+            let size = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
+            out.push((tag, data[i + 8..i + 8 + size].to_vec()));
+            i += 8 + size + (size & 1);
+        }
+        out
+    }
+
+    #[test]
+    fn webp_embed_icc_simple_lossy() {
+        let icc = fake_icc(200);
+        let src = minimal_vp8_webp(640, 480);
+        let out = webp_embed_icc(&src, &icc).unwrap();
+        let chunks = webp_chunks(&out);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0, "VP8X");
+        assert_eq!(chunks[0].1[0] & 0x20, 0x20); // ICC flag
+        assert_eq!(
+            u32::from_le_bytes([chunks[0].1[4], chunks[0].1[5], chunks[0].1[6], 0]),
+            639
+        );
+        assert_eq!(
+            u32::from_le_bytes([chunks[0].1[7], chunks[0].1[8], chunks[0].1[9], 0]),
+            479
+        );
+        assert_eq!(chunks[1].0, "ICCP");
+        assert_eq!(chunks[1].1, icc);
+        assert_eq!(chunks[2].0, "VP8 ");
+        // Already-embedded input is left alone.
+        assert!(webp_embed_icc(&out, &icc).is_none());
+        // Malformed inputs fail open.
+        assert!(webp_embed_icc(b"not a webp", &icc).is_none());
+        assert!(webp_embed_icc(&src, &[0u8; 10]).is_none());
     }
 
     #[test]

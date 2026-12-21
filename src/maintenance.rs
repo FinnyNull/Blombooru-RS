@@ -789,8 +789,18 @@ pub(crate) async fn run_ffmpeg_transcode(src: &Path, dest: &Path, is_image: bool
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     match cmd.status().await {
-        Ok(s) => s.success() && dest.is_file(),
-        Err(_) => false,
+        Ok(s) if s.success() && dest.is_file() => {
+            if is_image {
+                let embed_src = src.to_path_buf();
+                let embed_dest = dest.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    media_helpers::embed_icc_into_webp_file(&embed_src, &embed_dest)
+                })
+                .await;
+            }
+            true
+        }
+        _ => false,
     }
 }
 

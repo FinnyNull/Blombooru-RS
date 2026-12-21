@@ -863,7 +863,18 @@ async fn generate_preview(src: &std::path::Path, dst: &std::path::Path) -> bool 
     command.kill_on_drop(true);
     let status = tokio::time::timeout(std::time::Duration::from_secs(30), command.status()).await;
     match status {
-        Ok(Ok(s)) if s.success() && tmp.is_file() => tokio::fs::rename(&tmp, dst).await.is_ok(),
+        Ok(Ok(s)) if s.success() && tmp.is_file() => {
+            // Preserve the source ICC profile (Adobe RGB / Display P3
+            // JPEGs): ffmpeg/libwebp drops it, and browsers would then
+            // render the pixels as sRGB (oversaturated). Fail-open.
+            let embed_src = src.to_path_buf();
+            let embed_tmp = tmp.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::media::embed_icc_into_webp_file(&embed_src, &embed_tmp)
+            })
+            .await;
+            tokio::fs::rename(&tmp, dst).await.is_ok()
+        }
         _ => {
             let _ = tokio::fs::remove_file(&tmp).await;
             false
@@ -873,8 +884,9 @@ async fn generate_preview(src: &std::path::Path, dst: &std::path::Path) -> bool 
 
 /// GET /api/media/{id}/preview — mid-size WebP derivative for still images
 /// whose originals are slow to download/decode in the browser. Generated
-/// lazily into media/previews/ on first request; all other media (and any
-/// generation failure) fall back to the original file.
+/// lazily into media/previews-v2/ on first request (with the source ICC
+/// profile embedded when present); all other media (and any generation
+/// failure) fall back to the original file.
 pub async fn media_preview(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -925,7 +937,10 @@ pub async fn media_preview(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let preview_path = base.join("media/previews").join(format!("{stem}.webp"));
+    // previews-v2: v1 previews were generated without the source ICC
+    // profile (wrong colors for Adobe RGB / P3 sources); the new dir
+    // forces regeneration with the profile embedded.
+    let preview_path = base.join("media/previews-v2").join(format!("{stem}.webp"));
     if !preview_path.is_file()
         && !preview_is_failed(id)
         && !generate_preview(&orig_path, &preview_path).await

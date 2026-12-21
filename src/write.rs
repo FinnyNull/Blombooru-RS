@@ -496,6 +496,9 @@ fn probe_image_ffmpeg(
     let ok = run_sync_with_timeout(&mut cmd, PROBE_TIMEOUT)
         .map(|o| o.status.success() && thumb_path.exists())
         .unwrap_or(false);
+    if ok {
+        let _ = media_helpers::embed_icc_into_webp_file(path, thumb_path);
+    }
     (dims.0, dims.1, ok)
 }
 
@@ -542,10 +545,23 @@ pub(crate) fn probe_image(
     let (w, h) = (Some(img.width() as i32), Some(img.height() as i32));
     let thumb = img.thumbnail(320, 320);
     let mut cursor = std::io::Cursor::new(Vec::new());
-    let ok = thumb
+    // Keep the source ICC profile in the thumbnail (image-crate WebP
+    // encoding drops it; browsers would render Adobe RGB / P3 pixels
+    // as sRGB). Fail-open: unchanged bytes when no profile is found.
+    let encoded = if thumb
         .write_to(&mut cursor, image::ImageFormat::WebP)
         .is_ok()
-        && std::fs::write(thumb_path, cursor.into_inner()).is_ok();
+    {
+        Some(media_helpers::webp_bytes_with_source_icc(
+            path,
+            &cursor.into_inner(),
+        ))
+    } else {
+        None
+    };
+    let ok = encoded
+        .map(|bytes| std::fs::write(thumb_path, bytes).is_ok())
+        .unwrap_or(false);
     (w, h, ok)
 }
 
@@ -613,6 +629,9 @@ pub(crate) async fn probe_video(
         Ok(Ok(s)) => s.success() && thumb_path.exists(),
         _ => false,
     };
+    if thumb_ok {
+        let _ = media_helpers::embed_icc_into_webp_file(path, thumb_path);
+    }
     (w, h, duration, thumb_ok)
 }
 
