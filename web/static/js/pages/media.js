@@ -170,6 +170,7 @@ class MediaViewer extends MediaViewerBase {
         this.setupSuggestedTags();
         this.setupEditDateToggle();
         this.setupEditSourceToggle();
+        this.setupStarRating();
 
         // Set description input value and tabs
         const desc = (this.currentMedia && this.currentMedia.description) || '';
@@ -641,6 +642,59 @@ class MediaViewer extends MediaViewerBase {
         if (!saveBtn) return;
 
         saveBtn.style.display = this.hasUnsavedSourceChanges() ? 'block' : 'none';
+    }
+
+    renderStarsSlot(v) {
+        const slot = this.el('star-rating-slot');
+        if (!slot || !window.StarRating) return;
+        const committed = (this.currentMedia && typeof this.currentMedia.stars === 'number')
+            ? this.currentMedia.stars : 0;
+        const clearBtnHtml = committed > 0
+            ? `<button type="button" class="stars-clear-btn" title="${escapeHtml(window.i18n.t('media.info.clear_stars'))}" aria-label="${escapeHtml(window.i18n.t('media.info.clear_stars'))}">&#215;</button>`
+            : '';
+        slot.innerHTML = clearBtnHtml + window.StarRating.render(v, { size: 18 });
+    }
+
+    setupStarRating() {
+        const slot = this.el('star-rating-slot');
+        if (!slot || !window.StarRating) return;
+
+        const currentStars = () => (this.currentMedia && typeof this.currentMedia.stars === 'number')
+            ? this.currentMedia.stars : 0;
+
+        slot.addEventListener('mousemove', (e) => {
+            const v = window.StarRating.valueFromEvent(slot, e);
+            if (v !== null) this.renderStarsSlot(v);
+        });
+        slot.addEventListener('mouseleave', () => this.renderStarsSlot(currentStars()));
+        slot.addEventListener('click', async (e) => {
+            if (e.target.closest('.stars-clear-btn')) {
+                await this.updateStars(0);
+                return;
+            }
+            const v = window.StarRating.valueFromEvent(slot, e);
+            if (v === null) return;
+            // Clicking the current rating again clears it.
+            await this.updateStars(v === currentStars() ? 0 : v);
+        });
+    }
+
+    async updateStars(stars) {
+        try {
+            await app.apiCall(`/api/media/${this.mediaId}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ stars: stars > 0 ? stars : null })
+            });
+            if (this.currentMedia) this.currentMedia.stars = stars > 0 ? stars : null;
+            this.renderStarsSlot(stars);
+            app.showNotification(
+                window.i18n.t(stars > 0 ? 'notifications.media.stars_updated' : 'notifications.media.stars_cleared'),
+                'success'
+            );
+        } catch (e) {
+            this.renderStarsSlot(this.currentMedia && typeof this.currentMedia.stars === 'number' ? this.currentMedia.stars : 0);
+            app.showNotification(e.message, 'error', window.i18n.t('notifications.media.error_updating_stars'));
+        }
     }
 
     async updateRating(rating) {

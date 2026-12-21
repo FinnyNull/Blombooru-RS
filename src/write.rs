@@ -248,6 +248,19 @@ fn parse_tag_input(inputs: &[String]) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// Normalize a shared star-rating payload value: 0.0 clears the rating,
+/// 0.5..=5.0 in half steps sets it, anything else is rejected.
+fn normalize_stars(v: f64) -> Option<f64> {
+    if !v.is_finite() || !(0.0..=5.0).contains(&v) {
+        return None;
+    }
+    let halves = v * 2.0;
+    if (halves - halves.round()).abs() > f64::EPSILON {
+        return None;
+    }
+    Some(halves.round() / 2.0)
+}
+
 async fn get_or_create_tag(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     name: &str,
@@ -606,7 +619,9 @@ pub(crate) async fn probe_video(
 pub(crate) async fn build_detail_json(pool: &PgPool, id: i32) -> Option<Value> {
     let media = fetch_media_by_id(pool, id).await?;
     let tags_map = fetch_media_tags(pool, &[id]).await;
+    let stars_map = crate::api::fetch_stars_map(pool, &[id]).await;
     let mut result = media_to_json(&media, tags_map.get(&id));
+    result["stars"] = json!(stars_map.get(&id).copied());
     result["share_ai_metadata"] = json!(media.share_ai_metadata.unwrap_or(false));
     result["description_html"] = match &media.description {
         Some(d) if !d.is_empty() => {
@@ -955,9 +970,10 @@ pub async fn patch_media(
     Query(params): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(r) = require_write_admin(&state, &headers, &params).await {
-        return r;
-    }
+    let username = match require_write_admin(&state, &headers, &params).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     let pool = match pool(&state).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -982,6 +998,46 @@ pub async fn patch_media(
                         .await;
             }
             None => return err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid rating"),
+        }
+    }
+    if payload
+        .as_object()
+        .map(|o| o.contains_key("stars"))
+        .unwrap_or(false)
+    {
+        // Shared star rating: null/0 clears, 0.5..=5.0 (half steps) sets.
+        let stars_update: Option<Option<f64>> = match payload.get("stars") {
+            Some(Value::Null) => Some(None),
+            Some(Value::Number(n)) => n.as_f64().and_then(normalize_stars).map(Some),
+            _ => None,
+        };
+        match stars_update {
+            Some(None) => {
+                let _ = sqlx::query("DELETE FROM blombooru_media_stars WHERE media_id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await;
+            }
+            Some(Some(stars)) if stars > 0.0 => {
+                let _ = sqlx::query(
+                    "INSERT INTO blombooru_media_stars (media_id, stars, updated_by, updated_at) \
+                     VALUES ($1, $2, $3, now()) \
+                     ON CONFLICT (media_id) DO UPDATE SET stars = EXCLUDED.stars, \
+                     updated_by = EXCLUDED.updated_by, updated_at = now()",
+                )
+                .bind(id)
+                .bind(stars)
+                .bind(&username)
+                .execute(&mut *tx)
+                .await;
+            }
+            Some(Some(_)) => {
+                let _ = sqlx::query("DELETE FROM blombooru_media_stars WHERE media_id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await;
+            }
+            None => return err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid stars rating"),
         }
     }
     if payload
@@ -1240,6 +1296,20 @@ mod tests {
     use super::*;
     use chrono::{Datelike, NaiveDate, TimeZone};
     use proptest::prelude::*;
+
+    #[test]
+    fn normalize_stars_half_steps() {
+        assert_eq!(normalize_stars(0.0), Some(0.0));
+        assert_eq!(normalize_stars(0.5), Some(0.5));
+        assert_eq!(normalize_stars(2.5), Some(2.5));
+        assert_eq!(normalize_stars(5.0), Some(5.0));
+        assert_eq!(normalize_stars(0.25), None);
+        assert_eq!(normalize_stars(3.3), None);
+        assert_eq!(normalize_stars(5.5), None);
+        assert_eq!(normalize_stars(-1.0), None);
+        assert_eq!(normalize_stars(f64::NAN), None);
+        assert_eq!(normalize_stars(f64::INFINITY), None);
+    }
 
     #[test]
     fn write_custom_date_explicit_semantics() {

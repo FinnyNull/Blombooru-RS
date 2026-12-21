@@ -1022,6 +1022,101 @@ video:focus-visible {
     transform: rotate(180deg);
 }
 
+/* Star rating (shared per-media rating, half-star aware) */
+.star-rating {
+    display: inline-flex;
+    gap: 2px;
+    line-height: 0;
+    --star-size: 20px;
+}
+
+.star-rating .star {
+    position: relative;
+    display: inline-block;
+    width: var(--star-size);
+    height: var(--star-size);
+    flex-shrink: 0;
+}
+
+.star-rating .star svg {
+    width: var(--star-size);
+    height: var(--star-size);
+    display: block;
+}
+
+.star-rating .star-base path {
+    fill: color-mix(in srgb, var(--text) 35%, transparent);
+    stroke: rgba(0, 0, 0, 0.35);
+    stroke-width: 0.8;
+}
+
+.star-rating .star-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    overflow: hidden;
+}
+
+.star-rating .star-filled path {
+    fill: #fbbf24;
+    stroke: rgba(0, 0, 0, 0.35);
+    stroke-width: 0.8;
+}
+
+/* Interactive variant on the media page */
+.star-rating-input .star {
+    cursor: pointer;
+}
+
+/* Slot holding the clear (×) button + stars on the media page; the
+   button stays vertically centered with the star row. */
+.star-rating-slot {
+    display: inline-flex;
+    align-items: center;
+}
+
+/* Small clear (×) button to the left of the stars on the media page */
+.stars-clear-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    margin-right: 0.4rem;
+    font-size: 0.85rem;
+    line-height: 1;
+    color: var(--text-secondary, var(--text));
+    opacity: 0.6;
+    cursor: pointer;
+}
+
+.stars-clear-btn:hover {
+    opacity: 1;
+    color: var(--danger, #ef4444);
+}
+
+/* Shrink-wrapped box around a rated thumbnail; the star overlay pins
+   to this box's bottom edge (= the image's bottom border). */
+.star-anchor {
+    position: relative;
+    display: inline-block;
+    line-height: 0;
+    max-width: 100%;
+    max-height: 100%;
+}
+
+/* Read-only bottom-center overlay on gallery thumbnails */
+.star-rating-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 0.35rem;
+    pointer-events: none;
+    z-index: 5;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
+}
+
 /* Share icon overlay */
 .share-icon {
     position: absolute;

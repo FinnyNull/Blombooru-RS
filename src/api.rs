@@ -339,6 +339,23 @@ pub(crate) async fn fetch_media_by_id(pool: &PgPool, id: i32) -> Option<MediaRow
     .flatten()
 }
 
+/// Shared star ratings (Rust-only `blombooru_media_stars` table) for the
+/// given media ids. Missing/unrated media are simply absent from the map;
+/// a failed query (e.g. migration not yet applied) degrades to empty.
+pub(crate) async fn fetch_stars_map(pool: &PgPool, ids: &[i32]) -> HashMap<i32, f64> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows: Vec<(i32, f64)> = sqlx::query_as(
+        "SELECT media_id, stars FROM blombooru_media_stars WHERE media_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().collect()
+}
+
 /// Shared core for GET /api/media (list) and GET /api/search.
 async fn list_media(
     state: &Arc<AppState>,
@@ -473,9 +490,14 @@ async fn list_media(
     };
     let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
     let tags_map = fetch_media_tags(&pool, &ids).await;
+    let stars_map = fetch_stars_map(&pool, &ids).await;
     let items: Vec<Value> = rows
         .iter()
-        .map(|m| media_to_json(m, tags_map.get(&m.id)))
+        .map(|m| {
+            let mut v = media_to_json(m, tags_map.get(&m.id));
+            v["stars"] = json!(stars_map.get(&m.id).copied());
+            v
+        })
         .collect();
     let pages = if limit > 0 {
         ((total + limit - 1) / limit).max(1)
@@ -555,7 +577,9 @@ pub async fn media_detail(
         return err(StatusCode::NOT_FOUND, "Media not found");
     };
     let tags_map = fetch_media_tags(&pool, &[id]).await;
+    let stars_map = fetch_stars_map(&pool, &[id]).await;
     let mut result = media_to_json(&media, tags_map.get(&id));
+    result["stars"] = json!(stars_map.get(&id).copied());
     result["share_ai_metadata"] = json!(media.share_ai_metadata.unwrap_or(false));
     result["description_html"] = match &media.description {
         Some(d) if !d.is_empty() => {
@@ -1938,9 +1962,14 @@ pub async fn album_contents(
     };
     let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
     let tags_map = fetch_media_tags(&pool, &ids).await;
+    let stars_map = fetch_stars_map(&pool, &ids).await;
     let items: Vec<Value> = rows
         .iter()
-        .map(|m| media_to_json(m, tags_map.get(&m.id)))
+        .map(|m| {
+            let mut v = media_to_json(m, tags_map.get(&m.id));
+            v["stars"] = json!(stars_map.get(&m.id).copied());
+            v
+        })
         .collect();
 
     let children: Vec<(i32, String)> = sqlx::query_as(

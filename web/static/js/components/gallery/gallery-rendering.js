@@ -296,9 +296,23 @@ Object.assign(BaseGallery.prototype, {
         }
 
         const blurWrapperOrImg = window.wrapBlurThumbnail(img, media, item);
-        link.appendChild(blurWrapperOrImg);
 
-        const targetContainer = (blurWrapperOrImg === img) ? link : blurWrapperOrImg;
+        // When rated, wrap the thumbnail in a shrink-wrapped anchor box so
+        // the star overlay pins to the image's own bottom border (the grid
+        // item can be taller than the rendered image).
+        const hasStars = typeof media.stars === 'number' && media.stars > 0 && window.StarRating;
+        let starAnchor = null;
+        let targetContainer;
+        if (hasStars) {
+            starAnchor = document.createElement('div');
+            starAnchor.className = 'star-anchor';
+            starAnchor.appendChild(blurWrapperOrImg);
+            link.appendChild(starAnchor);
+            targetContainer = starAnchor;
+        } else {
+            link.appendChild(blurWrapperOrImg);
+            targetContainer = (blurWrapperOrImg === img) ? link : blurWrapperOrImg;
+        }
         if (window.setupGifPreview) {
             window.setupGifPreview(item, media, targetContainer, img, this.loadedGifs);
         }
@@ -380,6 +394,16 @@ Object.assign(BaseGallery.prototype, {
             shareIcon.className = 'share-icon w-6 h-6 flex items-center justify-center p-0';
             shareIcon.innerHTML = window.Icons.share({ size: 12 });
             item.appendChild(shareIcon);
+        }
+
+        // Shared star rating at the bottom-center of the image itself
+        // (display only; pointer-events are disabled so clicks still
+        // open the media).
+        if (hasStars) {
+            const starsOverlay = document.createElement('div');
+            starsOverlay.className = 'star-rating-overlay';
+            starsOverlay.innerHTML = window.StarRating.render(media.stars, { size: 18 });
+            starAnchor.appendChild(starsOverlay);
         }
 
         return item;

@@ -964,6 +964,8 @@
             "uploaded": "Uploaded",
             "duration": "Duration",
             "source": "Source",
+            "stars": "Stars",
+            "clear_stars": "Clear star rating",
             "description_placeholder": "Add a personal note or caption...",
             "save_description": "Save Description"
         },
@@ -1316,6 +1318,9 @@
             "description_updated": "Description updated successfully",
             "error_updating_description": "Error updating description",
             "rating_updated": "Rating updated successfully",
+            "stars_updated": "Stars updated successfully",
+            "stars_cleared": "Stars cleared",
+            "error_updating_stars": "Failed to update stars",
             "tags_added": "Added {count} predicted tag(s)"
         },
         "save_success": "Saved successfully",

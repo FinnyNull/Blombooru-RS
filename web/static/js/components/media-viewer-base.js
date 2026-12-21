@@ -158,6 +158,21 @@ class MediaViewerBase {
             `;
         }
 
+        if (media.stars !== undefined) {
+            const starsHtml = window.StarRating
+                ? window.StarRating.render(media.stars || 0, { size: 18 })
+                : escapeHtml(String(media.stars ?? ''));
+            const clearBtnHtml = (isAdmin && (media.stars || 0) > 0)
+                ? `<button type="button" class="stars-clear-btn" title="${escapeHtml(window.i18n.t('media.info.clear_stars'))}" aria-label="${escapeHtml(window.i18n.t('media.info.clear_stars'))}">&#215;</button>`
+                : '';
+            infoHTML += `
+                <div class="info-row items-center">
+                    <span class="flex-shrink-0">${window.i18n.t('media.info.stars')}</span>
+                    <span id="star-rating-slot" class="star-rating-slot${isAdmin ? ' star-rating-input' : ''}">${clearBtnHtml}${starsHtml}</span>
+                </div>
+            `;
+        }
+
         this.el('media-info-content').innerHTML = infoHTML;
     }
 
