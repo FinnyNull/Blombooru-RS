@@ -7,8 +7,11 @@
 //! the persistent background-job files under `data/ai_tagger_jobs/`.
 //!
 //! Inference runs through the `ort` crate with `load-dynamic`: the binary
-//! does not link ONNX Runtime. The CUDA images ship the runtime libraries
-//! on `LD_LIBRARY_PATH`; `ort::init_from` loads them explicitly. When
+//! does not link ONNX Runtime. The runtime libraries are downloaded on
+//! demand into `data/cuda-libs/` from Admin -> AI Tagger (pinned PyPI
+//! wheels, see the CUDA runtime section); `LD_LIBRARY_PATH` in the image
+//! already points there, and the process re-execs once after the first
+//! install so the loader sees the directories. When
 //! `BLOMBOORU_WD_TAGGER_DEVICE=cuda` the CUDA execution provider is required
 //! and its absence is a hard error — never a silent CPU fallback.
 
@@ -1272,50 +1275,782 @@ fn ort_lib_candidates() -> Vec<PathBuf> {
 }
 
 fn ort_env() -> Result<&'static ort::environment::Environment, String> {
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-    let cell = ENV.get_or_init(|| {
-        let mut last_err: Option<String> = None;
-        for cand in ort_lib_candidates() {
-            match ort::init_from(&cand) {
-                Ok(builder) => match builder.build() {
-                    Ok(env) => return Ok(env),
-                    Err(e) => {
-                        last_err = Some(format!(
-                            "ONNX Runtime init failed ({}): {e}",
-                            cand.display()
-                        ))
-                    }
-                },
+    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    // Cache successes only: a failure (e.g. the runtime not downloaded yet)
+    // must not poison later calls once the library becomes available.
+    let mut last_err: Option<String> = None;
+    for cand in ort_lib_candidates() {
+        match ort::init_from(&cand) {
+            Ok(builder) => match builder.build() {
+                Ok(env) => {
+                    let _ = ENV.set(env);
+                    return Ok(ENV
+                        .get()
+                        .expect("environment set above or by a racing thread"));
+                }
                 Err(e) => {
                     last_err = Some(format!(
-                        "failed to load ONNX Runtime from {}: {e}",
+                        "ONNX Runtime init failed ({}): {e}",
                         cand.display()
                     ));
                 }
-            }
-            // init_from loads the dylib globally on first success; a failed
-            // build() is terminal, a failed load lets us try the next path.
-            if last_err
-                .as_deref()
-                .map(|m| m.contains("init failed"))
-                .unwrap_or(false)
-            {
-                break;
+            },
+            Err(e) => {
+                last_err = Some(format!(
+                    "failed to load ONNX Runtime from {}: {e}",
+                    cand.display()
+                ));
             }
         }
-        Err(format!(
-            "ONNX Runtime library is not available (set ORT_DYLIB_PATH or use a CUDA image): {}",
-            last_err.unwrap_or_default()
-        ))
-    });
-    match cell {
-        Ok(env) => Ok(env),
-        Err(e) => Err(e.clone()),
+        // init_from loads the dylib globally on first success; a failed
+        // build() is terminal, a failed load lets us try the next path.
+        if last_err
+            .as_deref()
+            .map(|m| m.contains("init failed"))
+            .unwrap_or(false)
+        {
+            break;
+        }
     }
+    Err(format!(
+        "ONNX Runtime library is not available (download the CUDA runtime in Admin -> AI Tagger, or set ORT_DYLIB_PATH): {}",
+        last_err.unwrap_or_default()
+    ))
 }
 
 pub fn ort_available() -> bool {
     ort_env().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// CUDA runtime libraries: on-demand download from Admin -> AI Tagger
+//
+// The single `:latest` image ships without ONNX Runtime. The admin panel
+// offers two pinned runtime packs ("latest": onnxruntime-gpu 1.23.2 +
+// cuDNN 9.24; "legacy": onnxruntime-gpu 1.22.0 + cuDNN 9.10 for older
+// drivers). Each pack is fetched as pinned PyPI wheels (SHA-256 verified),
+// only their shared-library trees are extracted into data/cuda-libs/, and
+// the process re-execs itself so the loader starts with those directories
+// present in LD_LIBRARY_PATH (glibc prunes nonexistent search dirs at
+// startup, before app code runs).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaRuntimePin {
+    Latest,
+    Legacy,
+}
+
+impl CudaRuntimePin {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "latest" => Some(Self::Latest),
+            "legacy" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Legacy => "legacy",
+        }
+    }
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Latest => "latest-1.23.2",
+            Self::Legacy => "legacy-1.22.0",
+        }
+    }
+    fn wheels(self) -> Vec<&'static WheelSpec> {
+        match self {
+            Self::Latest => std::iter::once(&WHEEL_ORT_LATEST)
+                .chain(std::iter::once(&WHEEL_CUDNN_LATEST))
+                .chain(DEP_WHEELS.iter())
+                .collect(),
+            Self::Legacy => std::iter::once(&WHEEL_ORT_LEGACY)
+                .chain(std::iter::once(&WHEEL_CUDNN_LEGACY))
+                .chain(DEP_WHEELS.iter())
+                .collect(),
+        }
+    }
+    pub fn total_bytes(self) -> u64 {
+        self.wheels().iter().map(|w| w.size).sum()
+    }
+}
+
+struct WheelSpec {
+    file: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    size: u64,
+}
+
+static WHEEL_ORT_LATEST: WheelSpec = WheelSpec {
+    file: "onnxruntime_gpu-1.23.2-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    url: "https://files.pythonhosted.org/packages/cb/ae/39283748c68a96be4f5f8a9561e0e3ca92af1eae6c2b1c07fb1da5f65cd1/onnxruntime_gpu-1.23.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    sha256: "18de50c6c8eea50acc405ea13d299aec593e46478d7a22cd32cdbbdf7c42899d",
+    size: 300_525_411,
+};
+static WHEEL_ORT_LEGACY: WheelSpec = WheelSpec {
+    file: "onnxruntime_gpu-1.22.0-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    url: "https://files.pythonhosted.org/packages/27/76/81de592072d6a41553b1523e15447f0ef94392e8f4cb98fda42909f24f9b/onnxruntime_gpu-1.22.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    sha256: "965da7d33a54917e8e5176f292cc22640819f328370f4fb86087908745b03708",
+    size: 283_205_327,
+};
+static WHEEL_CUDNN_LATEST: WheelSpec = WheelSpec {
+    file: "nvidia_cudnn_cu12-9.24.0.43-py3-none-manylinux_2_27_x86_64.whl",
+    url: "https://files.pythonhosted.org/packages/10/13/b8887c869cf2471339a24b60d3c28e761facbb534935f572b61423371abb/nvidia_cudnn_cu12-9.24.0.43-py3-none-manylinux_2_27_x86_64.whl",
+    sha256: "f424192dd85e7d29f44be18df2dae4c80d32c67a29c0d42f5c283c40cfdf871c",
+    size: 799_083_985,
+};
+static WHEEL_CUDNN_LEGACY: WheelSpec = WheelSpec {
+    file: "nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+    url: "https://files.pythonhosted.org/packages/ba/51/e123d997aa098c61d029f76663dedbfb9bc8dcf8c60cbd6adbe42f76d049/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+    sha256: "949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8",
+    size: 706_758_467,
+};
+/// Shared `onnxruntime-gpu[cuda]` dependencies, identical for both pins
+/// (resolved versions recorded from the cuda-base images).
+static DEP_WHEELS: [WheelSpec; 6] = [
+    WheelSpec {
+        file: "nvidia_cublas_cu12-12.9.3.13-py3-none-manylinux_2_27_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/7b/ea/9b6c36aef90766eebb4763aded157039e797ae9789c9c216e960d1d3cd47/nvidia_cublas_cu12-12.9.3.13-py3-none-manylinux_2_27_x86_64.whl",
+        sha256: "d7d51055f161b317c7105ddaae90e71eda059026074ffef93cf7cde2886bfe72",
+        size: 581_217_458,
+    },
+    WheelSpec {
+        file: "nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/bc/46/a92db19b8309581092a3add7e6fceb4c301a3fd233969856a8cbf042cd3c/nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        sha256: "25bba2dfb01d48a9b59ca474a1ac43c6ebf7011f1b0b8cc44f54eb6ac48a96c3",
+        size: 3_493_179,
+    },
+    WheelSpec {
+        file: "nvidia_cufft_cu12-11.4.1.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/95/f4/61e6996dd20481ee834f57a8e9dca28b1869366a135e0d42e2aa8493bdd4/nvidia_cufft_cu12-11.4.1.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        sha256: "c67884f2a7d276b4b80eb56a79322a95df592ae5e765cf1243693365ccab4e28",
+        size: 200_877_592,
+    },
+    WheelSpec {
+        file: "nvidia_curand_cu12-10.3.10.19-py3-none-manylinux_2_27_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/31/44/193a0e171750ca9f8320626e8a1f2381e4077a65e69e2fb9708bd479e34a/nvidia_curand_cu12-10.3.10.19-py3-none-manylinux_2_27_x86_64.whl",
+        sha256: "49b274db4780d421bd2ccd362e1415c13887c53c214f0d4b761752b8f9f6aa1e",
+        size: 68_295_626,
+    },
+    WheelSpec {
+        file: "nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/b8/85/e4af82cc9202023862090bfca4ea827d533329e925c758f0cde964cb54b7/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        sha256: "210cf05005a447e29214e9ce50851e83fc5f4358df8b453155d5e1918094dcb4",
+        size: 89_568_129,
+    },
+    WheelSpec {
+        file: "nvidia_nvjitlink_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        url: "https://files.pythonhosted.org/packages/46/0c/c75bbfb967457a0b7670b8ad267bfc4fffdf341c074e0a80db06c24ccfd4/nvidia_nvjitlink_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        sha256: "e3f1171dbdc83c5932a45f0f4c99180a70de9bd2718c1ab77d14104f6d7147f9",
+        size: 39_748_338,
+    },
+];
+
+pub fn cuda_runtime_dir(ctx: &TaggerCtx) -> PathBuf {
+    ctx.data_dir.join("cuda-libs")
+}
+
+pub fn cuda_gpu_visible() -> bool {
+    cuda_device_visible()
+}
+
+/// Metadata for the two runtime packs, rendered (with translations) by the
+/// admin UI's CUDA runtime menu.
+pub fn cuda_flavors_info() -> Value {
+    let mut out = Vec::new();
+    for pin in [CudaRuntimePin::Latest, CudaRuntimePin::Legacy] {
+        out.push(json!({
+            "id": pin.id(),
+            "label_key": format!("admin.ai_tagger.cuda_runtime_{}", pin.id()),
+            "hint_key": format!("admin.ai_tagger.cuda_runtime_{}_hint", pin.id()),
+            "size_bytes": pin.total_bytes(),
+        }));
+    }
+    json!(out)
+}
+
+/// Installed pack ("latest" / "legacy") when the marker and required
+/// libraries are present, else None.
+pub fn cuda_installed_flavor(libs_dir: &Path) -> Option<&'static str> {
+    let raw = std::fs::read_to_string(libs_dir.join(".runtime-version")).ok()?;
+    let marker = raw.trim();
+    [CudaRuntimePin::Latest, CudaRuntimePin::Legacy]
+        .into_iter()
+        .find(|p| p.marker() == marker && cuda_libs_tree_ready(libs_dir))
+        .map(|p| p.id())
+}
+
+fn dir_has_prefix(dir: &Path, prefix: &str) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        })
+        .unwrap_or(false)
+}
+
+fn cuda_libs_tree_ready(libs_dir: &Path) -> bool {
+    libs_dir
+        .join("onnxruntime/capi/libonnxruntime_providers_cuda.so")
+        .is_file()
+        && libs_dir
+            .join("onnxruntime/capi/libonnxruntime_providers_shared.so")
+            .is_file()
+        && dir_has_prefix(&libs_dir.join("nvidia/cudnn/lib"), "libcudnn.so.9")
+        && dir_has_prefix(&libs_dir.join("nvidia/cublas/lib"), "libcublas.so.12")
+}
+
+fn cuda_runtime_ready(libs_dir: &Path, pin: CudaRuntimePin) -> bool {
+    std::fs::read_to_string(libs_dir.join(".runtime-version"))
+        .map(|s| s.trim() == pin.marker())
+        .unwrap_or(false)
+        && cuda_libs_tree_ready(libs_dir)
+}
+
+/// Map a wheel entry to its extraction target (relative path under the
+/// cuda-libs root), or None if the entry is not a runtime shared library
+/// we keep. Only `onnxruntime/capi/libonnxruntime*.so*` (minus the Python
+/// bindings) and `nvidia/<pkg>/lib/*.so*` are extracted.
+fn cuda_lib_target(entry_name: &str) -> Option<String> {
+    let normalized = entry_name.replace('\\', "/");
+    let rel = normalized.trim_start_matches("./");
+    if rel.starts_with('/') || rel.split('/').any(|c| c == "..") {
+        return None;
+    }
+    if let Some(rest) = rel.strip_prefix("onnxruntime/capi/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && rest.starts_with("libonnxruntime")
+            && rest.contains(".so")
+            && !rest.contains("pybind11")
+        {
+            return Some(rel.to_string());
+        }
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() == 4 && parts[0] == "nvidia" && parts[2] == "lib" && parts[3].contains(".so") {
+        return Some(rel.to_string());
+    }
+    None
+}
+
+fn extract_wheel_libs(wheel_path: &Path, dest_root: &Path) -> Result<usize, String> {
+    let file = std::fs::File::open(wheel_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = cuda_lib_target(entry.name()) else {
+            continue;
+        };
+        let dest = dest_root.join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        #[cfg(unix)]
+        let is_symlink = entry
+            .unix_mode()
+            .map(|m| (m & 0o170000) == 0o120000)
+            .unwrap_or(false);
+        #[cfg(not(unix))]
+        let is_symlink = false;
+        if is_symlink {
+            // Wheel soname links (libcudnn.so.9 -> libcudnn.so.9.24.0.43):
+            // only same-directory bare filenames are honoured.
+            #[cfg(unix)]
+            {
+                let mut target = String::new();
+                entry
+                    .read_to_string(&mut target)
+                    .map_err(|e| e.to_string())?;
+                let target = target.trim();
+                if target.is_empty()
+                    || target.contains('/')
+                    || target.contains('\\')
+                    || target == ".."
+                {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&dest);
+                std::os::unix::fs::symlink(target, &dest).map_err(|e| e.to_string())?;
+                count += 1;
+                continue;
+            }
+            #[cfg(not(unix))]
+            continue;
+        }
+        let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        drop(out);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn download_wheel_blocking(
+    spec: &WheelSpec,
+    dir: &Path,
+    on_progress: &dyn Fn(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(spec.url)
+        .send()
+        .map_err(|e| format!("CUDA wheel download failed for {}: {e}", spec.file))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "CUDA wheel download failed for {}: HTTP {}",
+            spec.file,
+            resp.status()
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("tmp-{}", spec.file));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut buf = [0u8; 131_072];
+    let read_result: Result<(), String> = (|| {
+        loop {
+            if cancelled() {
+                return Err("Cancelled".to_string());
+            }
+            let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            downloaded += n as u64;
+            on_progress(downloaded);
+        }
+        Ok(())
+    })();
+    if let Err(e) = read_result {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    if downloaded != spec.size {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "CUDA wheel {} incomplete: got {downloaded} of {} bytes",
+            spec.file, spec.size
+        ));
+    }
+    let digest = hex::encode(hasher.finalize());
+    if digest != spec.sha256 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("CUDA wheel {} SHA-256 mismatch", spec.file));
+    }
+    let dest = dir.join(spec.file);
+    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+fn cuda_ensure_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Re-exec the current process (same PID) after a short delay so the new
+/// loader startup sees the just-downloaded cuda-libs directories in
+/// LD_LIBRARY_PATH. No-op on non-unix targets.
+pub fn schedule_process_reexec() {
+    #[cfg(unix)]
+    {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let exe =
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/app/blombooru-rs"));
+            let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let mut cmd = std::process::Command::new(&exe);
+            if args.len() > 1 {
+                cmd.args(&args[1..]);
+            }
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            tracing::error!("failed to restart process after CUDA runtime change: {err}");
+        });
+    }
+}
+
+/// Remove the installed runtime pack and any download scratch dirs.
+/// Returns whether a pack was installed. The caller schedules a re-exec
+/// when this returns `true` so the loaded libraries are dropped.
+pub fn remove_cuda_runtime(ctx: &TaggerCtx) -> Result<bool, String> {
+    let libs = cuda_runtime_dir(ctx);
+    let had = libs.exists();
+    for d in [
+        "cuda-libs",
+        "cuda-libs.staging",
+        "cuda-libs.wheels-tmp",
+        "cuda-libs.old",
+    ] {
+        let p = ctx.data_dir.join(d);
+        if p.exists() {
+            std::fs::remove_dir_all(&p)
+                .map_err(|e| format!("failed to remove {}: {e}", p.display()))?;
+        }
+    }
+    Ok(had)
+}
+
+fn ensure_cuda_runtime_libs_with(
+    ctx: &TaggerCtx,
+    pin: CudaRuntimePin,
+    wheels: &[&WheelSpec],
+    on_status: &dyn Fn(Value),
+    cancelled: &dyn Fn() -> bool,
+    restart_after_download: bool,
+) -> Result<(), String> {
+    let libs_dir = cuda_runtime_dir(ctx);
+    if cuda_runtime_ready(&libs_dir, pin) {
+        on_status(json!({"state": "ready", "flavor": pin.id(), "percent": 100.0}));
+        return Ok(());
+    }
+    let _guard = cuda_ensure_lock()
+        .lock()
+        .map_err(|_| "CUDA runtime lock poisoned".to_string())?;
+    if cuda_runtime_ready(&libs_dir, pin) {
+        on_status(json!({"state": "ready", "flavor": pin.id(), "percent": 100.0}));
+        return Ok(());
+    }
+    let data_dir = ctx.data_dir.clone();
+    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    let staging = data_dir.join("cuda-libs.staging");
+    let wheels_tmp = data_dir.join("cuda-libs.wheels-tmp");
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&wheels_tmp);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&wheels_tmp).map_err(|e| e.to_string())?;
+    let total: u64 = wheels.iter().map(|w| w.size).sum();
+    let work: Result<(), String> = (|| {
+        let mut cumulative: u64 = 0;
+        for spec in wheels {
+            if cancelled() {
+                return Err("Cancelled".to_string());
+            }
+            on_status(json!({
+                "state": "downloading",
+                "flavor": pin.id(),
+                "file": spec.file,
+                "downloaded_bytes": cumulative,
+                "total_bytes": total,
+                "percent": if total > 0 { (cumulative as f64 / total as f64 * 100.0).min(99.9) } else { 0.0 },
+            }));
+            let base = cumulative;
+            let wheel = download_wheel_blocking(
+                spec,
+                &wheels_tmp,
+                &|n| {
+                    let downloaded = base + n;
+                    on_status(json!({
+                        "state": "downloading",
+                        "flavor": pin.id(),
+                        "file": spec.file,
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": total,
+                        "percent": if total > 0 { (downloaded as f64 / total as f64 * 100.0).min(99.9) } else { 0.0 },
+                    }));
+                },
+                cancelled,
+            )?;
+            if cancelled() {
+                return Err("Cancelled".to_string());
+            }
+            on_status(json!({"state": "extracting", "flavor": pin.id(), "file": spec.file, "percent": 100.0}));
+            let extracted = extract_wheel_libs(&wheel, &staging)?;
+            let _ = std::fs::remove_file(&wheel);
+            if extracted == 0 {
+                return Err(format!("CUDA wheel {} contained no libraries", spec.file));
+            }
+            cumulative += spec.size;
+        }
+        if cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        if !cuda_libs_tree_ready(&staging) {
+            return Err("extracted CUDA runtime is missing required libraries".to_string());
+        }
+        std::fs::write(staging.join(".runtime-version"), pin.marker())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = work {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&wheels_tmp);
+        if cancelled() {
+            on_status(json!({"state": "cancelled", "flavor": pin.id()}));
+        } else {
+            on_status(json!({"state": "error", "flavor": pin.id(), "detail": e}));
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&wheels_tmp);
+    let old = data_dir.join("cuda-libs.old");
+    let _ = std::fs::remove_dir_all(&old);
+    let had_old = libs_dir.exists();
+    if had_old {
+        std::fs::rename(&libs_dir, &old).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = std::fs::rename(&staging, &libs_dir) {
+        if had_old {
+            let _ = std::fs::rename(&old, &libs_dir);
+        }
+        on_status(json!({"state": "error", "flavor": pin.id(), "detail": e.to_string()}));
+        return Err(e.to_string());
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    if restart_after_download {
+        on_status(json!({"state": "restarting", "flavor": pin.id(), "percent": 100.0}));
+        schedule_process_reexec();
+        return Ok(());
+    }
+    on_status(json!({"state": "ready", "flavor": pin.id(), "percent": 100.0}));
+    Ok(())
+}
+
+/// Blocking entry point for the admin "download CUDA runtime" action;
+/// call via `spawn_blocking`. Progress/terminal states are published via
+/// `svc.set_cuda_runtime_status`.
+pub fn cuda_runtime_download_blocking(ctx: &TaggerCtx, svc: &TaggerService, pin: CudaRuntimePin) {
+    let on_status = |v: Value| svc.set_cuda_runtime_status(v);
+    let cancelled = || svc.cuda_runtime_cancel_requested();
+    let _ = ensure_cuda_runtime_libs_with(ctx, pin, &pin.wheels(), &on_status, &cancelled, true);
+}
+
+#[cfg(test)]
+mod cuda_runtime_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn wheel_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("blombooru-cuda-test-{tag}-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn pin_parse_and_wheel_pins() {
+        assert_eq!(
+            CudaRuntimePin::parse("latest"),
+            Some(CudaRuntimePin::Latest)
+        );
+        assert_eq!(
+            CudaRuntimePin::parse(" Legacy "),
+            Some(CudaRuntimePin::Legacy)
+        );
+        assert_eq!(CudaRuntimePin::parse("cpu"), None);
+        assert_eq!(CudaRuntimePin::parse(""), None);
+        let latest = CudaRuntimePin::Latest.wheels();
+        let legacy = CudaRuntimePin::Legacy.wheels();
+        assert_eq!(latest.len(), 8);
+        assert_eq!(legacy.len(), 8);
+        assert!(latest[0].file.contains("1.23.2"));
+        assert!(legacy[0].file.contains("1.22.0"));
+        assert_eq!(latest[1].sha256, WHEEL_CUDNN_LATEST.sha256);
+        assert_eq!(legacy[1].sha256, WHEEL_CUDNN_LEGACY.sha256);
+        assert_eq!(latest[2].sha256, legacy[2].sha256);
+        assert_eq!(latest.iter().map(|w| w.size).sum::<u64>(), 2_082_809_718);
+        assert_eq!(legacy.iter().map(|w| w.size).sum::<u64>(), 1_973_164_116);
+        assert_eq!(CudaRuntimePin::Latest.total_bytes(), 2_082_809_718);
+    }
+
+    #[test]
+    fn cuda_lib_target_cases() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            cuda_lib_target("onnxruntime/capi/libonnxruntime.so.1.23.2"),
+            some("onnxruntime/capi/libonnxruntime.so.1.23.2")
+        );
+        assert_eq!(
+            cuda_lib_target("onnxruntime/capi/libonnxruntime_providers_cuda.so"),
+            some("onnxruntime/capi/libonnxruntime_providers_cuda.so")
+        );
+        assert_eq!(
+            cuda_lib_target(
+                "onnxruntime/capi/onnxruntime_pybind11_state.cpython-312-x86_64-linux-gnu.so"
+            ),
+            None
+        );
+        assert_eq!(cuda_lib_target("onnxruntime/__init__.py"), None);
+        assert_eq!(
+            cuda_lib_target("nvidia/cudnn/lib/libcudnn.so.9"),
+            some("nvidia/cudnn/lib/libcudnn.so.9")
+        );
+        assert_eq!(
+            cuda_lib_target("nvidia/cublas/lib/libcublasLt.so.12"),
+            some("nvidia/cublas/lib/libcublasLt.so.12")
+        );
+        assert_eq!(cuda_lib_target("nvidia/cudnn/include/cudnn.h"), None);
+        assert_eq!(cuda_lib_target("nvidia/cudnn/bin/ptxas"), None);
+        assert_eq!(cuda_lib_target("../evil/libonnxruntime.so"), None);
+        assert_eq!(cuda_lib_target("onnxruntime/capi/../../evil.so"), None);
+        assert_eq!(cuda_lib_target("/abs/libonnxruntime.so"), None);
+    }
+
+    #[test]
+    fn ensure_downloads_extracts_and_then_skips() {
+        let ort_zip = wheel_zip(&[
+            (
+                "onnxruntime/capi/libonnxruntime.so.1.23.2",
+                b"ORTLIB".as_slice(),
+            ),
+            (
+                "onnxruntime/capi/libonnxruntime_providers_cuda.so",
+                b"PROVIDER".as_slice(),
+            ),
+            (
+                "onnxruntime/capi/libonnxruntime_providers_shared.so",
+                b"SHARED".as_slice(),
+            ),
+            (
+                "onnxruntime/capi/onnxruntime_pybind11_state.so",
+                b"SKIP".as_slice(),
+            ),
+            ("onnxruntime/__init__.py", b"SKIP".as_slice()),
+        ]);
+        let nv_zip = wheel_zip(&[
+            (
+                "nvidia/cudnn/lib/libcudnn.so.9.24.0.43",
+                b"CUDNN".as_slice(),
+            ),
+            ("nvidia/cublas/lib/libcublas.so.12", b"CUBLAS".as_slice()),
+            ("nvidia/cudnn/include/cudnn.h", b"SKIP".as_slice()),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Vec<(String, Vec<u8>)> = vec![
+            ("ort.whl".into(), ort_zip.clone()),
+            ("nv.whl".into(), nv_zip.clone()),
+        ];
+        let server = std::thread::spawn(move || {
+            for _ in 0..routes.len() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req);
+                let body = if text.contains("ort.whl") {
+                    &routes[0].1
+                } else {
+                    &routes[1].1
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let spec = |file: &str, url: String, bytes: &[u8]| WheelSpec {
+            file: leak(file.to_string()),
+            url: leak(url),
+            sha256: leak(hex::encode(Sha256::digest(bytes))),
+            size: bytes.len() as u64,
+        };
+        let s1 = spec(
+            "ort.whl",
+            format!("http://127.0.0.1:{port}/ort.whl"),
+            &ort_zip,
+        );
+        let s2 = spec("nv.whl", format!("http://127.0.0.1:{port}/nv.whl"), &nv_zip);
+        let root = temp_root("ensure");
+        let ctx = TaggerCtx {
+            models_dir: root.join("models"),
+            custom_models_dir: root.join("custom"),
+            data_dir: root.join("data"),
+        };
+        let wheels: [&WheelSpec; 2] = [&s1, &s2];
+        ensure_cuda_runtime_libs_with(
+            &ctx,
+            CudaRuntimePin::Latest,
+            &wheels,
+            &|_| {},
+            &|| false,
+            false,
+        )
+        .unwrap();
+        server.join().unwrap();
+        let libs = cuda_runtime_dir(&ctx);
+        assert!(libs
+            .join("onnxruntime/capi/libonnxruntime_providers_cuda.so")
+            .is_file());
+        assert_eq!(
+            std::fs::read(libs.join("nvidia/cudnn/lib/libcudnn.so.9.24.0.43")).unwrap(),
+            b"CUDNN"
+        );
+        assert!(!libs.join("onnxruntime/__init__.py").exists());
+        assert!(!libs
+            .join("onnxruntime/capi/onnxruntime_pybind11_state.so")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(libs.join(".runtime-version")).unwrap(),
+            CudaRuntimePin::Latest.marker()
+        );
+        assert_eq!(cuda_installed_flavor(&libs), Some("latest"));
+        // Second call: ready, performs no further downloads.
+        ensure_cuda_runtime_libs_with(
+            &ctx,
+            CudaRuntimePin::Latest,
+            &wheels,
+            &|_| {},
+            &|| false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cuda_runtime_dir(&ctx), libs);
+        assert!(remove_cuda_runtime(&ctx).unwrap());
+        assert!(!libs.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 fn cuda_provider_available() -> bool {
@@ -1410,7 +2145,7 @@ fn resolve_providers() -> Result<(Vec<ort::ep::ExecutionProviderDispatch>, Strin
             if !cuda_provider_available() {
                 return Err(
                     "BLOMBOORU_WD_TAGGER_DEVICE=cuda was set, but this ONNX Runtime build has no \
-                     CUDAExecutionProvider. Are you running the -cuda image / installed onnxruntime-gpu?"
+                     CUDAExecutionProvider. Download the CUDA runtime in Admin -> AI Tagger (or install onnxruntime-gpu)."
                         .into(),
                 );
             }
@@ -1865,6 +2600,10 @@ pub struct LoadedModel {
 pub struct ServiceInner {
     loaded: Mutex<Option<LoadedModel>>,
     downloads: Mutex<HashMap<String, Arc<DownloadTask>>>,
+    /// Status of the last CUDA-runtime download ({state, flavor, percent}).
+    cuda_runtime_status: Mutex<Value>,
+    /// Set by the cancel endpoint; polled by the download loop.
+    cuda_runtime_cancel: AtomicBool,
     /// Serializes whole local-inference pipelines (sample + prepare + run).
     /// Holding it only around `session.run` still lets concurrent requests
     /// pile up decoded images and prepared f32 tensors before queueing on
@@ -1991,6 +2730,8 @@ impl TaggerService {
         let inner = Arc::new(ServiceInner {
             loaded: Mutex::new(None),
             downloads: Mutex::new(HashMap::new()),
+            cuda_runtime_status: Mutex::new(json!({"state": "idle"})),
+            cuda_runtime_cancel: AtomicBool::new(false),
             inference_lock: Mutex::new(()),
             load_lock: Mutex::new(()),
             last_used: Mutex::new(Instant::now()),
@@ -2103,6 +2844,42 @@ impl TaggerService {
 
     pub fn unregister_download(&self, model: &str) {
         self.downloads.lock().unwrap().remove(model);
+    }
+
+    pub fn set_cuda_runtime_status(&self, value: Value) {
+        if let Ok(mut g) = self.cuda_runtime_status.lock() {
+            *g = value;
+        }
+    }
+
+    pub fn cuda_runtime_status(&self) -> Value {
+        self.cuda_runtime_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| json!({"state": "unknown"}))
+    }
+
+    /// True while a download/extract/restart is in flight (menu shows
+    /// progress and a cancel action instead of the flavor choices).
+    pub fn cuda_runtime_is_busy(&self) -> bool {
+        matches!(
+            self.cuda_runtime_status()
+                .get("state")
+                .and_then(Value::as_str),
+            Some("downloading") | Some("extracting") | Some("restarting")
+        )
+    }
+
+    pub fn cuda_runtime_cancel_requested(&self) -> bool {
+        self.cuda_runtime_cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn request_cuda_runtime_cancel(&self) {
+        self.cuda_runtime_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset_cuda_runtime_cancel(&self) {
+        self.cuda_runtime_cancel.store(false, Ordering::SeqCst);
     }
 
     pub fn cancel_download(&self, model: &str) {

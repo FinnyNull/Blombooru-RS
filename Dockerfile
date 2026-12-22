@@ -23,12 +23,15 @@ COPY --from=builder /blombooru-rs /blombooru-rs
 
 # --- Prebuilt release targets ----------------------------------------------
 # release.yml downloads the compiled binary to dist/blombooru-rs before
-# building these targets. The CUDA targets start from the runtime base images
-# published by .github/workflows/cuda-base.yml so the multi-GB NVIDIA wheels
-# are not reinstalled on every release.
+# building this target. There is a single image (`:latest`): the AI tagger's
+# CUDA runtime libraries are downloaded on demand from Admin -> AI Tagger
+# into data/cuda-libs/ (see src/ai_tagger.rs), so no multi-GB CUDA image is
+# needed. LD_LIBRARY_PATH is declared here so the search path exists from
+# process start, before the libraries arrive; the app re-execs itself after
+# the first download so the loader picks the directories up.
 FROM debian:bookworm-slim AS runtime-base
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 \
  && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 appuser \
  && mkdir -p /app/media/original /app/media/thumbnails /app/media/transcoded \
@@ -38,6 +41,7 @@ RUN useradd -m -u 1000 appuser \
  && chown -R appuser:appuser /app
 WORKDIR /app
 ENV BLOMBOORU_BASE_DIR=/app
+ENV LD_LIBRARY_PATH=/app/data/cuda-libs/onnxruntime/capi:/app/data/cuda-libs/nvidia/cudnn/lib:/app/data/cuda-libs/nvidia/cublas/lib:/app/data/cuda-libs/nvidia/cuda_runtime/lib:/app/data/cuda-libs/nvidia/cuda_nvrtc/lib:/app/data/cuda-libs/nvidia/cufft/lib:/app/data/cuda-libs/nvidia/curand/lib
 EXPOSE 8000
 CMD ["/app/blombooru-rs"]
 
@@ -46,23 +50,8 @@ COPY dist/blombooru-rs /app/blombooru-rs
 COPY web /app/web
 USER appuser
 
-# Recent CUDA runtime (onnxruntime-gpu 1.23.2 / cuDNN 9.24.0.43).
-FROM ghcr.io/finnynull/blombooru-rs:cuda-base-latest AS cuda-latest-prebuilt
-USER root
-COPY dist/blombooru-rs /app/blombooru-rs
-COPY web /app/web
-USER appuser
-
-# Legacy CUDA runtime for older drivers/GPUs (onnxruntime-gpu 1.22.0 / cuDNN 9.10.2.21).
-FROM ghcr.io/finnynull/blombooru-rs:cuda-base-legacy AS cuda-legacy-prebuilt
-USER root
-COPY dist/blombooru-rs /app/blombooru-rs
-COPY web /app/web
-USER appuser
-
-# --- Default target (plain image, built from source) -----------------------
-# Keep last so plain `docker build .` builds this without needing dist/ or the
-# published CUDA runtime base images.
+# --- Default target (built from source) ------------------------------------
+# Keep last so plain `docker build .` builds this without needing dist/.
 FROM runtime-base AS final
 COPY --from=builder /blombooru-rs /app/blombooru-rs
 COPY web /app/web

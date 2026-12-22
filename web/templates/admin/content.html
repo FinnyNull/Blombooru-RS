@@ -1058,6 +1058,14 @@
             <button type="button" class="btn w-full md:w-auto px-6 cursor-pointer" id="test-ai-tagger-btn">
                 {{ t('admin.ai_tagger.test_model') }}
             </button>
+            <div id="cuda-runtime-wrap" class="cuda-runtime-wrap">
+                <button type="button" class="btn w-full md:w-auto px-4 cursor-pointer flex items-center justify-center gap-1"
+                    id="cuda-runtime-btn" aria-haspopup="true" aria-expanded="false">
+                    <span id="cuda-runtime-btn-label">{{ t('admin.ai_tagger.cuda_runtime') }}</span>
+                    {{ chevron_down_icon(size=12, extra='aria-hidden="true"') }}
+                </button>
+                <div id="cuda-runtime-menu" class="cuda-runtime-menu" style="display: none;" role="menu"></div>
+            </div>
         </div>
 
         <div id="wd-model-test-result" class="mt-4 p-4 border bg text-xs space-y-3" style="display: none;" role="status"

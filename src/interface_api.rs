@@ -3344,6 +3344,122 @@ pub async fn ai_tagger_status(
     Json(body).into_response()
 }
 
+/// GET /api/ai-tagger/cuda-runtime — installed runtime pack, GPU
+/// visibility, available flavors and the status of an in-flight download.
+pub async fn ai_tagger_cuda_runtime_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = admin_auth(&state, &headers, &params).await {
+        return r;
+    }
+    let (ctx, _wd) = ai_ctx(&state).await;
+    let libs_dir = ai_tagger::cuda_runtime_dir(&ctx);
+    Json(json!({
+        "installed": ai_tagger::cuda_installed_flavor(&libs_dir),
+        "status": state.ai_tagger.cuda_runtime_status(),
+        "busy": state.ai_tagger.cuda_runtime_is_busy(),
+        "gpu_visible": ai_tagger::cuda_gpu_visible(),
+        "ort_available": ai_tagger::ort_available(),
+        "flavors": ai_tagger::cuda_flavors_info(),
+    }))
+    .into_response()
+}
+
+/// POST /api/ai-tagger/cuda-runtime/download {"flavor":"latest"|"legacy"}
+/// Starts the background download; progress is polled via the GET above.
+pub async fn ai_tagger_cuda_runtime_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
+        return r;
+    }
+    let flavor = payload
+        .get("flavor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let Some(pin) = ai_tagger::CudaRuntimePin::parse(&flavor) else {
+        return err(StatusCode::BAD_REQUEST, "Unknown CUDA runtime flavor");
+    };
+    if state.ai_tagger.cuda_runtime_is_busy() {
+        return err(
+            StatusCode::CONFLICT,
+            "A CUDA runtime download is already in progress",
+        );
+    }
+    let (ctx, _wd) = ai_ctx(&state).await;
+    state.ai_tagger.reset_cuda_runtime_cancel();
+    state.ai_tagger.set_cuda_runtime_status(json!({
+        "state": "downloading",
+        "flavor": pin.id(),
+        "percent": 0.0,
+        "downloaded_bytes": 0u64,
+        "total_bytes": pin.total_bytes(),
+    }));
+    let svc = state.ai_tagger.clone();
+    let ctx2 = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        ai_tagger::cuda_runtime_download_blocking(&ctx2, &svc, pin);
+    });
+    Json(json!({"started": true, "flavor": pin.id()})).into_response()
+}
+
+/// POST /api/ai-tagger/cuda-runtime/cancel — cancels an in-flight download.
+pub async fn ai_tagger_cuda_runtime_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
+        return r;
+    }
+    let busy = state.ai_tagger.cuda_runtime_is_busy();
+    if busy {
+        state.ai_tagger.request_cuda_runtime_cancel();
+    }
+    Json(json!({"cancelling": busy})).into_response()
+}
+
+/// DELETE /api/ai-tagger/cuda-runtime — removes the installed runtime pack.
+pub async fn ai_tagger_cuda_runtime_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = admin_strict_auth(&state, &headers, &params).await {
+        return r;
+    }
+    if state.ai_tagger.cuda_runtime_is_busy() {
+        return err(
+            StatusCode::CONFLICT,
+            "A CUDA runtime download is already in progress",
+        );
+    }
+    let (ctx, _wd) = ai_ctx(&state).await;
+    match ai_tagger::remove_cuda_runtime(&ctx) {
+        Ok(had) => {
+            if had {
+                state
+                    .ai_tagger
+                    .set_cuda_runtime_status(json!({"state": "restarting", "reason": "removed"}));
+                ai_tagger::schedule_process_reexec();
+            } else {
+                state
+                    .ai_tagger
+                    .set_cuda_runtime_status(json!({"state": "idle"}));
+            }
+            Json(json!({"removed": had})).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
 pub async fn ai_tagger_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

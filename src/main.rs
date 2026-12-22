@@ -1351,6 +1351,19 @@ async fn main() -> anyhow::Result<()> {
             get(interface_api::ai_tagger_status),
         )
         .route(
+            "/api/ai-tagger/cuda-runtime",
+            get(interface_api::ai_tagger_cuda_runtime_get)
+                .delete(interface_api::ai_tagger_cuda_runtime_delete),
+        )
+        .route(
+            "/api/ai-tagger/cuda-runtime/download",
+            post(interface_api::ai_tagger_cuda_runtime_download),
+        )
+        .route(
+            "/api/ai-tagger/cuda-runtime/cancel",
+            post(interface_api::ai_tagger_cuda_runtime_cancel),
+        )
+        .route(
             "/api/ai-tagger/models",
             get(interface_api::ai_tagger_models),
         )

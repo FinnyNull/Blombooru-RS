@@ -1,7 +1,7 @@
-# GPU passthrough for Docker (optional).
-# Usage: in compose.yml set the `web` image to
-# ghcr.io/finnynull/blombooru-rs:latest-cuda (or :legacy-cuda), uncomment the
-# `extends:` block under `web`, then `docker compose up -d`.
+# GPU passthrough for Docker. Enabled by default for the `web` service in
+# compose.yml; comment out the `extends:` block there if you have no NVIDIA
+# GPU / NVIDIA Container Toolkit (the app works fine without a GPU, and the
+# AI tagger runtime is downloaded from Admin -> AI Tagger).
 services:
   cpu: {}
 

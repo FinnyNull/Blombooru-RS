@@ -33,7 +33,7 @@ futures-core = "0.3"
 tar = "0.4"
 flate2 = "1"
 # HTTP client for URL/booru imports (rustls TLS + SOCKS proxy support).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "cookies", "multipart", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "cookies", "multipart", "json", "blocking"] }
 # f16 tensor conversion for fp16 ONNX models (already pulled in transitively
 # by ort's `half` feature; named directly here to convert input/output data).
 half = "2"

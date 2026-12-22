@@ -1,11 +1,11 @@
 services:
   web:
     image: ghcr.io/finnynull/blombooru-rs:latest
-    # GPU (optional): change the image above to :latest-cuda (or
-    # :legacy-cuda), then uncomment:
-    # extends:
-    #   file: hwaccel.yml
-    #   service: cuda
+    # GPU passthrough: comment out this block if you have no NVIDIA GPU /
+    # NVIDIA Container Toolkit installed (Docker otherwise fails to start).
+    extends:
+      file: hwaccel.yml
+      service: cuda
     ports: ["${APP_PORT:-8000}:${APP_PORT:-8000}"]
     env_file: [.env]
     environment:

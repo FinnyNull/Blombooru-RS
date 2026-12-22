@@ -1,7 +1,8 @@
 [Container]
 Image=ghcr.io/finnynull/blombooru-rs:latest
-# GPU (optional): change Image to :latest-cuda (or :legacy-cuda) and uncomment:
-#AddDevice=nvidia.com/gpu=all
+# GPU passthrough (requires the NVIDIA Container Toolkit/CDI on the host;
+# comment out AddDevice if you have no NVIDIA GPU):
+AddDevice=nvidia.com/gpu=all
 ContainerName=blombooru-web
 Network=blombooru.network
 EnvironmentFile=%h/blombooru/.env

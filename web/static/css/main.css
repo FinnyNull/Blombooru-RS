@@ -1696,3 +1696,104 @@ input.search-drop-active {
 .media-album-item.is-active {
     border-left-color: var(--primary-color);
 }
+
+/* CUDA runtime download menu (Admin -> AI Tagger) */
+.cuda-runtime-wrap {
+    position: relative;
+    width: 100%;
+}
+
+@media (min-width: 768px) {
+    .cuda-runtime-wrap {
+        margin-left: auto;
+        width: auto;
+    }
+}
+
+.cuda-runtime-menu {
+    position: absolute;
+    right: 0;
+    top: 100%;
+    margin-top: 4px;
+    min-width: 300px;
+    max-width: min(92vw, 380px);
+    z-index: 50;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    padding: 0.35rem 0;
+    text-align: left;
+}
+
+.cuda-runtime-menu .cuda-rt-head {
+    padding: 0.35rem 0.75rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.cuda-runtime-menu .cuda-rt-item {
+    display: block;
+    width: 100%;
+    padding: 0.45rem 0.75rem;
+    font-size: 0.7rem;
+    text-align: left;
+    cursor: pointer;
+    background: none;
+    border: none;
+    color: var(--text);
+}
+
+.cuda-runtime-menu .cuda-rt-item:hover {
+    background: var(--surface-light);
+}
+
+.cuda-runtime-menu .cuda-rt-item-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+}
+
+.cuda-runtime-menu .cuda-rt-item-meta {
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.cuda-runtime-menu .cuda-rt-item-hint {
+    display: block;
+    margin-top: 0.15rem;
+    color: var(--text-secondary);
+}
+
+.cuda-runtime-menu .cuda-rt-danger {
+    color: var(--danger);
+}
+
+.cuda-runtime-menu .cuda-rt-note {
+    padding: 0.35rem 0.75rem 0.2rem;
+    border-top: 1px solid var(--border);
+    margin-top: 0.25rem;
+    font-size: 0.65rem;
+    color: var(--text-secondary);
+}
+
+.cuda-runtime-menu .cuda-rt-error {
+    padding: 0.35rem 0.75rem;
+    font-size: 0.68rem;
+    color: var(--danger);
+    word-break: break-word;
+}
+
+.cuda-runtime-menu .cuda-rt-progress {
+    height: 6px;
+    margin: 0.25rem 0.75rem 0.4rem;
+    background: var(--surface-light);
+    overflow: hidden;
+}
+
+.cuda-runtime-menu .cuda-rt-progress-bar {
+    height: 100%;
+    background: var(--primary-color);
+    transition: width 0.2s ease;
+}

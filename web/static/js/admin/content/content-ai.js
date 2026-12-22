@@ -529,6 +529,7 @@
                 const data = await res.json();
 
                 this.initWDAdvancedControls();
+                this.initCudaRuntimeControls();
 
                 const generalEl = document.getElementById('wd-general-threshold');
                 if (generalEl && data.general_threshold != null) generalEl.value = data.general_threshold;
@@ -1450,6 +1451,244 @@
             } catch (e) {
                 app.showNotification(e.message, 'error');
             }
+        },
+
+        // -------------------- CUDA runtime (on-demand AI runtime) --------------------
+
+        initCudaRuntimeControls() {
+            if (this.cudaRuntimeControlsBound) return;
+            const btn = document.getElementById('cuda-runtime-btn');
+            if (!btn) return;
+            this.cudaRuntimeControlsBound = true;
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.toggleCudaRuntimeMenu();
+            });
+            document.addEventListener('click', (e) => {
+                const wrap = document.getElementById('cuda-runtime-wrap');
+                if (wrap && !wrap.contains(e.target)) this.closeCudaRuntimeMenu();
+            });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') this.closeCudaRuntimeMenu();
+            });
+            this.loadCudaRuntimeStatus();
+        },
+
+        toggleCudaRuntimeMenu() {
+            const menu = document.getElementById('cuda-runtime-menu');
+            if (!menu) return;
+            if (menu.style.display !== 'none') {
+                this.closeCudaRuntimeMenu();
+                return;
+            }
+            this.renderCudaRuntimeMenu();
+            menu.style.display = 'block';
+            document.getElementById('cuda-runtime-btn')?.setAttribute('aria-expanded', 'true');
+        },
+
+        closeCudaRuntimeMenu() {
+            const menu = document.getElementById('cuda-runtime-menu');
+            if (menu) menu.style.display = 'none';
+            document.getElementById('cuda-runtime-btn')?.setAttribute('aria-expanded', 'false');
+        },
+
+        _formatRuntimeBytes(sizeBytes) {
+            const n = Number(sizeBytes);
+            if (!Number.isFinite(n) || n <= 0) return '';
+            const gb = n / (1024 * 1024 * 1024);
+            if (gb >= 1) return `${gb.toFixed(2)} GB`;
+            return `${(n / (1024 * 1024)).toFixed(0)} MB`;
+        },
+
+        _cudaRuntimeState() {
+            const data = this.cudaRuntimeData || {};
+            return (data.status && data.status.state) || 'idle';
+        },
+
+        async loadCudaRuntimeStatus() {
+            try {
+                const res = await fetch('/api/ai-tagger/cuda-runtime');
+                if (!res.ok) return;
+                const data = await res.json();
+                const wasBusy = Boolean(this.cudaRuntimeData && this.cudaRuntimeData.busy);
+                this.cudaRuntimeData = data;
+                this.renderCudaRuntimeButton();
+                const menu = document.getElementById('cuda-runtime-menu');
+                if (menu && menu.style.display !== 'none') this.renderCudaRuntimeMenu();
+                if (data.busy) {
+                    if (!this.cudaRuntimePollTimer) {
+                        this.cudaRuntimePollTimer = setInterval(() => {
+                            if (!document.hidden) this.loadCudaRuntimeStatus();
+                        }, 1000);
+                    }
+                } else if (this.cudaRuntimePollTimer) {
+                    clearInterval(this.cudaRuntimePollTimer);
+                    this.cudaRuntimePollTimer = null;
+                    if (wasBusy) {
+                        const st = this._cudaRuntimeState();
+                        if (data.installed) {
+                            app.showNotification(window.i18n.t('admin.ai_tagger.cuda_runtime_ready'), 'success');
+                        } else if (st === 'cancelled') {
+                            app.showNotification(window.i18n.t('admin.ai_tagger.cuda_runtime_cancelled'), 'success');
+                        }
+                    }
+                }
+            } catch (e) {
+                // The backend re-execs itself after installing/removing the
+                // runtime; keep polling through the short outage.
+            }
+        },
+
+        renderCudaRuntimeButton() {
+            const label = document.getElementById('cuda-runtime-btn-label');
+            const btn = document.getElementById('cuda-runtime-btn');
+            if (!label) return;
+            const data = this.cudaRuntimeData;
+            const t = (k, p) => window.i18n.t(k, p);
+            if (!data) {
+                label.textContent = t('admin.ai_tagger.cuda_runtime');
+                return;
+            }
+            const st = this._cudaRuntimeState();
+            const pct = data.status && data.status.percent != null ? Math.floor(data.status.percent) : 0;
+            if (data.busy) {
+                if (st === 'restarting') label.textContent = t('admin.ai_tagger.cuda_runtime_restarting');
+                else if (st === 'extracting') label.textContent = t('admin.ai_tagger.cuda_runtime_extracting');
+                else label.textContent = t('admin.ai_tagger.cuda_runtime_downloading', { percent: pct });
+                if (btn) btn.disabled = st === 'restarting';
+            } else if (data.installed) {
+                label.textContent = t('admin.ai_tagger.cuda_runtime_installed', {
+                    flavor: t(`admin.ai_tagger.cuda_runtime_${data.installed}`)
+                });
+                if (btn) btn.disabled = false;
+            } else {
+                label.textContent = t('admin.ai_tagger.cuda_runtime');
+                if (btn) btn.disabled = false;
+            }
+        },
+
+        renderCudaRuntimeMenu() {
+            const menu = document.getElementById('cuda-runtime-menu');
+            if (!menu) return;
+            const data = this.cudaRuntimeData;
+            if (!data) {
+                menu.innerHTML = '';
+                return;
+            }
+            const t = (k, p) => window.i18n.t(k, p);
+            const esc = (s) => (window.escapeHtml ? window.escapeHtml(String(s)) : String(s));
+            const status = data.status || {};
+            const st = this._cudaRuntimeState();
+            const flavors = Array.isArray(data.flavors) ? data.flavors : [];
+            const parts = [];
+
+            if (data.busy) {
+                const pct = status.percent != null ? Math.floor(status.percent) : 0;
+                let headline = t('admin.ai_tagger.cuda_runtime_downloading', { percent: pct });
+                if (st === 'extracting') headline = t('admin.ai_tagger.cuda_runtime_extracting');
+                if (st === 'restarting') headline = t('admin.ai_tagger.cuda_runtime_restarting');
+                parts.push(`<div class="cuda-rt-head">${esc(headline)}</div>`);
+                if (st === 'downloading') {
+                    const width = Math.max(0, Math.min(100, pct));
+                    parts.push(`<div class="cuda-rt-progress"><div class="cuda-rt-progress-bar" style="width:${width}%"></div></div>`);
+                }
+                if (st === 'downloading' || st === 'extracting') {
+                    parts.push(`<button type="button" class="cuda-rt-item" data-cuda-rt-action="cancel">${esc(t('admin.ai_tagger.cuda_runtime_cancel'))}</button>`);
+                }
+            } else {
+                if (data.installed) {
+                    parts.push(`<div class="cuda-rt-head">${esc(t('admin.ai_tagger.cuda_runtime_installed', {
+                        flavor: t(`admin.ai_tagger.cuda_runtime_${data.installed}`)
+                    }))}</div>`);
+                }
+                if (st === 'error') {
+                    const detail = status.detail ? String(status.detail) : '';
+                    parts.push(`<div class="cuda-rt-error">${esc(t('admin.ai_tagger.cuda_runtime_failed'))}${detail ? ': ' + esc(detail) : ''}</div>`);
+                } else if (st === 'cancelled') {
+                    parts.push(`<div class="cuda-rt-note">${esc(t('admin.ai_tagger.cuda_runtime_cancelled'))}</div>`);
+                }
+                flavors.forEach((f) => {
+                    if (data.installed === f.id) return;
+                    const label = data.installed
+                        ? t('admin.ai_tagger.cuda_runtime_switch', { flavor: t(f.label_key) })
+                        : t(f.label_key);
+                    const size = this._formatRuntimeBytes(f.size_bytes);
+                    const hint = data.installed ? '' : t(f.hint_key);
+                    parts.push(`<button type="button" class="cuda-rt-item" data-cuda-rt-action="download" data-flavor="${esc(f.id)}">
+                        <span class="cuda-rt-item-row"><span class="cuda-rt-item-label">${esc(label)}</span><span class="cuda-rt-item-meta">${esc(size)}</span></span>
+                        ${hint ? `<span class="cuda-rt-item-hint">${esc(hint)}</span>` : ''}
+                    </button>`);
+                });
+                if (data.installed) {
+                    parts.push(`<button type="button" class="cuda-rt-item cuda-rt-danger" data-cuda-rt-action="remove">${esc(t('admin.ai_tagger.cuda_runtime_remove'))}</button>`);
+                }
+            }
+            parts.push(`<div class="cuda-rt-note">${esc(data.gpu_visible
+                ? t('admin.ai_tagger.cuda_runtime_gpu_ok')
+                : t('admin.ai_tagger.cuda_runtime_gpu_none'))}</div>`);
+            menu.innerHTML = parts.join('');
+            menu.querySelectorAll('[data-cuda-rt-action]').forEach((el) => {
+                el.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const action = el.dataset.cudaRtAction;
+                    if (action === 'download') this.downloadCudaRuntime(el.dataset.flavor);
+                    else if (action === 'cancel') this.cancelCudaRuntimeDownload();
+                    else if (action === 'remove') this.confirmRemoveCudaRuntime();
+                });
+            });
+        },
+
+        async downloadCudaRuntime(flavor) {
+            this.closeCudaRuntimeMenu();
+            try {
+                await app.apiCall('/api/ai-tagger/cuda-runtime/download', {
+                    method: 'POST',
+                    body: JSON.stringify({ flavor })
+                });
+                await this.loadCudaRuntimeStatus();
+            } catch (e) {
+                app.showNotification(e.message || window.i18n.t('admin.ai_tagger.cuda_runtime_failed'), 'error');
+            }
+        },
+
+        async cancelCudaRuntimeDownload() {
+            this.closeCudaRuntimeMenu();
+            try {
+                await app.apiCall('/api/ai-tagger/cuda-runtime/cancel', { method: 'POST' });
+                await this.loadCudaRuntimeStatus();
+            } catch (e) {
+                app.showNotification(e.message, 'error');
+            }
+        },
+
+        confirmRemoveCudaRuntime() {
+            this.closeCudaRuntimeMenu();
+            const modal = new ModalHelper({
+                id: 'remove-cuda-runtime-modal',
+                type: 'danger',
+                title: window.i18n.t('admin.ai_tagger.cuda_runtime_remove'),
+                message: window.i18n.t('admin.ai_tagger.cuda_runtime_remove_confirm'),
+                confirmText: window.i18n.t('common.yes_delete'),
+                cancelText: window.i18n.t('common.cancel'),
+                confirmId: 'remove-cuda-runtime-confirm-yes',
+                cancelId: 'remove-cuda-runtime-confirm-no',
+                onConfirm: async () => {
+                    try {
+                        await app.apiCall('/api/ai-tagger/cuda-runtime', { method: 'DELETE' });
+                        this.cudaRuntimeData = {
+                            ...(this.cudaRuntimeData || {}),
+                            busy: true,
+                            installed: null,
+                            status: { state: 'restarting' }
+                        };
+                        this.renderCudaRuntimeButton();
+                        this.loadCudaRuntimeStatus();
+                    } catch (e) {
+                        app.showNotification(e.message, 'error');
+                    }
+                }
+            });
+            modal.show();
         }
     });
 })();

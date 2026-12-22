@@ -41,15 +41,13 @@ between Docker and Podman later is not supported.
 
 ## Images and platforms
 
-All images are public on GHCR and built for **`linux/amd64` only** (no arm64):
+There is one image, public on GHCR and built for **`linux/amd64` only** (no arm64):
 
 | Tag | Description |
 |---|---|
-| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; no CUDA/ONNX runtime; external HTTP taggers work |
-| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Standard app + CUDA runtime for local ONNX AI tagging on current NVIDIA setups |
-| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Standard app + older CUDA runtime (ONNX Runtime 1.22 / cuDNN 9.10) for older NVIDIA setups |
+| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; the AI tagger's CUDA runtime is downloaded on demand from Admin → AI Tagger (no separate CUDA image needed) |
 
-The images include ffmpeg for video thumbnails and transcoding, and Linux
+The image includes ffmpeg for video thumbnails and transcoding, and Linux
 AVIF still decoding. Blombooru-RS is based on
 [Blombooru](https://github.com/mrblomblo/blombooru).
 
@@ -77,9 +75,10 @@ Also included:
   previews, infinite scroll, only-parents view, child-count badges, bulk
   copy/paste of post metadata, handy download button. Settings live under
   **Admin → Toolkit**.
-- **AI tagging on GPU**: the optional `latest-cuda` / `legacy-cuda` images
-  run WD Tagger v3 and PixAI locally (PixAI downloads an FP16 build,
-  ~947 MB instead of ~1,980 MB). The plain image needs no GPU.
+- **AI tagging on GPU, no CUDA image**: download the CUDA runtime (latest or
+  legacy) once from **Admin → AI Tagger** and the same image runs WD Tagger
+  v3 and PixAI locally (PixAI downloads an FP16 build, ~947 MB instead of
+  ~1,980 MB). Without it the app still works — external HTTP taggers only.
 - **Caching that just works**: an always-on in-process cache needs no
   Redis; optionally share Redis with a Python instance while you test the
   migration side-by-side — both apps stay in sync.
@@ -108,7 +107,7 @@ This gives you:
 | File / folder | Purpose |
 |---|---|
 | `compose.yml` | Docker Compose stack (web + PostgreSQL; optional Redis) |
-| `hwaccel.yml` | Optional Docker GPU passthrough for CUDA images |
+| `hwaccel.yml` | Docker GPU passthrough for the web service (enabled in `compose.yml`; comment it out without an NVIDIA GPU) |
 | `quadlet/` | Podman + Quadlet unit files |
 | `example.env` | Template for `.env` |
 
@@ -291,17 +290,28 @@ the data volume automatically.
 
 ## Optional: local GPU AI tagging
 
-The default `latest` image has **no CUDA runtime**; it supports external
-HTTP taggers only and runs fine without a GPU. For local ONNX inference on an
-NVIDIA GPU, use one of the CUDA images:
+The single `latest` image works without a GPU and supports external HTTP
+taggers out of the box. Local ONNX inference (WD Tagger v3, PixAI) needs
+ONNX Runtime, which is **not bundled**: open **Admin → AI Tagger** and use
+the **CUDA runtime** button (on the right side of the *Save Settings /
+Test Model* row) to download it once.
 
-| Image tag | Use when |
-|---|---|
-| `ghcr.io/finnynull/blombooru-rs:latest-cuda` | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, CUDA 12.9 libs, cuDNN 9.24) |
-| `ghcr.io/finnynull/blombooru-rs:legacy-cuda` | Older NVIDIA driver/GPU if `latest-cuda` doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) |
+| Choice | Use when | Download |
+|---|---|---|
+| Latest (recommended) | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, cuDNN 9.24) | ~2.0 GB |
+| Legacy | Older NVIDIA driver/GPU if Latest doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) | ~1.9 GB |
 
-Both CUDA images are `linux/amd64` only and are large downloads because they
-bundle the NVIDIA user-mode libraries.
+The runtime is stored in the `data` volume (`data/cuda-libs`) and survives
+image updates. You can switch flavors or remove it from the same menu.
+
+GPU passthrough is enabled by default in the shipped templates: `compose.yml`
+extends `hwaccel.yml`, and the Quadlet unit has
+`AddDevice=nvidia.com/gpu=all`. On a host **without** an NVIDIA GPU or the
+NVIDIA Container Toolkit, comment those out — Docker/Podman cannot start the
+container with a GPU reservation it cannot satisfy. The host must have the
+NVIDIA driver and NVIDIA Container Toolkit/CDI configured (`nvidia-smi`
+should work). Without GPU passthrough the downloaded runtime still runs the
+tagger on CPU.
 
 Set the device preference in `.env`:
 
@@ -312,57 +322,8 @@ Set the device preference in `.env`:
 BLOMBOORU_WD_TAGGER_DEVICE=auto
 ```
 
-### Docker Compose with GPU
-
-1. In `compose.yml`, change the `image:` line under `web` to the CUDA image:
-
-   ```yaml
-   web:
-     image: ghcr.io/finnynull/blombooru-rs:latest-cuda
-   ```
-
-   Use `legacy-cuda` instead if needed.
-
-2. Uncomment the `extends:` block under `web` to enable the NVIDIA device
-   reservation from `hwaccel.yml`:
-
-   ```yaml
-   web:
-     image: ghcr.io/finnynull/blombooru-rs:latest-cuda
-     extends:
-       file: hwaccel.yml
-       service: cuda
-   ```
-
-3. Start or recreate the stack:
-
-   ```bash
-   docker compose up -d
-   ```
-
-The NVIDIA Container Toolkit must be installed and configured for Docker.
-
-### Podman + Quadlet with GPU
-
-Edit the installed
-`~/.config/containers/systemd/blombooru-web.container`:
-
-```ini
-Image=ghcr.io/finnynull/blombooru-rs:latest-cuda
-Device=nvidia.com/gpu=all
-```
-
-Use `legacy-cuda` instead of `latest-cuda` if needed. Then:
-
-```bash
-systemctl --user daemon-reload
-systemctl --user restart blombooru-web.service
-```
-
-The host must have the NVIDIA driver and NVIDIA Container Toolkit/CDI
-configured (`nvidia-smi` should work). After the app starts, enable and
-configure the AI tagger in the admin panel. Models download on demand into
-the data volume.
+Enable and configure the AI tagger in the admin panel; models download on
+demand into the data volume.
 
 ## Optional: Redis cache
 
@@ -402,8 +363,8 @@ podman pull ghcr.io/finnynull/blombooru-rs:latest
 systemctl --user restart blombooru-web.service
 ```
 
-For a CUDA install, pull and use `latest-cuda` or `legacy-cuda` instead (and
-keep `Image=` in the web unit matching it).
+The downloaded CUDA runtime lives in the `data` volume, so it is kept across
+image updates.
 
 ## Where your data lives
 
@@ -453,10 +414,11 @@ together. `pgdata` must be from PostgreSQL 17.
 - **Logs** — Docker: `docker compose logs -f web`; Podman:
   `journalctl --user -u blombooru-web -f`.
 - **GPU not used / AI tagger errors** — check that `nvidia-smi` works on the
-  host, NVIDIA Container Toolkit/CDI is configured, the `Device=` line or
-  `hwaccel.yml` is enabled, and you are using `latest-cuda` or `legacy-cuda`.
-  With `BLOMBOORU_WD_TAGGER_DEVICE=cuda`, a missing GPU/runtime fails with an
-  error instead of quietly using the CPU.
+  host, NVIDIA Container Toolkit/CDI is configured, `AddDevice=` or
+  `hwaccel.yml` is enabled, and the CUDA runtime has been downloaded from
+  **Admin → AI Tagger** (the menu shows whether the GPU is visible; try
+  Legacy if Latest fails). With `BLOMBOORU_WD_TAGGER_DEVICE=cuda`, a missing
+  GPU/runtime fails with an error instead of quietly using the CPU.
 - **Accessing from another machine** — use `http://<server-ip>:8000` and
   make sure the host firewall allows the port. If exposed beyond your LAN,
   put TLS in a reverse proxy. When behind a reverse proxy, set

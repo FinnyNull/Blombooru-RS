@@ -1,20 +1,16 @@
 name: Release
 
-# Builds and pushes all three Blombooru-RS images to GHCR from the shipped
-# Dockerfile (prebuilt targets: final-prebuilt / cuda-latest-prebuilt /
-# cuda-legacy-prebuilt; no build args):
+# Builds and pushes the single Blombooru-RS image to GHCR from the shipped
+# Dockerfile (prebuilt target: final-prebuilt; no build args):
 #   ghcr.io/finnynull/blombooru-rs:latest       linux/amd64 only
-#   ghcr.io/finnynull/blombooru-rs:latest-cuda  linux/amd64 only (NVIDIA wheels)
-#   ghcr.io/finnynull/blombooru-rs:legacy-cuda  linux/amd64 only (NVIDIA wheels)
 # Triggered by a v* tag push (also publishes semver tags) or manually via
-# workflow_dispatch (publishes the floating latest / latest-cuda /
-# legacy-cuda tags only). Publishing uses the workflow GITHUB_TOKEN
-# (packages: write); no long-lived registry credentials are needed.
+# workflow_dispatch (publishes the floating latest tag only). Publishing
+# uses the workflow GITHUB_TOKEN (packages: write); no long-lived registry
+# credentials are needed. The AI tagger's CUDA runtime libraries are
+# downloaded on demand from Admin -> AI Tagger, so no CUDA image is built.
 #
 # The Rust binary is compiled once in build-binary and shared as an artifact.
-# The image jobs package it and push; CUDA targets start from the runtime base
-# images built by cuda-base.yml, so the multi-GB NVIDIA wheels are neither
-# reinstalled nor exported to a build cache on every release.
+# The image job packages it and pushes it.
 
 on:
   push:
@@ -86,14 +82,6 @@ jobs:
             platforms: linux/amd64
             image_tag: latest
             semver_suffix: ""
-          - target: cuda-latest-prebuilt
-            platforms: linux/amd64
-            image_tag: latest-cuda
-            semver_suffix: "-cuda"
-          - target: cuda-legacy-prebuilt
-            platforms: linux/amd64
-            image_tag: legacy-cuda
-            semver_suffix: "-legacy-cuda"
     steps:
       - uses: actions/checkout@v4
       - name: Download release binary
