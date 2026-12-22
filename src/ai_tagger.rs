@@ -3909,7 +3909,17 @@ pub fn sample_frames_with_timestamps(
 
     match image::load_from_memory(&bytes) {
         Ok(img) => (vec![flatten_to_rgb(&img)], vec![0.0]),
-        Err(_) => (vec![], vec![]),
+        Err(_) => {
+            // The `image` crate only decodes PNG/JPEG/GIF/WebP/AVIF. Other
+            // upload formats (JPEG XL, HEIC, TIFF, BMP, ...) fall back to
+            // ffmpeg's first frame (the same decoder thumbnails use) so
+            // tagging works for every supported media format instead of
+            // silently returning no tags.
+            match extract_video_frame(path, 0.0) {
+                Some(frame) => (vec![flatten_to_rgb(&frame)], vec![0.0]),
+                None => (vec![], vec![]),
+            }
+        }
     }
 }
 
@@ -4239,7 +4249,11 @@ impl TaggerService {
             }
         };
         if frames.is_empty() && all_scores.is_empty() {
-            return Ok(vec![]);
+            // Never report an undecodable file as a successful "no tags"
+            // prediction: that made bulk jobs count it as unaffected.
+            return Err(
+                "Could not decode media for tagging (unsupported or corrupted file)".into(),
+            );
         }
         let total_frames = sampled_ts.len() as i64;
         // Consume source images as they are prepared so neither the decoded
@@ -4705,6 +4719,7 @@ pub enum ExternalError {
     Timeout(String),
     Auth(String),
     Response(String),
+    Decode(String),
     Remote {
         status: u16,
         detail: String,
@@ -4721,12 +4736,14 @@ impl ExternalError {
             ExternalError::Timeout(_) => "admin.ai_tagger.error_external_timeout",
             ExternalError::Auth(_) => "admin.ai_tagger.error_external_auth",
             ExternalError::Response(_) => "admin.ai_tagger.error_external_invalid_response",
+            ExternalError::Decode(_) => "admin.ai_tagger.error_decode_failed",
             ExternalError::Remote { key, .. } => key.as_str(),
         }
     }
     pub fn http_status(&self) -> u16 {
         match self {
             ExternalError::Config(_) => 400,
+            ExternalError::Decode(_) => 422,
             ExternalError::Unreachable(_) | ExternalError::Auth(_) | ExternalError::Response(_) => {
                 502
             }
@@ -4746,7 +4763,8 @@ impl ExternalError {
             | ExternalError::Unreachable(d)
             | ExternalError::Timeout(d)
             | ExternalError::Auth(d)
-            | ExternalError::Response(d) => d.clone(),
+            | ExternalError::Response(d)
+            | ExternalError::Decode(d) => d.clone(),
             ExternalError::Remote { detail, .. } => detail.clone(),
         }
     }
@@ -6241,7 +6259,11 @@ pub async fn predict_external_file_checkpointed(
         }
     };
     if frames.is_empty() && all_frame_tags.is_empty() {
-        return Ok(vec![]);
+        // Never report an undecodable file as a successful "no tags"
+        // prediction: that made bulk jobs count it as unaffected.
+        return Err(ExternalError::Decode(
+            "Could not decode media for tagging (unsupported or corrupted file)".into(),
+        ));
     }
     let total_frames = sampled_ts.len() as i64;
     let pngs: Vec<Vec<u8>> = frames

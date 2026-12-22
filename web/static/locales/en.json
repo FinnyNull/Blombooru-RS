@@ -575,6 +575,7 @@
             "error_model_in_use_by_job": "Cannot delete a model currently used by an active background tagging job.",
             "error_unknown_model": "Unknown AI tagger model.",
             "error_model_not_downloaded": "Selected AI tagger model is not downloaded yet.",
+            "error_decode_failed": "Could not decode the media for tagging (unsupported or corrupted file).",
             "error_model_unavailable": "The model used by this job is no longer available.",
             "error_session_not_found": "Active tagging session not found.",
             "error_job_not_found": "Background tagging job not found.",

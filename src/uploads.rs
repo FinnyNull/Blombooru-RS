@@ -1391,7 +1391,11 @@ async fn stage_item(
         }
     };
     let phash = if ["image", "gif", "video"].contains(&file_type.as_str()) {
-        let src = if file_type == "video" && thumb_path.exists() {
+        // Hash the generated 320px WebP thumbnail rather than decoding the
+        // full original a second time: much cheaper, and it also covers
+        // formats the `image` crate cannot open (JPEG XL, HEIC, TIFF, BMP)
+        // whose phash was previously left NULL.
+        let src = if thumb_path.exists() {
             thumb_path.clone()
         } else {
             file_path.to_path_buf()
@@ -2616,7 +2620,9 @@ pub async fn item_analyze(
     if ["image", "gif", "video"].contains(&file_type.as_str())
         && normalize_phash_str(item.get("phash").and_then(Value::as_str)).is_none()
     {
-        let src = if file_type == "video" && thumb_path.exists() {
+        // Prefer the freshly generated thumbnail (works for formats the
+        // `image` crate cannot decode, e.g. JPEG XL / HEIC).
+        let src = if thumb_path.exists() {
             thumb_path.clone()
         } else {
             file_path.clone()
@@ -4073,7 +4079,10 @@ pub async fn session_commit(
             }
         }
 
-        // Thumbnail.
+        // Thumbnail: reuse the WebP generated at staging time when nothing
+        // was transcoded. Previously probe_image/probe_video ran again here,
+        // re-decoding the full original (for JPEG XL: a second ffprobe +
+        // ffmpeg pass per file), which dominated commit time.
         let thumb_src = transcoded_rel
             .as_ref()
             .map(|r| base.join(r.replace('\\', "/")))
@@ -4089,7 +4098,10 @@ pub async fn session_commit(
             .get("file_type")
             .and_then(Value::as_str)
             .unwrap_or("image");
-        let thumb_ok = if file_type_str == "video" {
+        let staged_thumb = sdir.join("thumbs").join(format!("{}.webp", item_id));
+        let thumb_ok = if transcoded_rel.is_none() && staged_thumb.is_file() {
+            tokio::fs::copy(&staged_thumb, &thumb_path).await.is_ok()
+        } else if file_type_str == "video" {
             probe_video(&thumb_src, &thumb_path).await.3
         } else {
             let (sp, tp) = (thumb_src.clone(), thumb_path.clone());
