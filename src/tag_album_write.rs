@@ -1492,17 +1492,29 @@ pub(crate) async fn recalculate_all_album_metrics(pool: &PgPool) {
         let mut visited = HashSet::new();
         compute(*aid, &direct_map, &children, &mut memo, &mut visited);
     }
-    for aid in album_ids {
-        let (count, rating) = memo.get(&aid).copied().unwrap_or((0, "safe"));
-        let direct_count = direct_map.get(&aid).map(|(c, _)| *c).unwrap_or(0);
+    if !album_ids.is_empty() {
+        let mut ids: Vec<i32> = Vec::with_capacity(album_ids.len());
+        let mut counts: Vec<i32> = Vec::with_capacity(album_ids.len());
+        let mut direct_counts: Vec<i32> = Vec::with_capacity(album_ids.len());
+        let mut ratings: Vec<String> = Vec::with_capacity(album_ids.len());
+        for aid in album_ids {
+            let (count, rating) = memo.get(&aid).copied().unwrap_or((0, "safe"));
+            let direct_count = direct_map.get(&aid).map(|(c, _)| *c).unwrap_or(0);
+            ids.push(aid);
+            counts.push(count as i32);
+            direct_counts.push(direct_count as i32);
+            ratings.push(rating.to_string());
+        }
         let _ = sqlx::query(
-            "UPDATE blombooru_albums SET cached_media_count = $1, cached_direct_media_count = $2, \
-             cached_rating = $3::ratingenum WHERE id = $4",
+            "UPDATE blombooru_albums a SET cached_media_count = v.cnt, \
+             cached_direct_media_count = v.direct_cnt, cached_rating = v.rating::ratingenum \
+             FROM UNNEST($1::int[], $2::int[], $3::int[], $4::text[]) AS v(id, cnt, direct_cnt, rating) \
+             WHERE a.id = v.id",
         )
-        .bind(count as i32)
-        .bind(direct_count as i32)
-        .bind(rating)
-        .bind(aid)
+        .bind(&ids)
+        .bind(&counts)
+        .bind(&direct_counts)
+        .bind(&ratings)
         .execute(pool)
         .await;
     }

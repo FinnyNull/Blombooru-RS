@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
@@ -169,6 +170,53 @@ fn collect_files(dir: &Path) -> Vec<PathBuf> {
 
 fn rel_slashes(p: &str) -> String {
     p.replace('\\', "/")
+}
+
+/// Run `f(ctx, items, index)` for every item with a bounded worker pool,
+/// returning `(index, result)` sorted by original index.
+async fn parallel_map<C, T, R, F, Fut>(
+    ctx: C,
+    items: Vec<T>,
+    limit: usize,
+    f: F,
+) -> Vec<(usize, R)>
+where
+    C: Clone + Send + 'static,
+    T: Send + Sync + 'static,
+    R: Send + 'static,
+    F: Fn(C, Arc<Vec<T>>, usize) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = R> + Send + 'static,
+{
+    let items = Arc::new(items);
+    let workers = limit.max(1).min(items.len().max(1));
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..workers {
+        let items = items.clone();
+        let next = next.clone();
+        let ctx = ctx.clone();
+        let f = f.clone();
+        set.spawn(async move {
+            let mut part: Vec<(usize, R)> = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let out = f(ctx.clone(), items.clone(), i).await;
+                part.push((i, out));
+            }
+            part
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(part) = joined {
+            results.extend(part);
+        }
+    }
+    results.sort_by_key(|(i, _)| *i);
+    results
 }
 
 struct MediaLite {
@@ -358,40 +406,66 @@ async fn do_generate_missing(pool: &PgPool, base: &Path) -> Value {
             orphans_deleted += 1;
         }
     }
-    let (mut generated, mut failed, mut skipped) = (0i64, 0i64, 0i64);
-    for (i, m) in rows.iter().enumerate() {
-        patch_job(
-            "generate_missing_thumbnails",
-            json!({
-                "current": i as i64 + 1, "total": total,
-                "current_file": m.filename, "orphans_deleted": orphans_deleted,
-                "generated": generated, "failed": failed, "skipped": skipped,
-            })
-            .as_object()
-            .unwrap(),
-        );
-        let src = base.join(rel_slashes(&m.path));
-        if !src.is_file() {
-            skipped += 1;
-            continue;
-        }
-        let has_thumb = match &m.thumbnail_path {
-            Some(tp) => base.join(rel_slashes(tp)).is_file(),
-            None => false,
-        };
-        if has_thumb {
-            skipped += 1;
-            continue;
-        }
-        if generate_thumb(pool, base, m).await {
-            generated += 1;
-        } else {
-            failed += 1;
-        }
-    }
+    let generated = Arc::new(AtomicI64::new(0));
+    let failed = Arc::new(AtomicI64::new(0));
+    let skipped = Arc::new(AtomicI64::new(0));
+    let done = Arc::new(AtomicI64::new(0));
+    let _ = parallel_map(
+        (pool.clone(), base.to_path_buf()),
+        rows,
+        4,
+        {
+            let generated = generated.clone();
+            let failed = failed.clone();
+            let skipped = skipped.clone();
+            let done = done.clone();
+            move |(pool, base): (PgPool, PathBuf), rows: Arc<Vec<MediaLite>>, i: usize| {
+                let generated = generated.clone();
+                let failed = failed.clone();
+                let skipped = skipped.clone();
+                let done = done.clone();
+                async move {
+                    let m = &rows[i];
+                    let src = base.join(rel_slashes(&m.path));
+                    if !src.is_file() {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let has_thumb = match &m.thumbnail_path {
+                            Some(tp) => base.join(rel_slashes(tp)).is_file(),
+                            None => false,
+                        };
+                        if has_thumb {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                        } else if generate_thumb(&pool, &base, m).await {
+                            generated.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    patch_job(
+                        "generate_missing_thumbnails",
+                        json!({
+                            "current": cur, "total": total,
+                            "current_file": m.filename, "orphans_deleted": orphans_deleted,
+                            "generated": generated.load(Ordering::Relaxed),
+                            "failed": failed.load(Ordering::Relaxed),
+                            "skipped": skipped.load(Ordering::Relaxed),
+                        })
+                        .as_object()
+                        .unwrap(),
+                    );
+                }
+            }
+        },
+    )
+    .await;
     json!({
-        "orphans_deleted": orphans_deleted, "generated": generated,
-        "failed": failed, "skipped": skipped, "total": total,
+        "orphans_deleted": orphans_deleted,
+        "generated": generated.load(Ordering::Relaxed),
+        "failed": failed.load(Ordering::Relaxed),
+        "skipped": skipped.load(Ordering::Relaxed),
+        "total": total,
     })
 }
 
@@ -405,25 +479,51 @@ async fn do_regenerate_all(pool: &PgPool, base: &Path) -> Value {
             deleted += 1;
         }
     }
-    let (mut generated, mut failed) = (0i64, 0i64);
-    for (i, m) in rows.iter().enumerate() {
-        patch_job(
-            "regenerate_all_thumbnails",
-            json!({
-                "current": i as i64 + 1, "total": total,
-                "current_file": m.filename, "deleted": deleted,
-                "generated": generated, "failed": failed,
-            })
-            .as_object()
-            .unwrap(),
-        );
-        if generate_thumb(pool, base, m).await {
-            generated += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    json!({"deleted": deleted, "generated": generated, "failed": failed, "total": total})
+    let generated = Arc::new(AtomicI64::new(0));
+    let failed = Arc::new(AtomicI64::new(0));
+    let done = Arc::new(AtomicI64::new(0));
+    let _ = parallel_map(
+        (pool.clone(), base.to_path_buf()),
+        rows,
+        4,
+        {
+            let generated = generated.clone();
+            let failed = failed.clone();
+            let done = done.clone();
+            move |(pool, base): (PgPool, PathBuf), rows: Arc<Vec<MediaLite>>, i: usize| {
+                let generated = generated.clone();
+                let failed = failed.clone();
+                let done = done.clone();
+                async move {
+                    let m = &rows[i];
+                    if generate_thumb(&pool, &base, m).await {
+                        generated.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    patch_job(
+                        "regenerate_all_thumbnails",
+                        json!({
+                            "current": cur, "total": total,
+                            "current_file": m.filename, "deleted": deleted,
+                            "generated": generated.load(Ordering::Relaxed),
+                            "failed": failed.load(Ordering::Relaxed),
+                        })
+                        .as_object()
+                        .unwrap(),
+                    );
+                }
+            }
+        },
+    )
+    .await;
+    json!({
+        "deleted": deleted,
+        "generated": generated.load(Ordering::Relaxed),
+        "failed": failed.load(Ordering::Relaxed),
+        "total": total,
+    })
 }
 
 async fn run_thumb_work(regenerate_all: bool, pool: &PgPool, base: &Path) -> Value {
@@ -528,75 +628,102 @@ async fn do_relink(pool: &PgPool, base: &Path) -> Value {
     }
     let mut relinked: i64 = 0;
     let mut details = Vec::new();
-    for f in collect_files(&original_dir) {
+    let candidates: Vec<PathBuf> = collect_files(&original_dir)
+        .into_iter()
+        .filter(|f| is_supported(f))
+        .filter(|f| {
+            !std::fs::canonicalize(f)
+                .map(|c| tracked_ok.contains(&c))
+                .unwrap_or(false)
+        })
+        .collect();
+    // Hash candidate files in small concurrent batches, stopping as soon as
+    // every missing hash is resolved.
+    for chunk in candidates.chunks(8) {
         if missing_by_hash.is_empty() {
             break;
         }
-        if !is_supported(&f) {
-            continue;
-        }
-        if let Ok(c) = std::fs::canonicalize(&f) {
-            if tracked_ok.contains(&c) {
-                continue;
-            }
-        }
-        patch_job(
-            "relink_media",
-            json!({
-                "current_file": f.file_name().map(|s| s.to_string_lossy().into_owned()),
-                "relinked": relinked,
-                "unresolved": missing_by_hash.len() as i64,
-            })
-            .as_object()
-            .unwrap(),
-        );
-        let Ok(h) = media_helpers::hash_file_md5(&f) else {
-            continue;
-        };
-        let Some(m) = missing_by_hash.remove(&h) else {
-            continue;
-        };
-        let new_rel = f
-            .strip_prefix(base)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| format!("media/original/{}", f.display()));
-        // Drop a dangling transcoded reference (file moved with the original
-        // or not at all); a still-present transcode keeps its old path.
-        let new_transcoded = match &m.transcoded_path {
-            Some(tp) if base.join(rel_slashes(tp)).is_file() => Some(tp.clone()),
-            _ => None,
-        };
-        let _ = sqlx::query(
-            "UPDATE blombooru_media SET path = $1, filename = $2, transcoded_path = $3 WHERE id = $4",
+        let hashed = parallel_map(
+            (),
+            chunk.to_vec(),
+            4,
+            |_: (), files: Arc<Vec<PathBuf>>, i: usize| {
+                let f = files[i].clone();
+                async move {
+                    let f_h = f.clone();
+                    let h = tokio::task::spawn_blocking(move || {
+                        media_helpers::hash_file_md5(&f_h)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    (f, h)
+                }
+            },
         )
-        .bind(&new_rel)
-        .bind(f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
-        .bind(&new_transcoded)
-        .bind(m.id)
-        .execute(pool)
         .await;
-        // Regenerate the thumbnail when the old one is gone.
-        let thumb_ok = match &m.thumbnail_path {
-            Some(tp) => base.join(rel_slashes(tp)).is_file(),
-            None => false,
-        };
-        if !thumb_ok {
-            let updated = MediaLite {
-                id: m.id,
-                filename: f
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                path: new_rel.clone(),
-                transcoded_path: new_transcoded.clone(),
-                thumbnail_path: None,
-                hash: m.hash.clone(),
-                file_type: m.file_type.clone(),
+        for (_, (f, h)) in hashed {
+            if missing_by_hash.is_empty() {
+                break;
+            }
+            let Some(h) = h else {
+                continue;
             };
-            let _ = generate_thumb(pool, base, &updated).await;
+            let Some(m) = missing_by_hash.remove(&h) else {
+                continue;
+            };
+            patch_job(
+                "relink_media",
+                json!({
+                    "current_file": f.file_name().map(|s| s.to_string_lossy().into_owned()),
+                    "relinked": relinked,
+                    "unresolved": missing_by_hash.len() as i64,
+                })
+                .as_object()
+                .unwrap(),
+            );
+            let new_rel = f
+                .strip_prefix(base)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| format!("media/original/{}", f.display()));
+            // Drop a dangling transcoded reference (file moved with the original
+            // or not at all); a still-present transcode keeps its old path.
+            let new_transcoded = match &m.transcoded_path {
+                Some(tp) if base.join(rel_slashes(tp)).is_file() => Some(tp.clone()),
+                _ => None,
+            };
+            let _ = sqlx::query(
+                "UPDATE blombooru_media SET path = $1, filename = $2, transcoded_path = $3 WHERE id = $4",
+            )
+            .bind(&new_rel)
+            .bind(f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+            .bind(&new_transcoded)
+            .bind(m.id)
+            .execute(pool)
+            .await;
+            // Regenerate the thumbnail when the old one is gone.
+            let thumb_ok = match &m.thumbnail_path {
+                Some(tp) => base.join(rel_slashes(tp)).is_file(),
+                None => false,
+            };
+            if !thumb_ok {
+                let updated = MediaLite {
+                    id: m.id,
+                    filename: f
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: new_rel.clone(),
+                    transcoded_path: new_transcoded.clone(),
+                    thumbnail_path: None,
+                    hash: m.hash.clone(),
+                    file_type: m.file_type.clone(),
+                };
+                let _ = generate_thumb(pool, base, &updated).await;
+            }
+            relinked += 1;
+            details.push(json!({"media_id": m.id, "old_path": m.path, "new_path": new_rel}));
         }
-        relinked += 1;
-        details.push(json!({"media_id": m.id, "old_path": m.path, "new_path": new_rel}));
     }
     json!({
         "relinked": relinked,
@@ -807,69 +934,106 @@ pub(crate) async fn run_ffmpeg_transcode(src: &Path, dest: &Path, is_image: bool
 async fn do_transcode(pool: &PgPool, base: &Path) -> Value {
     let rows = fetch_all_media(pool).await;
     let total = rows.len() as i64;
-    let (mut transcoded, mut already, mut skipped, mut failed) = (0i64, 0i64, 0i64, 0i64);
-    for (i, m) in rows.iter().enumerate() {
-        patch_job(
-            "transcode_media",
-            json!({
-                "current": i as i64 + 1, "total": total,
-                "current_file": m.filename, "transcoded": transcoded,
-                "already_transcoded": already, "skipped": skipped, "failed": failed,
-            })
-            .as_object()
-            .unwrap(),
-        );
-        let src = base.join(rel_slashes(&m.path));
-        if !src.is_file() {
-            skipped += 1;
-            continue;
-        }
-        let has_transcoded = match &m.transcoded_path {
-            Some(tp) => {
-                let p = base.join(rel_slashes(tp));
-                p.is_file()
-                    && std::fs::metadata(&p)
-                        .map(|md| md.len() > 0)
-                        .unwrap_or(false)
-            }
-            None => false,
-        };
-        if has_transcoded {
-            already += 1;
-            continue;
-        }
-        match transcode_required(&src).await {
-            Some(true) => {
-                let ext = transcode_target_ext(&src);
-                let rel_norm = rel_slashes(&m.path);
-                let stem_rel = rel_norm
-                    .strip_prefix("media/original/")
-                    .unwrap_or(&rel_norm);
-                // Upstream appends the target extension to the full
-                // original filename (clip.mkv.mp4).
-                let dest_rel = format!("media/transcoded/{}{}", stem_rel, ext);
-                let dest = base.join(&dest_rel);
-                let is_image = m.file_type != "video";
-                if run_ffmpeg_transcode(&src, &dest, is_image).await {
-                    let _ = sqlx::query(
-                        "UPDATE blombooru_media SET transcoded_path = $1 WHERE id = $2",
-                    )
-                    .bind(&dest_rel)
-                    .bind(m.id)
-                    .execute(pool)
-                    .await;
-                    transcoded += 1;
-                } else {
-                    failed += 1;
+    let transcoded = Arc::new(AtomicI64::new(0));
+    let already = Arc::new(AtomicI64::new(0));
+    let skipped = Arc::new(AtomicI64::new(0));
+    let failed = Arc::new(AtomicI64::new(0));
+    let done = Arc::new(AtomicI64::new(0));
+    let _ = parallel_map(
+        (pool.clone(), base.to_path_buf()),
+        rows,
+        2,
+        {
+            let transcoded = transcoded.clone();
+            let already = already.clone();
+            let skipped = skipped.clone();
+            let failed = failed.clone();
+            let done = done.clone();
+            move |(pool, base): (PgPool, PathBuf), rows: Arc<Vec<MediaLite>>, i: usize| {
+                let transcoded = transcoded.clone();
+                let already = already.clone();
+                let skipped = skipped.clone();
+                let failed = failed.clone();
+                let done = done.clone();
+                async move {
+                    let m = &rows[i];
+                    let src = base.join(rel_slashes(&m.path));
+                    if !src.is_file() {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let has_transcoded = match &m.transcoded_path {
+                            Some(tp) => {
+                                let p = base.join(rel_slashes(tp));
+                                p.is_file()
+                                    && std::fs::metadata(&p)
+                                        .map(|md| md.len() > 0)
+                                        .unwrap_or(false)
+                            }
+                            None => false,
+                        };
+                        if has_transcoded {
+                            already.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            match transcode_required(&src).await {
+                                Some(true) => {
+                                    let ext = transcode_target_ext(&src);
+                                    let rel_norm = rel_slashes(&m.path);
+                                    let stem_rel = rel_norm
+                                        .strip_prefix("media/original/")
+                                        .unwrap_or(&rel_norm);
+                                    // Upstream appends the target extension to the full
+                                    // original filename (clip.mkv.mp4).
+                                    let dest_rel =
+                                        format!("media/transcoded/{}{}", stem_rel, ext);
+                                    let dest = base.join(&dest_rel);
+                                    let is_image = m.file_type != "video";
+                                    if run_ffmpeg_transcode(&src, &dest, is_image).await {
+                                        let _ = sqlx::query(
+                                            "UPDATE blombooru_media SET transcoded_path = $1 WHERE id = $2",
+                                        )
+                                        .bind(&dest_rel)
+                                        .bind(m.id)
+                                        .execute(&pool)
+                                        .await;
+                                        transcoded.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Some(false) => {
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    patch_job(
+                        "transcode_media",
+                        json!({
+                            "current": cur, "total": total,
+                            "current_file": m.filename,
+                            "transcoded": transcoded.load(Ordering::Relaxed),
+                            "already_transcoded": already.load(Ordering::Relaxed),
+                            "skipped": skipped.load(Ordering::Relaxed),
+                            "failed": failed.load(Ordering::Relaxed),
+                        })
+                        .as_object()
+                        .unwrap(),
+                    );
                 }
             }
-            Some(false) => skipped += 1,
-            None => failed += 1,
-        }
-    }
+        },
+    )
+    .await;
     json!({
-        "transcoded": transcoded, "already_transcoded": already,
-        "skipped": skipped, "failed": failed, "total": total,
+        "transcoded": transcoded.load(Ordering::Relaxed),
+        "already_transcoded": already.load(Ordering::Relaxed),
+        "skipped": skipped.load(Ordering::Relaxed),
+        "failed": failed.load(Ordering::Relaxed),
+        "total": total,
     })
 }
 
@@ -1015,43 +1179,73 @@ async fn do_phash_backfill(pool: &PgPool, base: &Path) -> Value {
     .await
     .unwrap_or_default();
     let total = rows.len() as i64;
-    let (mut hashed, mut failed) = (0i64, 0i64);
-    for (i, (id, filename, path, thumbnail_path, file_type)) in rows.iter().enumerate() {
-        patch_job(
-            "near_duplicate_backfill",
-            json!({
-                "current": i as i64 + 1, "total": total,
-                "processed": i as i64, "current_file": filename,
-                "hashed": hashed, "failed": failed,
-            })
-            .as_object()
-            .unwrap(),
-        );
-        // Videos hash from their thumbnail frame when available.
-        let src = if file_type == "video" {
-            match thumbnail_path {
-                Some(tp) => base.join(rel_slashes(tp)),
-                None => base.join(rel_slashes(path)),
+    let hashed = Arc::new(AtomicI64::new(0));
+    let failed = Arc::new(AtomicI64::new(0));
+    let done = Arc::new(AtomicI64::new(0));
+    let _ = parallel_map(
+        (pool.clone(), base.to_path_buf()),
+        rows,
+        4,
+        {
+            let hashed = hashed.clone();
+            let failed = failed.clone();
+            let done = done.clone();
+            move |(pool, base): (PgPool, PathBuf), rows: Arc<Vec<(i32, String, String, Option<String>, String)>>, i: usize| {
+                let hashed = hashed.clone();
+                let failed = failed.clone();
+                let done = done.clone();
+                async move {
+                    let (id, filename, path, thumbnail_path, file_type) = &rows[i];
+                    // Videos hash from their thumbnail frame when available.
+                    let src = if file_type == "video" {
+                        match thumbnail_path {
+                            Some(tp) => base.join(rel_slashes(tp)),
+                            None => base.join(rel_slashes(path)),
+                        }
+                    } else {
+                        base.join(rel_slashes(path))
+                    };
+                    let computed = tokio::task::spawn_blocking(move || phash_for_file(&src))
+                        .await
+                        .unwrap_or(None);
+                    match computed {
+                        Some(h) => {
+                            let _ = sqlx::query(
+                                "UPDATE blombooru_media SET phash = $1 WHERE id = $2",
+                            )
+                            .bind(&h)
+                            .bind(id)
+                            .execute(&pool)
+                            .await;
+                            hashed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        None => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    patch_job(
+                        "near_duplicate_backfill",
+                        json!({
+                            "current": cur, "total": total,
+                            "processed": cur, "current_file": filename,
+                            "hashed": hashed.load(Ordering::Relaxed),
+                            "failed": failed.load(Ordering::Relaxed),
+                        })
+                        .as_object()
+                        .unwrap(),
+                    );
+                }
             }
-        } else {
-            base.join(rel_slashes(path))
-        };
-        let computed = tokio::task::spawn_blocking(move || phash_for_file(&src))
-            .await
-            .unwrap_or(None);
-        match computed {
-            Some(h) => {
-                let _ = sqlx::query("UPDATE blombooru_media SET phash = $1 WHERE id = $2")
-                    .bind(&h)
-                    .bind(id)
-                    .execute(pool)
-                    .await;
-                hashed += 1;
-            }
-            None => failed += 1,
-        }
-    }
-    json!({"total": total, "processed": total, "hashed": hashed, "failed": failed})
+        },
+    )
+    .await;
+    json!({
+        "total": total,
+        "processed": total,
+        "hashed": hashed.load(Ordering::Relaxed),
+        "failed": failed.load(Ordering::Relaxed),
+    })
 }
 
 pub async fn near_duplicates_backfill(

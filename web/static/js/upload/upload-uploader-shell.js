@@ -648,112 +648,76 @@ class UploadUploaderShell {
             const result = await response.json();
             const extractedFiles = result.files || [];
             const totalExtracted = extractedFiles.length;
-
-            for (let i = 0; i < totalExtracted; i++) {
-                if (signal?.aborted) {
-                    break;
-                }
-                const fData = extractedFiles[i];
-
-                if (uploadText) {
-                    uploadText.textContent = window.i18n.t('upload.progress.uploading_progress', {
-                        current: i + 1,
-                        total: totalExtracted,
-                    });
-                }
-
-                const fileUrl = fData.url || `/api/media/archive-file/${uploadId}/${fData.file_id}`;
-                let fileResp;
-                try {
-                    fileResp = await fetch(fileUrl, { signal: signal });
-                } catch (fetchErr) {
-                    if (fetchErr.name === 'AbortError' || signal?.aborted) break;
-                    console.warn(`Failed to fetch extracted archive file ${fData.filename}:`, fetchErr);
-                    failedCount++;
-                    lastFailedMsg = {
-                        key: 'upload.progress.file_fetch_error',
-                        params: { filename: fData.filename, error: fetchErr.message || '' }
-                    };
-                    continue;
-                }
-
-                if (!fileResp.ok) {
-                    console.warn(`Failed to fetch extracted archive file ${fData.filename}: HTTP ${fileResp.status}`);
-                    failedCount++;
-                    lastFailedMsg = {
-                        key: 'upload.progress.file_fetch_error',
-                        params: { filename: fData.filename, error: `HTTP ${fileResp.status}` }
-                    };
-                    if (fileResp.status === 401 || fileResp.status === 403) {
-                        break;
+            if (totalExtracted > 0) {
+                await this.session.ensureSession({ signal: signal });
+                const archiveConcurrency = Math.min(3, totalExtracted);
+                let nextArchiveIndex = 0;
+                let processedArchive = 0;
+                let stopArchive = false;
+                const updateArchiveProgress = () => {
+                    if (uploadText) {
+                        uploadText.textContent = window.i18n.t('upload.progress.uploading_progress', {
+                            current: Math.min(processedArchive, totalExtracted),
+                            total: totalExtracted,
+                        });
                     }
-                    continue;
-                }
-                let blob;
-                try {
-                    blob = await fileResp.blob();
-                } catch (blobErr) {
-                    if (blobErr.name === 'AbortError' || signal?.aborted) break;
-                    console.warn(`Failed to read blob for ${fData.filename}:`, blobErr);
-                    failedCount++;
-                    lastFailedMsg = {
-                        key: 'upload.progress.file_fetch_error',
-                        params: { filename: fData.filename, error: blobErr.message || '' }
-                    };
-                    continue;
-                }
-                const file = new File([blob], fData.filename, { type: fData.mime_type || blob.type });
-                file._relativePath = fData.path || fData.filename;
-
-                let sidecarFile = null;
-                if (fData.sidecar_url) {
-                    try {
-                        const sidecarResp = await fetch(fData.sidecar_url, { signal: signal });
-                        if (sidecarResp.ok) {
-                            const sidecarBlob = await sidecarResp.blob();
-                            sidecarFile = new File([sidecarBlob], fData.sidecar_filename || `${fData.filename}.json`, {
-                                type: 'application/octet-stream'
+                };
+                const archiveWorker = async () => {
+                    while (!signal?.aborted && !stopArchive) {
+                        const index = nextArchiveIndex++;
+                        if (index >= totalExtracted) return;
+                        const fData = extractedFiles[index];
+                        try {
+                            const res = await fetch(`/api/uploads/sessions/${encodeURIComponent(this.session.sessionId)}/archive-files`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    upload_id: uploadId,
+                                    file_id: fData.file_id,
+                                    filename: fData.filename,
+                                    relative_path: fData.path || fData.filename,
+                                    folder_mapping_mode: options.folderMappingMode || this.getFolderMappingMode(),
+                                    sidecar_filename: fData.sidecar_filename || null,
+                                    client_date: new Date().toISOString(),
+                                }),
+                                signal: signal,
                             });
-                        }
-                    } catch (e) {
-                        if (e.name === 'AbortError' || signal?.aborted) throw e;
-                        console.warn(`Failed to fetch archive sidecar for ${fData.filename}:`, e);
-                    }
-                }
-
-                if (signal?.aborted) {
-                    break;
-                }
-
-                try {
-                    const stagedItem = await this.session.uploadFile(file, {
-                        relativePath: file._relativePath,
-                        folderMappingMode: options.folderMappingMode || this.getFolderMappingMode(),
-                        sidecar: sidecarFile,
-                        signal: signal,
-                    });
-                    if (stagedItem) {
-                        stagedCount++;
-                    }
-                } catch (stageErr) {
-                    if (stageErr.name === 'AbortError' || signal?.aborted) {
-                        break;
-                    }
-                    if (this.isDuplicateError(stageErr)) {
-                        duplicateCount++;
-                        lastDuplicateMsg = stageErr.message || stageErr.detail;
-                        console.warn(`Skipping duplicate file in archive ${archiveFile.name}: ${fData.filename}`, stageErr);
-                    } else {
-                        failedCount++;
-                        lastFailedMsg = stageErr.message || stageErr.detail;
-                        console.error(`Error uploading file in archive ${archiveFile.name}: ${fData.filename}`, stageErr);
-                        if (this.isSystemicError(stageErr)) {
-                            break;
+                            if (!res.ok) {
+                                const err = await res.json().catch(() => ({}));
+                                const stageErr = new Error(err.detail || `Failed to stage ${fData.filename}`);
+                                stageErr.status = res.status;
+                                stageErr.detail = err.detail;
+                                throw stageErr;
+                            }
+                            const stagedItem = await res.json();
+                            if (stagedItem) {
+                                this.session.registerStagedItem(stagedItem);
+                                stagedCount++;
+                            }
+                        } catch (stageErr) {
+                            if (stageErr.name === 'AbortError' || signal?.aborted) return;
+                            if (this.isDuplicateError(stageErr)) {
+                                duplicateCount++;
+                                lastDuplicateMsg = stageErr.message || stageErr.detail;
+                                console.warn(`Skipping duplicate file in archive ${archiveFile.name}: ${fData.filename}`, stageErr);
+                            } else {
+                                failedCount++;
+                                lastFailedMsg = stageErr.message || stageErr.detail;
+                                console.error(`Error staging file in archive ${archiveFile.name}: ${fData.filename}`, stageErr);
+                                if (this.isSystemicError(stageErr)) {
+                                    stopArchive = true;
+                                    return;
+                                }
+                            }
+                        } finally {
+                            processedArchive++;
+                            updateArchiveProgress();
                         }
                     }
-                }
+                };
+                updateArchiveProgress();
+                await Promise.all(Array.from({ length: archiveConcurrency }, () => archiveWorker()));
             }
-
             return { staged: stagedCount, duplicates: duplicateCount, failed: failedCount, lastDuplicateMsg, lastFailedMsg };
         } catch (err) {
             err.archiveStats = {

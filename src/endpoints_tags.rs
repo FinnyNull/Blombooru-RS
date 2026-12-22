@@ -891,43 +891,44 @@ pub(crate) async fn batch_resolve_combined_tags(
             }
         }
     }
-    let all_raw_vec: Vec<String> = all_raw.iter().cloned().collect();
-    let alias_map = load_alias_map(&pool, &all_raw_vec).await;
-
-    // 2. Canonical names + existing-tag casing map.
-    let mut all_canonical: HashSet<String> = HashSet::new();
+    // Full tag/rule context from the in-process tag catalog cache instead
+    // of re-reading all tags/aliases/rules on every resolve request.
+    let catalog = crate::uploads::tag_catalog(&pool).await;
+    let mut alias_map: HashMap<String, String> = HashMap::new();
     for raw in &all_raw {
-        match alias_map.get(raw) {
-            Some(target) => {
-                all_canonical.insert(target.to_lowercase());
-            }
-            None => {
-                all_canonical.insert(raw.clone());
+        if let Some(tid) = catalog.alias_map.get(raw) {
+            if let Some(target) = catalog.name_by_id.get(tid) {
+                alias_map.insert(raw.clone(), target.clone());
             }
         }
     }
+
+    // 2. Canonical names + existing-tag casing map.
     let mut existing_by_name: HashMap<String, String> = HashMap::new();
     for target in alias_map.values() {
         existing_by_name.insert(target.to_lowercase(), target.clone());
     }
-    let canon_vec: Vec<String> = all_canonical.iter().cloned().collect();
-    let loaded = load_tags_by_lower(&pool, &canon_vec).await;
-    for (lower, t) in &loaded {
-        existing_by_name.insert(lower.clone(), t.name.clone());
+    for raw in &all_raw {
+        if let Some(idx) = catalog.by_name_lower.get(raw) {
+            let t = &catalog.rows[*idx];
+            existing_by_name.insert(raw.clone(), t.1.clone());
+        }
     }
-
-    // Full tag/rule context for implication expansion (shared across items).
-    // Loaded up-front so the casing map below already covers every tag
-    // (upstream queries missing implied names per item to the same effect).
-    let all_tags = load_all_tags(&pool).await;
-    let rules = load_rules(&pool).await;
-    let name_by_id: HashMap<i32, String> =
-        all_tags.iter().map(|t| (t.id, t.name.clone())).collect();
-    for t in &all_tags {
-        existing_by_name
-            .entry(t.name.to_lowercase())
-            .or_insert_with(|| t.name.clone());
+    for row in &catalog.rows {
+        existing_by_name.insert(row.1.to_lowercase(), row.1.clone());
     }
+    let rules: Vec<RuleLite> = catalog
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| RuleLite {
+            id: i as i32,
+            target_ids: r.target_ids.clone(),
+            patterns: r.patterns.clone(),
+            implied_ids: r.implied_ids.clone(),
+        })
+        .collect();
+    let name_by_id: HashMap<i32, String> = catalog.name_by_id.clone();
 
     let canonical_current = |raw: &str| -> String {
         let clean = raw.trim().replace(' ', "_");

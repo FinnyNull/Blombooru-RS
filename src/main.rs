@@ -869,6 +869,10 @@ async fn main() -> anyhow::Result<()> {
             post(uploads::session_add_file),
         )
         .route(
+            "/api/uploads/sessions/{id}/archive-files",
+            post(uploads::session_add_archive_file),
+        )
+        .route(
             "/api/uploads/sessions/{id}/untracked-files",
             post(uploads::session_add_untracked),
         )

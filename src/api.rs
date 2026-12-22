@@ -730,9 +730,18 @@ async fn serve_file_kind(
         Some(p) => p,
         None => return err(StatusCode::NOT_FOUND, not_found_detail),
     };
-    if kind != "thumbnail" && !download {
+    if kind != "thumbnail" {
         if !path.is_file() {
             return err(StatusCode::NOT_FOUND, not_found_detail);
+        }
+        if download {
+            return crate::batch_share::serve_media_download(
+                &path,
+                &mime,
+                headers,
+                &media.filename,
+            )
+            .await;
         }
         let chunked = params
             .get("chunked")
@@ -750,25 +759,11 @@ async fn serve_file_kind(
         mime.parse()
             .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
     );
-    if kind == "thumbnail" {
-        if let Some(cc) =
-            cache_control_for(params.get("v").map(|s| s.as_str()), media.hash.as_deref())
-        {
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, cc.parse().unwrap());
-        }
-    }
-    if download && kind != "thumbnail" {
-        let disp = format!(
-            "attachment; filename=\"{}\"",
-            media.filename.replace(['"', '\\', '\r', '\n'], "")
-        );
-        if let Ok(v) = disp.parse() {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, v);
-        }
+    if let Some(cc) = cache_control_for(params.get("v").map(|s| s.as_str()), media.hash.as_deref())
+    {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, cc.parse().unwrap());
     }
     response
 }
@@ -822,6 +817,27 @@ fn mark_preview_failed(id: i32) {
     {
         s.insert(id);
     }
+}
+
+/// Bound concurrent lazy preview ffmpeg jobs so a gallery refresh cannot
+/// spawn dozens of encoders at once.
+fn preview_ffmpeg_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+/// Single-flight lock per media id: concurrent first requests for the same
+/// preview wait for one ffmpeg run instead of all generating duplicates.
+fn preview_lock(id: i32) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut guard = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 /// Lazily generate a ≤2048px WebP preview (ffmpeg libwebp) so the media
@@ -941,11 +957,15 @@ pub async fn media_preview(
     // profile (wrong colors for Adobe RGB / P3 sources); the new dir
     // forces regeneration with the profile embedded.
     let preview_path = base.join("media/previews-v2").join(format!("{stem}.webp"));
-    if !preview_path.is_file()
-        && !preview_is_failed(id)
-        && !generate_preview(&orig_path, &preview_path).await
-    {
-        mark_preview_failed(id);
+    if !preview_path.is_file() && !preview_is_failed(id) {
+        let lock = preview_lock(id);
+        let _guard = lock.lock().await;
+        if !preview_path.is_file() && !preview_is_failed(id) {
+            let _permit = preview_ffmpeg_semaphore().acquire().await.ok();
+            if !generate_preview(&orig_path, &preview_path).await {
+                mark_preview_failed(id);
+            }
+        }
     }
     match tokio::fs::read(&preview_path).await {
         Ok(bytes) => {
@@ -1769,9 +1789,36 @@ pub async fn albums_list(
             );
         }
     };
+    // Fetch up to 4 thumbnails per album for the whole page in one query
+    // instead of one thumbnail query per album row.
+    let album_ids: Vec<i32> = rows.iter().map(|a| a.id).collect();
+    let mut thumbs_by_album: HashMap<i32, (Vec<String>, Vec<String>)> = HashMap::new();
+    if !album_ids.is_empty() {
+        let thumb_rows: Vec<(i32, String, String)> = sqlx::query_as(
+            "SELECT a.id, t.thumbnail_path, t.rating::text \
+             FROM blombooru_albums a \
+             CROSS JOIN LATERAL ( \
+                 SELECT m.thumbnail_path, m.rating \
+                 FROM blombooru_album_media am \
+                 JOIN blombooru_media m ON m.id = am.media_id \
+                 WHERE am.album_id = a.id AND m.thumbnail_path IS NOT NULL \
+                 ORDER BY m.uploaded_at DESC LIMIT 4 \
+             ) t \
+             WHERE a.id = ANY($1)",
+        )
+        .bind(&album_ids)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+        for (aid, path, rating) in thumb_rows {
+            let entry = thumbs_by_album.entry(aid).or_default();
+            entry.0.push(path);
+            entry.1.push(rating);
+        }
+    }
     let mut items: Vec<Value> = Vec::new();
     for a in &rows {
-        let (paths, ratings) = album_thumbnails(&pool, a.id).await;
+        let (paths, ratings) = thumbs_by_album.remove(&a.id).unwrap_or_default();
         items.push(json!({
             "id": a.id,
             "name": a.name,

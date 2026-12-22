@@ -192,6 +192,14 @@ class UploadSession {
         return item;
     }
 
+    registerStagedItem(item) {
+        if (!item || !item.item_id) return null;
+        this.items.set(item.item_id, item);
+        this.emit('itemAdded', item);
+        this.scheduleNearDuplicateRefresh();
+        return item;
+    }
+
     static isDuplicateError(err) {
         if (!err) return false;
         if (err.status === 409) return true;

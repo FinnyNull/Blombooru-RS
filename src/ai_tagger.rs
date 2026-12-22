@@ -3858,6 +3858,37 @@ pub fn checkpoint_remaining_timestamps(
     Some(sampled[done..].to_vec())
 }
 
+/// Extract video frames at the given timestamps with bounded parallelism
+/// (each frame is an independent ffmpeg invocation), preserving order.
+fn extract_video_frames_parallel(
+    path: &Path,
+    timestamps: &[f64],
+) -> Vec<Option<image::DynamicImage>> {
+    if timestamps.is_empty() {
+        return Vec::new();
+    }
+    if timestamps.len() == 1 {
+        return vec![extract_video_frame(path, timestamps[0])];
+    }
+    let workers = timestamps.len().min(4);
+    let results: std::sync::Mutex<Vec<Option<image::DynamicImage>>> =
+        std::sync::Mutex::new((0..timestamps.len()).map(|_| None).collect());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= timestamps.len() {
+                    break;
+                }
+                let frame = extract_video_frame(path, timestamps[i]);
+                results.lock().unwrap()[i] = frame;
+            });
+        }
+    });
+    results.into_inner().unwrap()
+}
+
 /// Samples frames for tagging: one for stills, evenly spaced distinct
 /// content frames for videos / animated GIFs (upstream frame_sampler subset).
 /// Also returns the timestamp (seconds; for GIFs the frame index) of each
@@ -3896,8 +3927,9 @@ pub fn sample_frames_with_timestamps(
         let mut accepted_ts: Vec<f64> = Vec::new();
         let mut thumbs: Vec<Vec<f32>> = Vec::new();
         let mut fallback: Option<(image::DynamicImage, f64)> = None;
-        for t in &timestamps {
-            let Some(frame) = extract_video_frame(path, *t) else {
+        let extracted = extract_video_frames_parallel(path, &timestamps);
+        for (t, frame_opt) in timestamps.iter().zip(extracted.into_iter()) {
+            let Some(frame) = frame_opt else {
                 continue;
             };
             let frame = flatten_to_rgb(&frame);
@@ -4030,8 +4062,9 @@ pub fn sample_frames_for_timestamps(
         let _ = duration_hint;
         let mut frames = Vec::new();
         let mut read_ts = Vec::new();
-        for t in timestamps {
-            if let Some(f) = extract_video_frame(path, *t) {
+        let extracted = extract_video_frames_parallel(path, timestamps);
+        for (t, frame_opt) in timestamps.iter().zip(extracted.into_iter()) {
+            if let Some(f) = frame_opt {
                 frames.push(flatten_to_rgb(&f));
                 read_ts.push(*t);
             }

@@ -28,6 +28,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         this.processedCount = 0;
         this.isScanningComplete = false;
         this.activeStreamId = null;
+        this._pendingScannedItems = [];
         this.reviewingJobId = null;
         this.isMovingToBackground = false;
         this.completedFallbackResults = [];
@@ -659,6 +660,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
             this.activeReader = null;
         }
 
+        await this.flushPendingScannedItems();
         const isSuccess = streamCompleted || (this.processedMediaIds.size >= this.totalCount && !streamError);
         this.finalizeScanning(isSuccess);
     }
@@ -670,6 +672,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         }
 
         if (data.type === 'complete') {
+            await this.flushPendingScannedItems();
             return true; // Signal to stop
         }
 
@@ -705,7 +708,14 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                 if (!this.displayedMediaIds.has(mediaIdStr)) {
                     this.displayedMediaIds.add(mediaIdStr);
                     const mediaData = mediaInfoMap.get(data.media_id) || mediaInfoMap.get(parseInt(data.media_id)) || mediaInfoMap.get(mediaIdStr);
-                    await this.processAndDisplayScannedItem(data.media_id, data.tags || [], mediaData);
+                    this._pendingScannedItems.push({
+                        mediaId: data.media_id,
+                        rawTags: data.tags || [],
+                        mediaData
+                    });
+                    if (this._pendingScannedItems.length >= 4) {
+                        await this.flushPendingScannedItems();
+                    }
                 }
             }
 
@@ -719,53 +729,66 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         return false;
     }
 
-    async processAndDisplayScannedItem(mediaId, rawTags, mediaData) {
+    async flushPendingScannedItems() {
+        if (!this._pendingScannedItems || this._pendingScannedItems.length === 0) return;
+        const entries = this._pendingScannedItems.splice(0);
         if (this.isCancelled) return;
+        await this.processAndDisplayScannedItems(entries);
+    }
 
-        const currentTags = (mediaData?.tags || []).map(t => (typeof t === 'object' && t !== null ? t.name : t));
-        const predictedTags = (rawTags || []).map(t => (typeof t === 'object' && t !== null ? t.name : t).replace(/ /g, '_'));
+    async processAndDisplayScannedItems(entries) {
+        if (this.isCancelled || !entries || entries.length === 0) return;
+
+        const prepared = entries.map(({ mediaId, rawTags, mediaData }) => ({
+            mediaId,
+            mediaData,
+            currentTags: (mediaData?.tags || []).map(t => (typeof t === 'object' && t !== null ? t.name : t)),
+            predictedTags: (rawTags || []).map(t => (typeof t === 'object' && t !== null ? t.name : t).replace(/ /g, '_'))
+        }));
 
         let resolvedResults = {};
         try {
-            resolvedResults = await this.resolveCombinedTagsBatch([{
-                id: mediaId,
-                current_tags: currentTags,
-                new_tags: predictedTags
-            }]);
+            resolvedResults = await this.resolveCombinedTagsBatch(prepared.map(p => ({
+                id: p.mediaId,
+                current_tags: p.currentTags,
+                new_tags: p.predictedTags
+            })));
         } catch (e) {
             if (e.name === 'AbortError' || this.isCancelled) return;
-            console.error('Error resolving combined tags for item:', e);
+            console.error('Error resolving combined tags for items:', e);
         }
 
         if (this.isCancelled) return;
 
-        const res = resolvedResults[mediaId] || resolvedResults[String(mediaId)];
-        if (!res || !res.added_tags || res.added_tags.length === 0) return;
-
-        const item = this.initItemImplicationState({
-            mediaId,
-            currentTags: res.current_tags || [],
-            predictedTags,
-            newTags: res.new_tags || [],
-            prefilledTags: res.added_tags || [],
-            filename: mediaData?.filename || window.i18n.t('bulk_modal.ai_tags.default_media_name', { id: mediaId })
-        }, mediaData?.tags || [], res.implied_by || {});
-
         const prefix = this.options.classPrefix;
         const itemsContainer = this.modalElement.querySelector(`.${prefix}-items`);
+        let added = 0;
+        for (const p of prepared) {
+            if (this.isCancelled) return;
+            const res = resolvedResults[p.mediaId] || resolvedResults[String(p.mediaId)];
+            if (!res || !res.added_tags || res.added_tags.length === 0) continue;
 
-        const index = this.itemsData.length;
-        this.itemsData.push(item);
+            const item = this.initItemImplicationState({
+                mediaId: p.mediaId,
+                currentTags: res.current_tags || [],
+                predictedTags: p.predictedTags,
+                newTags: res.new_tags || [],
+                prefilledTags: res.added_tags || [],
+                filename: p.mediaData?.filename || window.i18n.t('bulk_modal.ai_tags.default_media_name', { id: p.mediaId })
+            }, p.mediaData?.tags || [], res.implied_by || {});
 
-        if (itemsContainer) {
-            const itemHTML = this.renderItem(item, index);
-            itemsContainer.insertAdjacentHTML('beforeend', itemHTML);
-
+            const index = this.itemsData.length;
+            this.itemsData.push(item);
+            if (itemsContainer) {
+                itemsContainer.insertAdjacentHTML('beforeend', this.renderItem(item, index));
+            }
+            added++;
+            this.updateProgressCounters();
+            this.showSaveButton();
+        }
+        if (itemsContainer && added > 0) {
             await new Promise(resolve => setTimeout(resolve, 0));
         }
-
-        this.updateProgressCounters();
-        this.showSaveButton();
     }
 
     async predictWithBatching(mediaIds, mediaInfoMap) {
@@ -806,6 +829,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                     resultsMap.set(String(res.media_id), res);
                 }
                 const failedSet = new Set((batchResult.failed_ids || []).map(String));
+                const displayEntries = [];
 
                 for (const mid of batchIds) {
                     if (this.isCancelled) break;
@@ -821,7 +845,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                         if (!this.displayedMediaIds.has(midStr)) {
                             this.displayedMediaIds.add(midStr);
                             const mediaData = mediaInfoMap.get(mid) || mediaInfoMap.get(parseInt(mid)) || mediaInfoMap.get(midStr);
-                            await this.processAndDisplayScannedItem(mid, result.tags || [], mediaData);
+                            displayEntries.push({ mediaId: mid, rawTags: result.tags || [], mediaData });
                         }
                     }
 
@@ -830,6 +854,9 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                         this.totalCount,
                         window.i18n.t('bulk_modal.progress.predicting_tags')
                     );
+                }
+                if (displayEntries.length > 0) {
+                    await this.processAndDisplayScannedItems(displayEntries);
                 }
 
             } catch (e) {

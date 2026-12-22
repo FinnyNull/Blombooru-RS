@@ -151,6 +151,12 @@ async fn ssrf_validate(url: &reqwest::Url, allow_dns_failure: bool) -> Result<()
         return Err(fe(StatusCode::BAD_REQUEST, K_INVALID_URL));
     };
     let host = host.to_lowercase();
+    // `Url::host_str()` returns IPv6 literals wrapped in brackets (`[::1]`);
+    // strip them before IP parsing / DNS lookup so classification is correct.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
     let port = url
         .port()
         .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
@@ -158,7 +164,7 @@ async fn ssrf_validate(url: &reqwest::Url, allow_dns_failure: bool) -> Result<()
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
     } else {
-        match tokio::net::lookup_host((host.as_str(), port)).await {
+        match tokio::net::lookup_host((host, port)).await {
             Ok(iter) => iter.map(|sa| sa.ip()).collect(),
             Err(_) => {
                 if allow_dns_failure {

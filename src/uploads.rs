@@ -573,10 +573,10 @@ fn build_rule_trigger_groups(
 }
 
 #[derive(Clone)]
-struct PreviewImplicationRule {
-    target_ids: Vec<i32>,
-    patterns: Vec<String>,
-    implied_ids: Vec<i32>,
+pub(crate) struct PreviewImplicationRule {
+    pub(crate) target_ids: Vec<i32>,
+    pub(crate) patterns: Vec<String>,
+    pub(crate) implied_ids: Vec<i32>,
 }
 
 /// Name-aware implication expansion for tag preview (upstream
@@ -926,13 +926,13 @@ fn norm_rating_str(r: Option<&str>) -> String {
 /// every staged file and every committed item; the snapshot is cached
 /// in-process, invalidated by `invalidate_all` (tag/media/import writes), and
 /// expires after a short TTL so cross-process changes still land.
-struct TagCatalog {
-    rows: Vec<(i32, String, String, Option<String>)>,
-    by_name_lower: HashMap<String, usize>,
-    by_id: HashMap<i32, usize>,
-    alias_map: HashMap<String, i32>,
-    name_by_id: HashMap<i32, String>,
-    rules: Vec<PreviewImplicationRule>,
+pub(crate) struct TagCatalog {
+    pub(crate) rows: Vec<(i32, String, String, Option<String>)>,
+    pub(crate) by_name_lower: HashMap<String, usize>,
+    pub(crate) by_id: HashMap<i32, usize>,
+    pub(crate) alias_map: HashMap<String, i32>,
+    pub(crate) name_by_id: HashMap<i32, String>,
+    pub(crate) rules: Vec<PreviewImplicationRule>,
     generation: u64,
     loaded_at: std::time::Instant,
 }
@@ -963,7 +963,7 @@ fn tag_catalog_load_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn tag_catalog(pool: &PgPool) -> Arc<TagCatalog> {
+pub(crate) async fn tag_catalog(pool: &PgPool) -> Arc<TagCatalog> {
     const TTL: std::time::Duration = std::time::Duration::from_secs(15);
     let gen = tag_catalog_generation().load(std::sync::atomic::Ordering::SeqCst);
     {
@@ -1708,7 +1708,18 @@ async fn prepare_stage_item(
     };
     let suggested_album_fallback = parsed.pool_names.first().cloned();
 
-    let embedded_date = crate::update_source::extract_embedded_date(file_path).await;
+    let has_booru_date = params
+        .booru_date
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    // Only parse embedded metadata for a date when a booru or sidecar date
+    // already wins in resolve_date; saves a duplicate metadata read.
+    let embedded_date = if has_booru_date || parsed.date.is_some() {
+        None
+    } else {
+        crate::update_source::extract_embedded_date(file_path).await
+    };
     let (auto_date, auto_origin) = resolve_date(
         None,
         params.booru_date.as_deref(),
@@ -2105,6 +2116,166 @@ pub async fn session_add_file(
     {
         Ok(p) => p,
         Err((status, detail)) => return err(status, &detail),
+    };
+    let _lock = lock_session(&sid).await;
+    let (base, mut meta) = match load_session_or_404(&state, &sid).await {
+        Ok(v) => v,
+        Err(r) => {
+            cleanup_staged_files(&dir, &item_id);
+            return r;
+        }
+    };
+    match finish_stage_item(&pool, &base, &mut meta, &dir, prepared).await {
+        Ok(item) => Json(item).into_response(),
+        Err((status, detail)) => err(status, &detail),
+    }
+}
+
+/// Stage one extracted archive file directly from the server-side archive
+/// chunk dir into an upload session, avoiding the browser download + re-upload
+/// roundtrip. Mirrors `session_add_file`'s staging/prepare/finish flow.
+pub async fn session_add_archive_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(r) = admin(&state, &headers, &params).await {
+        return r;
+    }
+    let pool = match pool(&state).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (base, _) = match load_session_or_404(&state, &sid).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let upload_id = payload
+        .get("upload_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !valid_chunk_id(upload_id) {
+        return err(StatusCode::BAD_REQUEST, "Invalid upload_id");
+    }
+    let file_id = match payload.get("file_id") {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let Some(file_id) = file_id.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    else {
+        return err(StatusCode::BAD_REQUEST, "Invalid file_id");
+    };
+    let extracted_dir = chunk_root(&base, true).join(upload_id).join("extracted");
+    if !extracted_dir.is_dir() {
+        return err(StatusCode::BAD_REQUEST, "No extracted files found");
+    }
+    let media_prefix = format!("{}.", file_id);
+    let sidecar_prefix = format!("{}_sidecar", file_id);
+    let mut media_src: Option<PathBuf> = None;
+    let mut sidecar_src: Option<PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&extracted_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == file_id || name.starts_with(&media_prefix) {
+                media_src = Some(entry.path());
+            } else if name == sidecar_prefix
+                || name.starts_with(&format!("{}_sidecar.", file_id))
+            {
+                sidecar_src = Some(entry.path());
+            }
+        }
+    }
+    let Some(media_src) = media_src else {
+        return err(StatusCode::NOT_FOUND, "Extracted file not found");
+    };
+    let filename = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            media_src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into())
+        });
+    let clean_name = clean_basename(&filename);
+    let item_id = new_item_id();
+    let dir = session_dir(&base, &sid);
+    let raw_dir = dir.join("raw");
+    if let Err(_) = tokio::fs::create_dir_all(&raw_dir).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to stage file");
+    }
+    let staged_path = raw_dir.join(format!("{}_{}", item_id, clean_name));
+    if tokio::fs::copy(&media_src, &staged_path).await.is_err() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to stage file");
+    }
+    let mut sidecar_list: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(ssrc) = sidecar_src {
+        if let Ok(bytes) = tokio::fs::read(&ssrc).await {
+            let sname = payload
+                .get("sidecar_filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| clean_basename(s))
+                .unwrap_or_else(|| {
+                    ssrc.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("{}.json", clean_name))
+                });
+            let staged_sidecar = format!("{}_{}", item_id, sname);
+            let _ = tokio::fs::write(raw_dir.join(&staged_sidecar), &bytes).await;
+            sidecar_list.push((staged_sidecar, bytes));
+        }
+    }
+    let parse_json_str = |k: &str| -> Option<Value> {
+        payload.get(k).and_then(|v| {
+            v.as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| Some(v.clone()).filter(|v| !v.is_null()))
+        })
+    };
+    let get_str = |k: &str| -> Option<String> {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+    };
+    let sp = StageParams {
+        relative_path: get_str("relative_path").or_else(|| Some(filename.clone())),
+        folder_mapping_mode: get_str("folder_mapping_mode"),
+        base_rating: get_str("base_rating"),
+        base_source: get_str("base_source"),
+        base_tags: get_str("base_tags"),
+        base_album_ids: get_str("base_album_ids"),
+        category_hints: parse_json_str("category_hints"),
+        user_assigned_tags: parse_json_str("user_assigned_tags"),
+        base_description: get_str("base_description"),
+        client_date: get_str("client_date"),
+        booru_date: get_str("booru_date"),
+        custom_date: get_str("custom_date"),
+    };
+    let prepared = match prepare_stage_item(
+        &pool,
+        &state,
+        &dir,
+        &item_id,
+        &clean_name,
+        &staged_path,
+        false,
+        sidecar_list,
+        sp,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, detail)) => {
+            cleanup_staged_files(&dir, &item_id);
+            return err(status, &detail);
+        }
     };
     let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
@@ -3637,15 +3808,44 @@ pub async fn session_near_duplicates(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = lock_session(&sid).await;
-    let (_, meta) = match load_session_or_404(&state, &sid).await {
-        Ok(v) => v,
-        Err(r) => return r,
+    // Snapshot the session meta under its lock, then release the lock before
+    // loading the library phash table and running the O(queue x library)
+    // comparison in spawn_blocking.
+    let meta = {
+        let _lock = lock_session(&sid).await;
+        match load_session_or_404(&state, &sid).await {
+            Ok((_, meta)) => meta,
+            Err(r) => return r,
+        }
     };
     let (enabled, max_distance) = state.settings.read().await.near_duplicate_settings();
+    if !enabled {
+        return Json(json!({
+            "enabled": enabled,
+            "max_distance": max_distance,
+            "items": {},
+        }))
+        .into_response();
+    }
+    let existing_rows: Vec<(i32, String, Option<String>, Option<String>, Option<i64>, Option<i32>, Option<i32>, Option<f64>, String, Option<String>, Option<i32>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT m.id, m.filename, m.mime_type, m.file_type::text, m.file_size, m.width, m.height, m.duration, \
+                    m.rating::text, m.thumbnail_path, m.parent_id, m.phash \
+             FROM blombooru_media m WHERE m.phash IS NOT NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+    let children_counts: HashMap<i32, i64> = {
+        let rows: Vec<(i32, i64)> =
+            sqlx::query_as("SELECT parent_id, COUNT(*) FROM blombooru_media WHERE parent_id IS NOT NULL GROUP BY parent_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+        rows.into_iter().collect()
+    };
     let maxd = max_distance as u32;
-    let mut items_out = json!({});
-    if enabled {
+    let items_out = tokio::task::spawn_blocking(move || {
         let mask = mirror_mask();
         let mirror = |b: &[u8; 32]| -> [u8; 32] {
             let mut o = [0u8; 32];
@@ -3654,33 +3854,10 @@ pub async fn session_near_duplicates(
             }
             o
         };
-        let existing_rows: Vec<(i32, String, Option<String>, Option<String>, Option<i64>, Option<i32>, Option<i32>, Option<f64>, String, Option<String>, Option<i32>)> =
-            sqlx::query_as(
-                "SELECT m.id, m.filename, m.mime_type, m.file_type::text, m.file_size, m.width, m.height, m.duration, \
-                        m.rating::text, m.thumbnail_path, m.parent_id \
-                 FROM blombooru_media m WHERE m.phash IS NOT NULL",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-        let phash_rows: Vec<(i32, String)> =
-            sqlx::query_as("SELECT id, phash FROM blombooru_media WHERE phash IS NOT NULL")
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default();
-        let phash_by_id: HashMap<i32, [u8; 32]> = phash_rows
+        let phash_by_id: HashMap<i32, [u8; 32]> = existing_rows
             .iter()
-            .filter_map(|(id, h)| phash_bytes(h).map(|b| (*id, b)))
+            .filter_map(|r| r.11.as_deref().and_then(phash_bytes).map(|b| (r.0, b)))
             .collect();
-        let children_counts: HashMap<i32, i64> = {
-            let rows: Vec<(i32, i64)> =
-                sqlx::query_as("SELECT parent_id, COUNT(*) FROM blombooru_media WHERE parent_id IS NOT NULL GROUP BY parent_id")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap_or_default();
-            rows.into_iter().collect()
-        };
-
         let item_entries: Vec<(String, Value)> = items_of(&meta)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -3693,7 +3870,7 @@ pub async fn session_near_duplicates(
                     .and_then(phash_bytes)
             })
             .collect();
-
+        let mut items_out = json!({});
         for (idx, (iid, _item)) in item_entries.iter().enumerate() {
             let Some(my_hash) = item_hashes[idx] else {
                 continue;
@@ -3701,7 +3878,7 @@ pub async fn session_near_duplicates(
             let my_mirror = mirror(&my_hash);
             // Existing media matches.
             let mut existing_matches: Vec<(u32, i32, Value)> = Vec::new();
-            for (mid, filename, mime, ftype, fsize, w, h, dur, rating, thumb_path, parent_id) in
+            for (mid, filename, mime, ftype, fsize, w, h, dur, rating, thumb_path, parent_id, _ph) in
                 &existing_rows
             {
                 let Some(other) = phash_by_id.get(mid) else {
@@ -3777,7 +3954,10 @@ pub async fn session_near_duplicates(
                 });
             }
         }
-    }
+        items_out
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
     Json(json!({
         "enabled": enabled,
         "max_distance": max_distance,
@@ -4960,20 +5140,24 @@ pub async fn extract_archive(
         Err(d) => return fail(d),
     };
     let assembled = dir.join("archive.bin");
-    {
-        let mut out = match std::fs::File::create(&assembled) {
-            Ok(f) => f,
-            Err(e) => return fail(e.to_string()),
-        };
-        if let Err(d) = assemble_chunks(&dir, total, &mut out) {
-            return fail(d);
-        }
-    }
     let extracted_dir = dir.join("extracted");
-    if let Err(d) = extract_archive_file(&assembled, &extracted_dir) {
-        return fail(d);
+    let (dir_bg, assembled_bg, extracted_bg) =
+        (dir.clone(), assembled.clone(), extracted_dir.clone());
+    let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        {
+            let mut out = std::fs::File::create(&assembled_bg).map_err(|e| e.to_string())?;
+            assemble_chunks(&dir_bg, total, &mut out)?;
+        }
+        extract_archive_file(&assembled_bg, &extracted_bg)?;
+        let _ = std::fs::remove_file(&assembled_bg);
+        Ok(())
+    })
+    .await;
+    match extract_res {
+        Ok(Ok(())) => {}
+        Ok(Err(d)) => return fail(d),
+        Err(e) => return fail(e.to_string()),
     }
-    let _ = std::fs::remove_file(&assembled);
 
     // Pair sidecars and renumber media flat.
     let all_files = collect_extracted_files(&extracted_dir);

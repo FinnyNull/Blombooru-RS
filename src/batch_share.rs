@@ -1844,6 +1844,7 @@ async fn serve_range_impl(
     chunked: bool,
     headers: &HeaderMap,
     cache: bool,
+    download_name: Option<&str>,
 ) -> Response {
     use std::io::Seek as _;
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1853,6 +1854,16 @@ async fn serve_range_impl(
                 header::CACHE_CONTROL,
                 "public, max-age=31536000, immutable".parse().unwrap(),
             );
+        }
+        if let Some(name) = download_name {
+            let disp = format!(
+                "attachment; filename=\"{}\"",
+                name.replace(['"', '\\', '\r', '\n'], "")
+            );
+            if let Ok(v) = disp.parse() {
+                resp.headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, v);
+            }
         }
         resp.headers_mut()
             .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
@@ -1927,7 +1938,7 @@ async fn serve_range_impl(
 }
 
 async fn serve_with_range(path: &Path, mime: &str, chunked: bool, headers: &HeaderMap) -> Response {
-    serve_range_impl(path, mime, chunked, headers, true).await
+    serve_range_impl(path, mime, chunked, headers, true, None).await
 }
 
 /// Media endpoint range/chunked serving: same RFC range semantics as shared
@@ -1938,7 +1949,18 @@ pub(crate) async fn serve_media_range(
     chunked: bool,
     headers: &HeaderMap,
 ) -> Response {
-    serve_range_impl(path, mime, chunked, headers, false).await
+    serve_range_impl(path, mime, chunked, headers, false, None).await
+}
+
+/// Streaming download (supports Range) with `Content-Disposition: attachment`
+/// so large originals are not loaded into RAM with `fs::read`.
+pub(crate) async fn serve_media_download(
+    path: &Path,
+    mime: &str,
+    headers: &HeaderMap,
+    filename: &str,
+) -> Response {
+    serve_range_impl(path, mime, false, headers, false, Some(filename)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,9 +2066,37 @@ async fn batch_tags_projection(
         .iter()
         .map(|(id, f, ft, r, p)| (*id, (f.clone(), ft.clone(), r.clone(), p.clone())))
         .collect();
+    // Metadata extraction is independent per item; run it with bounded
+    // concurrency instead of awaiting each file one at a time.
+    let mut metadata_by_id: HashMap<i32, Value> = HashMap::new();
+    if include_metadata {
+        let paths: Vec<(i32, PathBuf)> = ids
+            .iter()
+            .filter_map(|mid| {
+                let (_, _, _, rel_path) = media_map.get(mid)?;
+                let rp = rel_path.as_ref()?;
+                let p = base.join(rel_slashes(rp));
+                p.is_file().then_some((*mid, p))
+            })
+            .collect();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for (mid, p) in paths {
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                (mid, extract_media_metadata(&p).await)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok((mid, meta)) = res {
+                metadata_by_id.insert(mid, meta);
+            }
+        }
+    }
     let mut out = Vec::new();
     for mid in ids {
-        let Some((filename, file_type, rating, rel_path)) = media_map.get(mid) else {
+        let Some((filename, file_type, rating, _rel_path)) = media_map.get(mid) else {
             continue;
         };
         let mut item = json!({
@@ -2057,18 +2107,7 @@ async fn batch_tags_projection(
             "tags": tags_by_media.get(mid).cloned().unwrap_or_default(),
         });
         if include_metadata {
-            let meta = match rel_path {
-                Some(rp) => {
-                    let p = base.join(rel_slashes(rp));
-                    if p.is_file() {
-                        extract_media_metadata(&p).await
-                    } else {
-                        Value::Null
-                    }
-                }
-                None => Value::Null,
-            };
-            item["metadata"] = meta;
+            item["metadata"] = metadata_by_id.remove(mid).unwrap_or(Value::Null);
         }
         out.push(item);
     }
@@ -2214,7 +2253,7 @@ pub async fn media_batch_metadata(
     };
     let base = state.settings.read().await.base_dir.clone();
     let ids = ids_from_payload(&payload);
-    let mut items = json!({});
+    let mut items = serde_json::Map::new();
     if !ids.is_empty() {
         let rows: Vec<(i32, Option<String>)> =
             sqlx::query_as("SELECT id, path FROM blombooru_media WHERE id = ANY($1)")
@@ -2222,19 +2261,124 @@ pub async fn media_batch_metadata(
                 .fetch_all(&pool)
                 .await
                 .unwrap_or_default();
-        for (mid, rel_path) in rows {
-            if let Some(rp) = rel_path {
-                let p = base.join(rel_slashes(&rp));
-                if p.is_file() {
-                    let meta = extract_media_metadata(&p).await;
-                    if !meta.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                        items[mid.to_string()] = meta;
-                    }
+        let paths: Vec<(i32, PathBuf)> = rows
+            .iter()
+            .filter_map(|(mid, rel)| {
+                let p = base.join(rel_slashes(rel.as_deref()?));
+                p.is_file().then_some((*mid, p))
+            })
+            .collect();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for (mid, p) in paths {
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                (mid, extract_media_metadata(&p).await)
+            });
+        }
+        let mut found: HashMap<i32, Value> = HashMap::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok((mid, meta)) = res {
+                if !meta.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    found.insert(mid, meta);
+                }
+            }
+        }
+        for (mid, _) in rows {
+            if let Some(meta) = found.remove(&mid) {
+                items.insert(mid.to_string(), meta);
+            }
+        }
+    }
+    Json(json!({"items": Value::Object(items)})).into_response()
+}
+
+async fn scan_date_one(
+    state: Arc<AppState>,
+    pool: PgPool,
+    base: PathBuf,
+    proxy_url: Option<String>,
+    mid: i32,
+    rel_path: String,
+    source: Option<String>,
+) -> (i32, Value) {
+    let file_path = base.join(rel_slashes(&rel_path));
+    let valid_path = if file_path.is_file() {
+        Some(file_path.clone())
+    } else {
+        None
+    };
+    // Booru date from source URL.
+    let mut booru_date: Option<String> = None;
+    if let Some(src) = &source {
+        if let Ok(url) = reqwest::Url::parse(src) {
+            if let Some(kind) = detect_booru(&url) {
+                if let Ok(post) =
+                    fetch_booru_post(&pool, proxy_url.as_deref(), &url, kind).await
+                {
+                    booru_date = post.uploaded_at;
                 }
             }
         }
     }
-    Json(json!({"items": items})).into_response()
+    // Sidecar date via the configured metadata parser suite (sibling .json/.xmp files).
+    let mut sidecar_date: Option<String> = None;
+    if let Some(vp) = &valid_path {
+        if let Some(parent) = vp.parent() {
+            let mut found: Vec<(String, PathBuf)> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let lower = name.to_lowercase();
+                    if lower.ends_with(".json") || lower.ends_with(".xmp") {
+                        found.push((name, p));
+                    }
+                }
+            }
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut siblings: Vec<(String, Vec<u8>)> = Vec::new();
+            for (name, p) in found {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    siblings.push((name, bytes));
+                }
+            }
+            let parsed = {
+                let s = state.settings.read().await;
+                crate::sidecar_parsers::parse_sidecars(vp, &siblings, &s)
+            };
+            sidecar_date = parsed.date;
+        }
+    }
+    let embedded = match &valid_path {
+        Some(vp) => extract_embedded_date(vp).await,
+        None => None,
+    };
+    // Automatic picks (upstream `resolve_custom_date` booru/sidecar
+    // steps) use bounded candidate parsing, not the explicit parser.
+    let resolved: Option<(String, &'static str)> = booru_date
+        .as_deref()
+        .and_then(crate::uploads::parse_candidate_ts)
+        .map(|dt| (iso_of(&dt), "booru"))
+        .or_else(|| {
+            sidecar_date
+                .as_deref()
+                .and_then(crate::uploads::parse_candidate_ts)
+                .map(|dt| (iso_of(&dt), "sidecar"))
+        })
+        .or_else(|| embedded.map(|dt| (iso_of(&dt), "exif")));
+    let value = match resolved {
+        Some((dt, origin)) => json!({"custom_date": dt, "origin": origin}),
+        None => json!({"custom_date": Value::Null, "origin": Value::Null}),
+    };
+    (mid, value)
 }
 
 pub async fn media_batch_scan_dates(
@@ -2252,9 +2396,8 @@ pub async fn media_batch_scan_dates(
     };
     let base = state.settings.read().await.base_dir.clone();
     let ids = ids_from_payload(&payload);
-    let mut items = json!({});
     if ids.is_empty() {
-        return Json(json!({"items": items})).into_response();
+        return Json(json!({"items": {}})).into_response();
     }
     let rows: Vec<(i32, String, Option<String>)> =
         sqlx::query_as("SELECT id, path, source FROM blombooru_media WHERE id = ANY($1)")
@@ -2263,84 +2406,31 @@ pub async fn media_batch_scan_dates(
             .await
             .unwrap_or_default();
     let proxy_url = state.settings.read().await.booru_proxy_url();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
     for (mid, rel_path, source) in rows {
-        let file_path = base.join(rel_slashes(&rel_path));
-        let valid_path = if file_path.is_file() {
-            Some(file_path.clone())
-        } else {
-            None
-        };
-        // Booru date from source URL.
-        let mut booru_date: Option<String> = None;
-        if let Some(src) = &source {
-            if let Ok(url) = reqwest::Url::parse(src) {
-                if let Some(kind) = detect_booru(&url) {
-                    if let Ok(post) =
-                        fetch_booru_post(&pool, proxy_url.as_deref(), &url, kind).await
-                    {
-                        booru_date = post.uploaded_at;
-                    }
-                }
-            }
-        }
-        // Sidecar date via the configured metadata parser suite (sibling .json/.xmp files).
-        let mut sidecar_date: Option<String> = None;
-        if let Some(vp) = &valid_path {
-            if let Some(parent) = vp.parent() {
-                let mut found: Vec<(String, PathBuf)> = Vec::new();
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if !p.is_file() {
-                            continue;
-                        }
-                        let name = p
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let lower = name.to_lowercase();
-                        if lower.ends_with(".json") || lower.ends_with(".xmp") {
-                            found.push((name, p));
-                        }
-                    }
-                }
-                found.sort_by(|a, b| a.0.cmp(&b.0));
-                let mut siblings: Vec<(String, Vec<u8>)> = Vec::new();
-                for (name, p) in found {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        siblings.push((name, bytes));
-                    }
-                }
-                let parsed = {
-                    let s = state.settings.read().await;
-                    crate::sidecar_parsers::parse_sidecars(vp, &siblings, &s)
-                };
-                sidecar_date = parsed.date;
-            }
-        }
-        let embedded = match &valid_path {
-            Some(vp) => extract_embedded_date(vp).await,
-            None => None,
-        };
-        // Automatic picks (upstream `resolve_custom_date` booru/sidecar
-        // steps) use bounded candidate parsing, not the explicit parser.
-        let resolved: Option<(String, &'static str)> = booru_date
-            .as_deref()
-            .and_then(crate::uploads::parse_candidate_ts)
-            .map(|dt| (iso_of(&dt), "booru"))
-            .or_else(|| {
-                sidecar_date
-                    .as_deref()
-                    .and_then(crate::uploads::parse_candidate_ts)
-                    .map(|dt| (iso_of(&dt), "sidecar"))
-            })
-            .or_else(|| embedded.map(|dt| (iso_of(&dt), "exif")));
-        items[mid.to_string()] = match resolved {
-            Some((dt, origin)) => json!({"custom_date": dt, "origin": origin}),
-            None => json!({"custom_date": Value::Null, "origin": Value::Null}),
-        };
+        let sem = sem.clone();
+        let state = state.clone();
+        let pool = pool.clone();
+        let base = base.clone();
+        let proxy_url = proxy_url.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            scan_date_one(state, pool, base, proxy_url, mid, rel_path, source).await
+        });
     }
-    Json(json!({"items": items})).into_response()
+    let mut results: Vec<(i32, Value)> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(r) = res {
+            results.push(r);
+        }
+    }
+    results.sort_by_key(|(mid, _)| *mid);
+    let mut items = serde_json::Map::new();
+    for (mid, v) in results {
+        items.insert(mid.to_string(), v);
+    }
+    Json(json!({"items": Value::Object(items)})).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -2518,22 +2608,19 @@ pub async fn bulk_update_tags(
         }
     }
 
-    // Resolve aliases + create missing tags.
-    let mut by_name: HashMap<String, i32> =
-        sqlx::query_as::<_, (String, i32)>("SELECT name, id FROM blombooru_tags")
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-    let alias_map: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
-        "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
+    // Resolve aliases + create missing tags using the cached tag catalog.
+    let catalog = crate::uploads::tag_catalog(&pool).await;
+    let mut by_name: HashMap<String, i32> = catalog
+        .rows
+        .iter()
+        .map(|(id, name, _, _)| (name.trim().to_lowercase(), *id))
+        .collect();
+    let alias_map: HashMap<String, i32> = catalog.alias_map.clone();
+    let tag_rating_by_id: HashMap<i32, Option<String>> = catalog
+        .rows
+        .iter()
+        .map(|(id, _, _, rating)| (*id, rating.clone()))
+        .collect();
     let resolve = |name: &str,
                    by_name: &HashMap<String, i32>,
                    alias_map: &HashMap<String, i32>|
@@ -2582,31 +2669,47 @@ pub async fn bulk_update_tags(
     }
 
     // Full implication rules incl. target_tag_patterns for validation/expansion.
-    let implications = fetch_implications_full(&pool).await;
-    let name_by_id: HashMap<i32, String> = by_name.iter().map(|(n, id)| (*id, n.clone())).collect();
-    let mut affected: HashSet<i32> = HashSet::new();
-    let mut any_bump = false;
-    let mut tx = match pool.begin().await {
-        Ok(t) => t,
-        Err(_) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to update media tags",
+    let implications: Vec<(Vec<i32>, Vec<String>, Vec<i32>)> = catalog
+        .rules
+        .iter()
+        .map(|r| {
+            (
+                r.target_ids.clone(),
+                r.patterns.clone(),
+                r.implied_ids.clone(),
             )
-        }
-    };
+        })
+        .collect();
+    let name_by_id: HashMap<i32, String> = by_name.iter().map(|(n, id)| (*id, n.clone())).collect();
+    let mut current_ratings: HashMap<i32, String> = sqlx::query_as::<_, (i32, String)>(
+        "SELECT id, COALESCE(rating::text, 'safe') FROM blombooru_media WHERE id = ANY($1)",
+    )
+    .bind(&requested_ids)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    let old_link_rows: Vec<(i32, i32, bool, Option<Value>)> = sqlx::query_as(
+        "SELECT media_id, tag_id, implied, implied_by FROM blombooru_media_tags WHERE media_id = ANY($1)",
+    )
+    .bind(&requested_ids)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    let mut old_links_by_media: HashMap<i32, Vec<(i32, bool, Option<Value>)>> = HashMap::new();
+    for (mid, tid, imp, by) in old_link_rows {
+        old_links_by_media.entry(mid).or_default().push((tid, imp, by));
+    }
+    let mut affected: HashSet<i32> = HashSet::new();
+    let mut final_links: Vec<(i32, i32, bool, Value)> = Vec::new();
+    let mut bumped_ratings: Vec<(i32, String)> = Vec::new();
 
     for item in &items {
         let Some(media_id) = item.get("id").and_then(Value::as_i64).map(|v| v as i32) else {
             continue;
         };
-        let old_links: Vec<(i32, bool, Option<Value>)> = sqlx::query_as(
-            "SELECT tag_id, implied, implied_by FROM blombooru_media_tags WHERE media_id = $1",
-        )
-        .bind(media_id)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+        let old_links = old_links_by_media.remove(&media_id).unwrap_or_default();
         let old_explicit: HashSet<i32> = old_links
             .iter()
             .filter(|(_, imp, _)| !imp)
@@ -2831,76 +2934,95 @@ pub async fn bulk_update_tags(
             .filter(|id| !old_all.contains(id))
             .collect();
         if !added_tags.is_empty() {
-            let ratings: Vec<Option<String>> = {
-                let mut v = Vec::new();
-                for tid in &added_tags {
-                    let r: Option<String> =
-                        sqlx::query_scalar("SELECT rating::text FROM blombooru_tags WHERE id = $1")
-                            .bind(tid)
-                            .fetch_optional(&pool)
-                            .await
-                            .ok()
-                            .flatten()
-                            .flatten();
-                    v.push(r);
-                }
-                v
-            };
-            let cur: Option<String> =
-                sqlx::query_scalar("SELECT rating::text FROM blombooru_media WHERE id = $1")
-                    .bind(media_id)
-                    .fetch_optional(&pool)
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
-            let cur_s = cur.clone().unwrap_or_else(|| "safe".into());
+            let ratings: Vec<Option<String>> = added_tags
+                .iter()
+                .map(|tid| tag_rating_by_id.get(tid).cloned().flatten())
+                .collect();
+            let cur_s = current_ratings
+                .get(&media_id)
+                .cloned()
+                .unwrap_or_else(|| "safe".into());
             let bumped = escalate(&cur_s, &ratings);
             if bumped != cur_s {
-                if sqlx::query("UPDATE blombooru_media SET rating = $1::ratingenum WHERE id = $2")
-                    .bind(&bumped)
-                    .bind(media_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                {
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to update media tags",
-                    );
-                }
-                any_bump = true;
+                current_ratings.insert(media_id, bumped.clone());
+                bumped_ratings.push((media_id, bumped));
             }
         }
 
-        if sqlx::query("DELETE FROM blombooru_media_tags WHERE media_id = $1")
-            .bind(media_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-        {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to update media tags",
-            );
-        }
         for tid in &direct {
             let (imp, by) = match implied_map.get(tid) {
                 Some(groups) => (true, json!(groups)),
                 None => (false, Value::Null),
             };
-            if sqlx::query("INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(media_id)
-                .bind(tid)
-                .bind(imp)
-                .bind(by)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-            {
-                return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update media tags");
-            }
+            final_links.push((media_id, *tid, imp, by));
             affected.insert(*tid);
+        }
+    }
+
+    // Apply all tag links + rating bumps in a few set-based statements
+    // instead of several per-item/per-tag roundtrips.
+    let mut tx = match pool.begin().await {
+        Ok(t) => t,
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to update media tags",
+            )
+        }
+    };
+    if sqlx::query("DELETE FROM blombooru_media_tags WHERE media_id = ANY($1)")
+        .bind(&requested_ids)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update media tags");
+    }
+    if !final_links.is_empty() {
+        let mids: Vec<i32> = final_links.iter().map(|(m, _, _, _)| *m).collect();
+        let tids: Vec<i32> = final_links.iter().map(|(_, t, _, _)| *t).collect();
+        let imps: Vec<bool> = final_links.iter().map(|(_, _, imp, _)| *imp).collect();
+        let bys: Vec<Option<String>> = final_links
+            .iter()
+            .map(|(_, _, _, by)| {
+                if by.is_null() {
+                    None
+                } else {
+                    Some(by.to_string())
+                }
+            })
+            .collect();
+        if sqlx::query(
+            "INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) \
+             SELECT mid, tid, imp, CASE WHEN by IS NULL THEN NULL ELSE by::jsonb END \
+             FROM UNNEST($1::int[], $2::int[], $3::bool[], $4::text[]) AS v(mid, tid, imp, by) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&mids)
+        .bind(&tids)
+        .bind(&imps)
+        .bind(&bys)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update media tags");
+        }
+    }
+    if !bumped_ratings.is_empty() {
+        let mids: Vec<i32> = bumped_ratings.iter().map(|(id, _)| *id).collect();
+        let ratings: Vec<String> = bumped_ratings.iter().map(|(_, r)| r.clone()).collect();
+        if sqlx::query(
+            "UPDATE blombooru_media m SET rating = v.rating::ratingenum \
+             FROM UNNEST($1::int[], $2::text[]) AS v(id, rating) WHERE m.id = v.id",
+        )
+        .bind(&mids)
+        .bind(&ratings)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update media tags");
         }
     }
     if tx.commit().await.is_err() {
@@ -2909,7 +3031,7 @@ pub async fn bulk_update_tags(
             "Failed to update media tags",
         );
     }
-    if any_bump {
+    if !bumped_ratings.is_empty() {
         crate::tag_album_write::recalculate_all_album_metrics(&pool).await;
     }
     let affected_vec: Vec<i32> = affected.into_iter().collect();
@@ -2969,8 +3091,18 @@ pub async fn bulk_update_ratings(
     if !missing.is_empty() {
         return err(StatusCode::BAD_REQUEST, &missing_detail(&missing));
     }
+    let current_ratings: HashMap<i32, Option<String>> =
+        sqlx::query_as::<_, (i32, Option<String>)>(
+            "SELECT id, rating::text FROM blombooru_media WHERE id = ANY($1)",
+        )
+        .bind(&requested_ids)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut updated_ids: Vec<i32> = Vec::new();
-    let mut any_rating_changed = false;
+    let mut updates: Vec<(i32, String)> = Vec::new();
     for item in &items {
         let Some(mid) = item.get("id").and_then(Value::as_i64).map(|v| v as i32) else {
             continue;
@@ -2982,25 +3114,23 @@ pub async fn bulk_update_ratings(
         else {
             continue;
         };
-        let cur: Option<String> =
-            sqlx::query_scalar("SELECT rating::text FROM blombooru_media WHERE id = $1")
-                .bind(mid)
-                .fetch_optional(&pool)
-                .await
-                .ok()
-                .flatten()
-                .flatten();
+        let cur = current_ratings.get(&mid).cloned().flatten();
         if cur.as_deref() != Some(norm) {
-            let _ = sqlx::query("UPDATE blombooru_media SET rating = $1::ratingenum WHERE id = $2")
-                .bind(norm)
-                .bind(mid)
-                .execute(&pool)
-                .await;
             updated_ids.push(mid);
-            any_rating_changed = true;
+            updates.push((mid, norm.to_string()));
         }
     }
-    if any_rating_changed {
+    if !updates.is_empty() {
+        let mids: Vec<i32> = updates.iter().map(|(id, _)| *id).collect();
+        let ratings: Vec<String> = updates.iter().map(|(_, r)| r.clone()).collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_media m SET rating = v.rating::ratingenum \
+             FROM UNNEST($1::int[], $2::text[]) AS v(id, rating) WHERE m.id = v.id",
+        )
+        .bind(&mids)
+        .bind(&ratings)
+        .execute(&pool)
+        .await;
         crate::tag_album_write::recalculate_all_album_metrics(&pool).await;
     }
     if !updated_ids.is_empty() {
@@ -3082,22 +3212,25 @@ pub async fn bulk_update_metadata(
     if !missing.is_empty() {
         return err(StatusCode::BAD_REQUEST, &missing_detail(&missing));
     }
+    let current_rows: HashMap<i32, (Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, custom_date, uploaded_at, source FROM blombooru_media WHERE id = ANY($1)",
+        )
+        .bind(&requested_ids)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, custom, uploaded, source)| (id, (custom, uploaded, source)))
+        .collect();
     let mut updated_ids: Vec<i32> = Vec::new();
+    let mut updates: Vec<(i32, Option<String>, Option<String>)> = Vec::new();
     for item in &items {
         let Some(mid) = item.get("id").and_then(Value::as_i64).map(|v| v as i32) else {
             continue;
         };
         let obj = item.as_object().cloned().unwrap_or_default();
-        let row: Option<(Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<String>)> =
-            sqlx::query_as(
-                "SELECT custom_date, uploaded_at, source FROM blombooru_media WHERE id = $1",
-            )
-            .bind(mid)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten();
-        let Some((cur_custom, uploaded_at, cur_source)) = row else {
+        let Some((cur_custom, uploaded_at, cur_source)) = current_rows.get(&mid).cloned() else {
             continue;
         };
         let mut changed = false;
@@ -3128,16 +3261,29 @@ pub async fn bulk_update_metadata(
             }
         }
         if changed {
-            let _ = sqlx::query(
-                "UPDATE blombooru_media SET custom_date = $1, source = $2 WHERE id = $3",
-            )
-            .bind(new_custom)
-            .bind(&new_source)
-            .bind(mid)
-            .execute(&pool)
-            .await;
             updated_ids.push(mid);
+            updates.push((
+                mid,
+                new_custom.map(|dt| dt.to_rfc3339()),
+                new_source,
+            ));
         }
+    }
+    if !updates.is_empty() {
+        let mids: Vec<i32> = updates.iter().map(|(id, _, _)| *id).collect();
+        let dates: Vec<Option<String>> = updates.iter().map(|(_, d, _)| d.clone()).collect();
+        let sources: Vec<Option<String>> = updates.iter().map(|(_, _, s)| s.clone()).collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_media m \
+             SET custom_date = v.custom_date::timestamptz, source = v.source \
+             FROM UNNEST($1::int[], $2::text[], $3::text[]) AS v(id, custom_date, source) \
+             WHERE m.id = v.id",
+        )
+        .bind(&mids)
+        .bind(&dates)
+        .bind(&sources)
+        .execute(&pool)
+        .await;
     }
     if !updated_ids.is_empty() {
         invalidate_all(&state).await;
