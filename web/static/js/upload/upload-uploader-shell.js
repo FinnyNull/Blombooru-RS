@@ -41,6 +41,12 @@ class UploadUploaderShell {
         this.folderRootModeLabelRoot = document.getElementById('folder-root-mode-label-root');
         this.currentFolderRootMode = 'use_root';
 
+        // "Create albums from folder structure" is off by default; keep the
+        // root-mode options hidden until the user enables it.
+        if (this.folderRootOptions && this.folderMappingToggle) {
+            this.folderRootOptions.style.display = this.folderMappingToggle.checked ? '' : 'none';
+        }
+
         if (this.folderMappingToggle) {
             this.folderMappingToggle.addEventListener('change', async () => {
                 const enabled = this.folderMappingToggle.checked;
@@ -58,7 +64,7 @@ class UploadUploaderShell {
                     const mode = btn.dataset.mode;
                     if (this.currentFolderRootMode === mode) return;
                     this.setFolderRootModeButtonState(mode);
-                    const enabled = this.folderMappingToggle ? this.folderMappingToggle.checked : true;
+                    const enabled = this.folderMappingToggle ? this.folderMappingToggle.checked : false;
                     await this.session.setFolderMapping(enabled, mode);
                 });
             });
