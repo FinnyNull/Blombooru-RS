@@ -19,6 +19,7 @@ class UploadSession {
         this._nearDuplicateTimer = null;
         this._nearDuplicateInFlight = false;
         this._nearDuplicateDirty = false;
+        this._ensureSessionPromise = null;
 
         window.setUnsavedChanges?.('upload-session', () => Boolean(
             (this.sessionId && !this.isCommitting && this.items.size > 0) || this.isUploading || this.isCommitting
@@ -84,22 +85,35 @@ class UploadSession {
             throw new DOMException('Upload session is being cancelled', 'AbortError');
         }
         if (this.sessionId) return this.sessionId;
+        // Parallel uploads may call ensureSession at the same time; share one
+        // in-flight session creation instead of creating multiple sessions.
+        if (this._ensureSessionPromise) return this._ensureSessionPromise;
 
-        const signal = this._getSignal(options);
-        const response = await fetch('/api/uploads/sessions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: signal,
-        });
+        const promise = (async () => {
+            const signal = this._getSignal(options);
+            const response = await fetch('/api/uploads/sessions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: signal,
+            });
 
-        if (!response.ok) {
-            const err = await response.json().catch(() => ({}));
-            throw new Error(err.detail || 'Failed to create upload session');
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.detail || 'Failed to create upload session');
+            }
+
+            const data = await response.json();
+            this.sessionId = data.session_id;
+            return this.sessionId;
+        })();
+        this._ensureSessionPromise = promise;
+        try {
+            return await promise;
+        } finally {
+            if (this._ensureSessionPromise === promise) {
+                this._ensureSessionPromise = null;
+            }
         }
-
-        const data = await response.json();
-        this.sessionId = data.session_id;
-        return this.sessionId;
     }
 
     async uploadFile(file, options = {}) {

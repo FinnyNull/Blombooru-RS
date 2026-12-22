@@ -36,9 +36,20 @@ async fn admin(
     crate::write::require_write_admin(state, headers, params).await
 }
 
-fn session_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+fn session_lock(sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(sid.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+async fn lock_session(sid: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    session_lock(sid).lock_owned().await
 }
 
 // ---------------------------------------------------------------------------
@@ -910,16 +921,74 @@ fn norm_rating_str(r: Option<&str>) -> String {
 ///   in rule order. Upstream emits existing tags first, then new tags.
 /// - `implied_by` groups are tag *names* (upstream `ProposedTag`), not
 ///   ids; the commit path accepts both spellings.
-async fn preview_tags(pool: &PgPool, cands: Vec<Cand>) -> Vec<Value> {
-    let tag_rows: Vec<(i32, String, String, Option<String>)> =
+/// Snapshot of the tag lookup tables (tags, aliases, implication rules).
+/// Rebuilding these maps from the full 100k+ row tag table used to happen on
+/// every staged file and every committed item; the snapshot is cached
+/// in-process, invalidated by `invalidate_all` (tag/media/import writes), and
+/// expires after a short TTL so cross-process changes still land.
+struct TagCatalog {
+    rows: Vec<(i32, String, String, Option<String>)>,
+    by_name_lower: HashMap<String, usize>,
+    by_id: HashMap<i32, usize>,
+    alias_map: HashMap<String, i32>,
+    name_by_id: HashMap<i32, String>,
+    rules: Vec<PreviewImplicationRule>,
+    generation: u64,
+    loaded_at: std::time::Instant,
+}
+
+impl TagCatalog {
+    fn row_by_id(&self, id: i32) -> Option<&(i32, String, String, Option<String>)> {
+        self.by_id.get(&id).map(|i| &self.rows[*i])
+    }
+}
+
+fn tag_catalog_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    GEN.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+pub(crate) fn invalidate_tag_catalog() {
+    tag_catalog_generation().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn tag_catalog_cache() -> &'static std::sync::Mutex<Option<Arc<TagCatalog>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Arc<TagCatalog>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn tag_catalog_load_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn tag_catalog(pool: &PgPool) -> Arc<TagCatalog> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    let gen = tag_catalog_generation().load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let guard = tag_catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = guard.as_ref() {
+            if catalog.generation == gen && catalog.loaded_at.elapsed() < TTL {
+                return catalog.clone();
+            }
+        }
+    }
+    let _load_guard = tag_catalog_load_lock().lock().await;
+    let gen = tag_catalog_generation().load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let guard = tag_catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = guard.as_ref() {
+            if catalog.generation == gen && catalog.loaded_at.elapsed() < TTL {
+                return catalog.clone();
+            }
+        }
+    }
+    let rows: Vec<(i32, String, String, Option<String>)> =
         sqlx::query_as("SELECT id, name, category::text, rating::text FROM blombooru_tags")
             .fetch_all(pool)
             .await
             .unwrap_or_default();
-    let by_name: HashMap<String, (i32, String, Option<String>)> = tag_rows
-        .iter()
-        .map(|(id, name, cat, rating)| (name.clone(), (*id, cat.clone(), rating.clone())))
-        .collect();
     let alias_map: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
         "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
     )
@@ -927,12 +996,49 @@ async fn preview_tags(pool: &PgPool, cands: Vec<Cand>) -> Vec<Value> {
     .await
     .unwrap_or_default()
     .into_iter()
+    .map(|(alias, id)| (alias.trim().to_lowercase(), id))
     .collect();
-    let name_by_id: HashMap<i32, String> = tag_rows
+    let rules: Vec<PreviewImplicationRule> = fetch_implications_with_patterns(pool)
+        .await
+        .into_iter()
+        .map(
+            |(target_ids, patterns, implied_ids)| PreviewImplicationRule {
+                target_ids,
+                patterns,
+                implied_ids,
+            },
+        )
+        .collect();
+    let by_name_lower: HashMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (_, name, _, _))| (name.trim().to_lowercase(), i))
+        .collect();
+    let by_id: HashMap<i32, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, _, _))| (*id, i))
+        .collect();
+    let name_by_id: HashMap<i32, String> = rows
         .iter()
         .map(|(id, name, _, _)| (*id, name.clone()))
         .collect();
+    let catalog = Arc::new(TagCatalog {
+        rows,
+        by_name_lower,
+        by_id,
+        alias_map,
+        name_by_id,
+        rules,
+        generation: gen,
+        loaded_at: std::time::Instant::now(),
+    });
+    *tag_catalog_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(catalog.clone());
+    catalog
+}
 
+async fn preview_tags(pool: &PgPool, cands: Vec<Cand>) -> Vec<Value> {
+    let catalog = tag_catalog(pool).await;
     let mut out: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<i32> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -941,25 +1047,21 @@ async fn preview_tags(pool: &PgPool, cands: Vec<Cand>) -> Vec<Value> {
         if name.is_empty() {
             continue;
         }
-        let resolved_id = by_name
+        let resolved_id = catalog
+            .by_name_lower
             .get(&name)
-            .map(|(id, _, _)| *id)
-            .or_else(|| alias_map.get(&name).copied());
+            .map(|i| catalog.rows[*i].0)
+            .or_else(|| catalog.alias_map.get(&name).copied());
         if let Some(tid) = resolved_id {
             if !seen_ids.insert(tid) {
                 continue;
             }
-            let (_, cat, rating) = by_name.get(&name).cloned().unwrap_or_else(|| {
-                tag_rows
-                    .iter()
-                    .find(|(id, _, _, _)| *id == tid)
-                    .map(|(_, _, c, r)| (tid, c.clone(), r.clone()))
-                    .unwrap_or((tid, "general".into(), None))
-            });
-            let canon = name_by_id
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
+            let (_, canon, cat, rating) = match catalog.row_by_id(tid) {
+                Some((_, cname, ccat, crating)) => {
+                    (tid, cname.clone(), ccat.clone(), crating.clone())
+                }
+                None => (tid, name.clone(), "general".into(), None),
+            };
             seen_names.insert(canon.clone());
             out.push(json!({
                 "id": tid, "name": canon, "category": cat,
@@ -990,28 +1092,21 @@ async fn preview_tags(pool: &PgPool, cands: Vec<Cand>) -> Vec<Value> {
     // Implication expansion to a fixpoint, name-aware: proposed (is_new)
     // tag names participate as triggers for pattern rules, and mixed
     // target+pattern rules require both sides to be satisfied.
-    let rules: Vec<PreviewImplicationRule> = fetch_implications_with_patterns(pool)
-        .await
-        .into_iter()
-        .map(
-            |(target_ids, patterns, implied_ids)| PreviewImplicationRule {
-                target_ids,
-                patterns,
-                implied_ids,
-            },
-        )
-        .collect();
-    if !rules.is_empty() {
-        let additions = expand_preview_implications(&seen_ids, &seen_names, &rules, &name_by_id);
+    if !catalog.rules.is_empty() {
+        let additions = expand_preview_implications(
+            &seen_ids,
+            &seen_names,
+            &catalog.rules,
+            &catalog.name_by_id,
+        );
         for (iid, groups) in additions {
-            let (cat, rating) = tag_rows
-                .iter()
-                .find(|(id, _, _, _)| *id == iid)
+            let (cat, rating) = catalog
+                .row_by_id(iid)
                 .map(|(_, _, c, r)| (c.clone(), r.clone()))
                 .unwrap_or_else(|| ("general".into(), None));
             out.push(json!({
                 "id": iid,
-                "name": name_by_id.get(&iid).cloned().unwrap_or_default(),
+                "name": catalog.name_by_id.get(&iid).cloned().unwrap_or_default(),
                 "category": cat,
                 "rating": norm_rating_str(rating.as_deref()),
                 "is_new": false, "source": "tag_implication",
@@ -1301,42 +1396,73 @@ fn resolve_date(
     Ok((iso_now(), "default".into()))
 }
 
+fn cleanup_staged_files(dir: &Path, item_id: &str) {
+    if let Ok(entries) = std::fs::read_dir(dir.join("raw")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&format!("{}_", item_id)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+struct PreparedStageItem {
+    item_id: String,
+    filename: String,
+    source_path: Option<String>,
+    is_untracked: bool,
+    file_size: i64,
+    width: Option<i32>,
+    height: Option<i32>,
+    duration: Option<f64>,
+    file_type: String,
+    mime_type: String,
+    hash: String,
+    phash: Option<String>,
+    proposed_tags: Vec<Value>,
+    rating0: String,
+    source: String,
+    description: String,
+    album_ids: Vec<i32>,
+    relative_path: String,
+    folder_mapping_mode: Option<String>,
+    suggested_album_fallback: Option<String>,
+    custom_date: String,
+    custom_date_origin: String,
+    custom_date_auto: String,
+    custom_date_auto_origin: String,
+    metadata_source: Option<String>,
+}
+
+/// Heavy, meta-independent part of staging: hashing, probing/thumbnail,
+/// phash, sidecar parsing, metadata/date extraction and tag preview. Runs
+/// without holding the session lock so concurrent uploads can overlap.
 #[allow(clippy::too_many_arguments)]
-async fn stage_item(
+async fn prepare_stage_item(
     pool: &PgPool,
     state: &Arc<AppState>,
-    meta: &mut Value,
+    session_path: &Path,
     item_id: &str,
     clean_name: &str,
     file_path: &Path,
     is_untracked: bool,
     sidecar_bytes_list: Vec<(String, Vec<u8>)>,
     params: StageParams,
-) -> Result<Value, (StatusCode, String)> {
+) -> Result<PreparedStageItem, (StatusCode, String)> {
     let base = state.settings.read().await.base_dir.clone();
-    let dir = session_dir(
-        &base,
-        meta.get("session_id").and_then(Value::as_str).unwrap_or(""),
-    );
-    let clean_name = clean_name.to_string();
-    let item_id = item_id.to_string();
-    let file_size = std::fs::metadata(file_path)
+    let file_size = tokio::fs::metadata(file_path)
+        .await
         .map(|m| m.len() as i64)
         .unwrap_or(0);
-    let hash = media_helpers::hash_file_md5(file_path)
+    let hash_path = file_path.to_path_buf();
+    let hash = tokio::task::spawn_blocking(move || media_helpers::hash_file_md5(&hash_path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Duplicate checks (upstream deletes just-staged files on dup).
-    let cleanup_staged = |dir: &Path, item_id: &str| {
-        if let Ok(entries) = std::fs::read_dir(dir.join("raw")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&format!("{}_", item_id)) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-    };
+    // Duplicate check against committed media (upstream deletes just-staged
+    // files on dup).
     let existing: Option<(i32, String)> =
         sqlx::query_as("SELECT id, filename FROM blombooru_media WHERE hash = $1")
             .bind(&hash)
@@ -1346,7 +1472,7 @@ async fn stage_item(
             .flatten();
     if let Some((_, fname)) = existing {
         if !is_untracked {
-            cleanup_staged(&dir, &item_id);
+            cleanup_staged_files(session_path, item_id);
         }
         return Err((
             StatusCode::CONFLICT,
@@ -1356,28 +1482,10 @@ async fn stage_item(
             ),
         ));
     }
-    if !is_untracked {
-        for (other_id, other) in items_of(meta).iter() {
-            if other.get("is_untracked").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if other.get("hash").and_then(Value::as_str) == Some(hash.as_str()) {
-                cleanup_staged(&dir, &item_id);
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "admin.media_management.booru_import.error_duplicate_session:::{}",
-                        other.get("filename").and_then(Value::as_str).unwrap_or(""),
-                    ),
-                ));
-            }
-            let _ = other_id;
-        }
-    }
 
     // Media info + thumbnail.
     let (file_type, mime_type) = sniff_type(file_path);
-    let thumbs_dir = dir.join("thumbs");
+    let thumbs_dir = session_path.join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
     let thumb_path = thumbs_dir.join(format!("{}.webp", item_id));
     let (width, height, duration) = if file_type == "video" {
@@ -1407,10 +1515,27 @@ async fn stage_item(
         None
     };
 
-    // Sidecar / embedded metadata parsing (configured parser suite; one parser chosen).
-    let parsed = {
+    // Sidecar / embedded metadata parsing (configured parser suite; one
+    // parser chosen). Runs on the blocking pool: EXIF/XMP parsing is
+    // synchronous file/CPU work.
+    let (enabled_parsers, priority_parsers, field_map) = {
         let s = state.settings.read().await;
-        crate::sidecar_parsers::parse_sidecars(file_path, &sidecar_bytes_list, &s)
+        s.metadata_parser_settings()
+    };
+    let parsed = {
+        let fp = file_path.to_path_buf();
+        let siblings = sidecar_bytes_list;
+        tokio::task::spawn_blocking(move || {
+            crate::sidecar_parsers::parse_sidecars_with_config(
+                &fp,
+                &siblings,
+                &enabled_parsers,
+                &priority_parsers,
+                &field_map,
+            )
+        })
+        .await
+        .unwrap_or_default()
     };
 
     // Candidate tags: base_tags + parser + media-type tags.
@@ -1439,8 +1564,7 @@ async fn stage_item(
                 .collect()
         })
         .unwrap_or_default();
-    let ua =
-        |name: &str| -> bool { hints_absent || user_assigned_set.contains(&name.to_lowercase()) };
+    let ua = |name: &str| -> bool { hints_absent || user_assigned_set.contains(&name.to_lowercase()) };
     let mut cands: Vec<Cand> = Vec::new();
     if let Some(bt) = &params.base_tags {
         for tok in bt.split_whitespace() {
@@ -1521,28 +1645,11 @@ async fn stage_item(
         }
         c.user_assigned = ua(&c.name);
     }
-    let mut proposed = preview_tags(pool, cands).await;
-    // Session pending-new adoption (category/rating from earlier items).
-    let pending_map = session_pending_map(meta);
-    for t in proposed.iter_mut() {
-        if t.get("is_new").and_then(Value::as_bool) == Some(true) {
-            let n = t
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_lowercase();
-            if let Some(info) = pending_map.get(&n) {
-                t["category"] = json!(info.0);
-                t["rating"] = json!(info.1);
-                if info.2 {
-                    t["user_assigned"] = json!(true);
-                }
-            }
-        }
-    }
+    let proposed_tags = preview_tags(pool, cands).await;
 
-    // Rating: base (invalid non-empty base stays safe and ignores parser) ->
-    // parser -> safe, then escalate by proposed tags.
+    // Rating base (invalid non-empty base stays safe and ignores parser) ->
+    // parser -> safe; tag-driven escalation happens once session-pending
+    // tag metadata is applied in finish_stage_item.
     let rating0 = if let Some(br) = params
         .base_rating
         .as_deref()
@@ -1558,8 +1665,6 @@ async fn stage_item(
     } else {
         "safe".into()
     };
-    let tag_ratings: Vec<Option<String>> = proposed.iter().map(tag_rating_of).collect();
-    let rating = escalate(&rating0, &tag_ratings);
     let source = params
         .base_source
         .clone()
@@ -1595,25 +1700,13 @@ async fn stage_item(
                 file_path
                     .strip_prefix(base.join("media/original"))
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| clean_name.clone())
+                    .unwrap_or_else(|_| clean_name.to_string())
             } else {
-                clean_name.clone()
+                clean_name.to_string()
             }
         }
     };
-
-    let suggested = derive_suggested_path(
-        meta,
-        &relative_path,
-        None,
-        false,
-        params.folder_mapping_mode.as_deref(),
-    )
-    .or_else(|| parsed.pool_names.first().cloned());
-    let segments = match &suggested {
-        Some(p) => Some(resolve_album_path(pool, p).await),
-        None => None,
-    };
+    let suggested_album_fallback = parsed.pool_names.first().cloned();
 
     let embedded_date = crate::update_source::extract_embedded_date(file_path).await;
     let (auto_date, auto_origin) = resolve_date(
@@ -1631,47 +1724,144 @@ async fn stage_item(
         params.client_date.as_deref(),
     )?;
 
-    let staged_filename = if is_untracked {
+    Ok(PreparedStageItem {
+        item_id: item_id.to_string(),
+        filename: clean_name.to_string(),
+        source_path: if is_untracked {
+            Some(file_path.to_string_lossy().into_owned())
+        } else {
+            None
+        },
+        is_untracked,
+        file_size,
+        width,
+        height,
+        duration,
+        file_type,
+        mime_type,
+        hash,
+        phash,
+        proposed_tags,
+        rating0,
+        source,
+        description,
+        album_ids,
+        relative_path,
+        folder_mapping_mode: params.folder_mapping_mode,
+        suggested_album_fallback,
+        custom_date,
+        custom_date_origin: custom_origin,
+        custom_date_auto: auto_date,
+        custom_date_auto_origin: auto_origin,
+        metadata_source: parsed.parser_name,
+    })
+}
+
+/// Meta-dependent tail of staging (session duplicate check, pending-new tag
+/// adoption, suggested album path, item insert + meta save). Caller holds
+/// the per-session lock.
+async fn finish_stage_item(
+    pool: &PgPool,
+    base: &Path,
+    meta: &mut Value,
+    session_path: &Path,
+    prepared: PreparedStageItem,
+) -> Result<Value, (StatusCode, String)> {
+    if !prepared.is_untracked {
+        for (other_id, other) in items_of(meta).iter() {
+            if other.get("is_untracked").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if other.get("hash").and_then(Value::as_str) == Some(prepared.hash.as_str()) {
+                cleanup_staged_files(session_path, &prepared.item_id);
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "admin.media_management.booru_import.error_duplicate_session:::{}",
+                        other.get("filename").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                ));
+            }
+            let _ = other_id;
+        }
+    }
+
+    // Session pending-new adoption (category/rating from earlier items).
+    let pending_map = session_pending_map(meta);
+    let mut proposed = prepared.proposed_tags;
+    for t in proposed.iter_mut() {
+        if t.get("is_new").and_then(Value::as_bool) == Some(true) {
+            let n = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if let Some(info) = pending_map.get(&n) {
+                t["category"] = json!(info.0);
+                t["rating"] = json!(info.1);
+                if info.2 {
+                    t["user_assigned"] = json!(true);
+                }
+            }
+        }
+    }
+    let tag_ratings: Vec<Option<String>> = proposed.iter().map(tag_rating_of).collect();
+    let rating = escalate(&prepared.rating0, &tag_ratings);
+
+    let suggested = derive_suggested_path(
+        meta,
+        &prepared.relative_path,
+        None,
+        false,
+        prepared.folder_mapping_mode.as_deref(),
+    )
+    .or_else(|| prepared.suggested_album_fallback.clone());
+    let segments = match &suggested {
+        Some(p) => Some(resolve_album_path(pool, p).await),
+        None => None,
+    };
+
+    let staged_filename = if prepared.is_untracked {
         Value::Null
     } else {
-        json!(format!("{}_{}", item_id, clean_name))
+        json!(format!("{}_{}", prepared.item_id, prepared.filename))
     };
     let item = json!({
-        "item_id": item_id,
-        "filename": clean_name,
-        "source_path": if is_untracked { json!(file_path.to_string_lossy()) } else { Value::Null },
-        "is_untracked": is_untracked,
+        "item_id": prepared.item_id.clone(),
+        "filename": prepared.filename,
+        "source_path": prepared.source_path.map(Value::String).unwrap_or(Value::Null),
+        "is_untracked": prepared.is_untracked,
         "staged_filename": staged_filename,
-        "relative_path": relative_path,
-        "file_size": file_size,
-        "width": width,
-        "height": height,
-        "duration": duration,
-        "file_type": file_type,
-        "mime_type": mime_type,
-        "hash": hash,
-        "phash": phash,
+        "relative_path": prepared.relative_path,
+        "file_size": prepared.file_size,
+        "width": prepared.width,
+        "height": prepared.height,
+        "duration": prepared.duration,
+        "file_type": prepared.file_type,
+        "mime_type": prepared.mime_type,
+        "hash": prepared.hash,
+        "phash": prepared.phash,
         "rating": rating,
-        "source": source,
-        "description": description,
+        "source": prepared.source,
+        "description": prepared.description,
         "tags": proposed,
-        "album_ids": album_ids,
+        "album_ids": prepared.album_ids,
         "suggested_album_path": suggested.clone().map(Value::String).unwrap_or(Value::Null),
         "suggested_album_segments": segments.map(Value::Array).unwrap_or(Value::Null),
         "folder_album_removed": false,
         "folder_album_custom_path": Value::Null,
-        "metadata_source": parsed.parser_name,
-        "custom_date": custom_date,
-        "custom_date_origin": custom_origin,
-        "custom_date_auto": auto_date,
-        "custom_date_auto_origin": auto_origin,
+        "metadata_source": prepared.metadata_source,
+        "custom_date": prepared.custom_date,
+        "custom_date_origin": prepared.custom_date_origin,
+        "custom_date_auto": prepared.custom_date_auto,
+        "custom_date_auto_origin": prepared.custom_date_auto_origin,
         "parent_media_id": Value::Null,
         "parent_item_id": Value::Null,
         "child_media_ids": [],
         "tags_reviewed": false,
     });
-    items_of_mut(meta).insert(item_id.clone(), item.clone());
-    save_meta(&base, meta);
+    items_of_mut(meta).insert(prepared.item_id.clone(), item.clone());
+    save_meta(base, meta);
     Ok(item)
 }
 
@@ -1748,7 +1938,7 @@ pub async fn session_get(
     if let Err(r) = admin(&state, &headers, &params).await {
         return r;
     }
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     match load_session_or_404(&state, &sid).await {
         Ok((_, meta)) => Json(json!({
             "session_id": meta.get("session_id").cloned().unwrap_or_else(|| json!(sid)),
@@ -1773,7 +1963,7 @@ pub async fn session_delete(
     if !valid_chunk_id(&sid) {
         return err(StatusCode::BAD_REQUEST, "Invalid session id");
     }
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let base = state.settings.read().await.base_dir.clone();
     let dir = session_dir(&base, &sid);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1794,8 +1984,10 @@ pub async fn session_add_file(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
-    let (base, mut meta) = match load_session_or_404(&state, &sid).await {
+    // Validate the session and get the base dir, but do NOT take the
+    // session lock while receiving the request body: one slow upload must
+    // not block other files/sessions.
+    let (base, _) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1898,10 +2090,10 @@ pub async fn session_add_file(
         booru_date: fields.get("booru_date").cloned(),
         custom_date: fields.get("custom_date").cloned(),
     };
-    match stage_item(
+    let prepared = match prepare_stage_item(
         &pool,
         &state,
-        &mut meta,
+        &dir,
         &item_id,
         &clean,
         &staged_path,
@@ -1911,6 +2103,18 @@ pub async fn session_add_file(
     )
     .await
     {
+        Ok(p) => p,
+        Err((status, detail)) => return err(status, &detail),
+    };
+    let _lock = lock_session(&sid).await;
+    let (base, mut meta) = match load_session_or_404(&state, &sid).await {
+        Ok(v) => v,
+        Err(r) => {
+            cleanup_staged_files(&dir, &item_id);
+            return r;
+        }
+    };
+    match finish_stage_item(&pool, &base, &mut meta, &dir, prepared).await {
         Ok(item) => Json(item).into_response(),
         Err((status, detail)) => err(status, &detail),
     }
@@ -1930,8 +2134,7 @@ pub async fn session_add_untracked(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
-    let (base, mut meta) = match load_session_or_404(&state, &sid).await {
+    let (base, _) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2024,10 +2227,11 @@ pub async fn session_add_untracked(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    match stage_item(
+    let dir = session_dir(&base, &sid);
+    let prepared = match prepare_stage_item(
         &pool,
         &state,
-        &mut meta,
+        &dir,
         &item_id,
         &clean_name,
         &canon,
@@ -2037,6 +2241,15 @@ pub async fn session_add_untracked(
     )
     .await
     {
+        Ok(p) => p,
+        Err((status, detail)) => return err(status, &detail),
+    };
+    let _lock = lock_session(&sid).await;
+    let (base, mut meta) = match load_session_or_404(&state, &sid).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match finish_stage_item(&pool, &base, &mut meta, &dir, prepared).await {
         Ok(item) => Json(item).into_response(),
         Err((status, detail)) => err(status, &detail),
     }
@@ -2318,7 +2531,7 @@ pub async fn item_patch(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2349,7 +2562,7 @@ pub async fn items_bulk_update(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2523,7 +2736,7 @@ pub async fn item_delete(
     if let Err(r) = admin(&state, &headers, &params).await {
         return r;
     }
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2573,7 +2786,7 @@ pub async fn item_analyze(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2818,7 +3031,7 @@ pub async fn session_pending(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (_, meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2968,7 +3181,7 @@ pub async fn pending_tag_patch(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -3119,7 +3332,7 @@ pub async fn pending_album_patch(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -3316,7 +3529,7 @@ pub async fn folder_mapping(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, mut meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -3424,7 +3637,7 @@ pub async fn session_near_duplicates(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (_, meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -3577,34 +3790,35 @@ pub async fn session_near_duplicates(
 // Commit
 // ---------------------------------------------------------------------------
 
+struct CommitTagLookup {
+    by_name: HashMap<String, i32>,
+    alias_map: HashMap<String, i32>,
+    name_by_id: HashMap<i32, String>,
+    rules: Vec<PreviewImplicationRule>,
+}
+
+impl CommitTagLookup {
+    fn from_catalog(catalog: &TagCatalog) -> Self {
+        CommitTagLookup {
+            by_name: catalog
+                .rows
+                .iter()
+                .map(|(id, name, _, _)| (name.trim().to_lowercase(), *id))
+                .collect(),
+            alias_map: catalog.alias_map.clone(),
+            name_by_id: catalog.name_by_id.clone(),
+            rules: catalog.rules.clone(),
+        }
+    }
+}
+
 async fn resolve_commit_tags(
     pool: &PgPool,
     item_tags: &[Value],
     expand: bool,
+    lookup: &mut CommitTagLookup,
 ) -> (Vec<(i32, bool, Value)>, Vec<i32>) {
     // Returns (linked (tag_id, implied, implied_by), newly_added_ids).
-    let (mut by_name, alias_map) = {
-        let tags: HashMap<String, i32> =
-            sqlx::query_as::<_, (String, i32)>("SELECT name, id FROM blombooru_tags")
-                .fetch_all(pool)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-        let aliases: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
-            "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-        (tags, aliases)
-    };
-    let mut name_by_id: HashMap<i32, String> = by_name
-        .iter()
-        .map(|(name, id)| (*id, name.clone()))
-        .collect();
     let mut linked: Vec<(i32, bool, Value)> = Vec::new();
     let mut linked_ids: HashSet<i32> = HashSet::new();
     // Raw staged `implied_by` groups per tag id, resolved to ids only
@@ -3627,7 +3841,7 @@ async fn resolve_commit_tags(
         if n.is_empty() {
             continue;
         }
-        let tid_opt = if let Some(id) = resolve_name(&n, &by_name, &alias_map) {
+        let tid_opt = if let Some(id) = resolve_name(&n, &lookup.by_name, &lookup.alias_map) {
             Some(id)
         } else {
             let cat = t
@@ -3655,8 +3869,8 @@ async fn resolve_commit_tags(
                 .flatten()
         };
         if let Some(tid) = tid_opt {
-            by_name.insert(n.clone(), tid);
-            name_by_id.entry(tid).or_insert_with(|| n.clone());
+            lookup.by_name.insert(n.clone(), tid);
+            lookup.name_by_id.entry(tid).or_insert_with(|| n.clone());
             let is_imp = t.get("implied").and_then(Value::as_bool) == Some(true);
             if is_imp {
                 let entry = pre_raw.entry(tid).or_default();
@@ -3678,7 +3892,11 @@ async fn resolve_commit_tags(
         .map(|(tid, groups)| {
             (
                 *tid,
-                resolve_groups_names_to_ids(Value::Array(groups.clone()), &by_name, &alias_map),
+                resolve_groups_names_to_ids(
+                    Value::Array(groups.clone()),
+                    &lookup.by_name,
+                    &lookup.alias_map,
+                ),
             )
         })
         .collect();
@@ -3704,17 +3922,7 @@ async fn resolve_commit_tags(
     let mut expansion_order: Vec<i32> = Vec::new();
     let mut newly_added: Vec<i32> = Vec::new();
     if expand && !candidate_ids.is_empty() {
-        let rules: Vec<PreviewImplicationRule> = fetch_implications_with_patterns(pool)
-            .await
-            .into_iter()
-            .map(
-                |(target_ids, patterns, implied_ids)| PreviewImplicationRule {
-                    target_ids,
-                    patterns,
-                    implied_ids,
-                },
-            )
-            .collect();
+        let rules = lookup.rules.clone();
         let empty_names: HashSet<String> = HashSet::new();
         let merge_additions = |additions: Vec<(i32, Vec<Vec<String>>)>,
                                expansion_groups: &mut HashMap<i32, Vec<Vec<String>>>,
@@ -3736,7 +3944,7 @@ async fn resolve_commit_tags(
             &empty_names,
             None,
             &rules,
-            &name_by_id,
+            &lookup.name_by_id,
         );
         merge_additions(phase1, &mut expansion_groups, &mut expansion_order);
         if !pre_set.is_empty() {
@@ -3746,14 +3954,14 @@ async fn resolve_commit_tags(
             }
             let seed_names: HashSet<String> = pre_set
                 .iter()
-                .filter_map(|id| name_by_id.get(id).map(|n| n.trim().to_lowercase()))
+                .filter_map(|id| lookup.name_by_id.get(id).map(|n| n.trim().to_lowercase()))
                 .collect();
             let phase2 = expand_implications_with_sources(
                 &phase2_initial,
                 &empty_names,
                 Some(&seed_names),
                 &rules,
-                &name_by_id,
+                &lookup.name_by_id,
             );
             merge_additions(phase2, &mut expansion_groups, &mut expansion_order);
         }
@@ -3770,7 +3978,7 @@ async fn resolve_commit_tags(
         .map(|(iid, groups)| {
             (
                 *iid,
-                resolve_groups_names_to_ids(json!(groups), &by_name, &alias_map),
+                resolve_groups_names_to_ids(json!(groups), &lookup.by_name, &lookup.alias_map),
             )
         })
         .collect();
@@ -3874,7 +4082,7 @@ pub async fn session_commit(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _lock = session_lock().lock().await;
+    let _lock = lock_session(&sid).await;
     let (base, meta) = match load_session_or_404(&state, &sid).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -3987,6 +4195,13 @@ pub async fn session_commit(
             .await;
         }
     }
+
+    // Load tag/alias/rule lookup once per commit (after pending new tags
+    // above exist in the DB) and share it across all items; new tags created
+    // while resolving items are added locally so later items skip re-queries.
+    invalidate_tag_catalog();
+    let catalog = tag_catalog(&pool).await;
+    let mut commit_tags = CommitTagLookup::from_catalog(&catalog);
 
     let mut results: Vec<Value> = Vec::new();
     let mut created_media_by_item: HashMap<String, i32> = HashMap::new();
@@ -4200,7 +4415,8 @@ pub async fn session_commit(
             .cloned()
             .unwrap_or_default();
         let expand = item.get("tags_reviewed").and_then(Value::as_bool) != Some(true);
-        let (linked, newly_added) = resolve_commit_tags(&pool, &item_tags, expand).await;
+        let (linked, newly_added) =
+            resolve_commit_tags(&pool, &item_tags, expand, &mut commit_tags).await;
         for (tid, imp, by) in &linked {
             let _ = sqlx::query("INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
                 .bind(media_id)

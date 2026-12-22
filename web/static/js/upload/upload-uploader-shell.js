@@ -470,43 +470,61 @@ class UploadUploaderShell {
             }
 
             const totalMedia = mediaFiles.length;
-            for (let i = 0; i < totalMedia; i++) {
-                if (signal.aborted) break;
-                const file = mediaFiles[i];
+            // Upload a few files at a time; the server stages each file
+            // outside the session lock and serializes only the meta update.
+            const uploadConcurrency = Math.min(3, totalMedia);
+            let nextMediaIndex = 0;
+            let processedMedia = 0;
+            let stopUploads = false;
+            const updateUploadProgress = () => {
                 if (uploadText) {
                     uploadText.textContent = window.i18n.t('upload.progress.uploading_progress', {
-                        current: i + 1,
+                        current: Math.min(processedMedia, totalMedia),
                         total: totalMedia,
                     });
                 }
-                const relPath = (file._relativePath || file.webkitRelativePath || file.name).replace(/\\/g, '/');
-                const matchedSidecar = this.findMatchingSidecar(file, relPath, sidecarFiles);
-
-                try {
-                    const stagedItem = await this.session.uploadFile(file, {
-                        relativePath: relPath,
-                        folderMappingMode: folderMappingMode,
-                        sidecar: matchedSidecar,
-                        signal: signal,
-                    });
-                    if (stagedItem) {
-                        totalStaged++;
-                    }
-                } catch (fileErr) {
-                    if (fileErr.name === 'AbortError' || signal.aborted) break;
-                    if (this.isDuplicateError(fileErr)) {
-                        totalDuplicates++;
-                        lastDuplicateMsg = fileErr.message || fileErr.detail;
-                        console.warn(`Skipping duplicate file ${file.name}:`, fileErr);
-                    } else {
-                        totalFailed++;
-                        lastFailedMsg = fileErr.message || fileErr.detail;
-                        console.error(`Error uploading file ${file.name}:`, fileErr);
-                        if (this.isSystemicError(fileErr)) {
-                            break;
+            };
+            const uploadWorker = async () => {
+                while (!signal.aborted && !stopUploads) {
+                    const index = nextMediaIndex++;
+                    if (index >= totalMedia) return;
+                    const file = mediaFiles[index];
+                    const relPath = (file._relativePath || file.webkitRelativePath || file.name).replace(/\\/g, '/');
+                    const matchedSidecar = this.findMatchingSidecar(file, relPath, sidecarFiles);
+                    try {
+                        const stagedItem = await this.session.uploadFile(file, {
+                            relativePath: relPath,
+                            folderMappingMode: folderMappingMode,
+                            sidecar: matchedSidecar,
+                            signal: signal,
+                        });
+                        if (stagedItem) {
+                            totalStaged++;
                         }
+                    } catch (fileErr) {
+                        if (fileErr.name === 'AbortError' || signal.aborted) return;
+                        if (this.isDuplicateError(fileErr)) {
+                            totalDuplicates++;
+                            lastDuplicateMsg = fileErr.message || fileErr.detail;
+                            console.warn(`Skipping duplicate file ${file.name}:`, fileErr);
+                        } else {
+                            totalFailed++;
+                            lastFailedMsg = fileErr.message || fileErr.detail;
+                            console.error(`Error uploading file ${file.name}:`, fileErr);
+                            if (this.isSystemicError(fileErr)) {
+                                stopUploads = true;
+                                return;
+                            }
+                        }
+                    } finally {
+                        processedMedia++;
+                        updateUploadProgress();
                     }
                 }
+            };
+            if (totalMedia > 0) {
+                updateUploadProgress();
+                await Promise.all(Array.from({ length: uploadConcurrency }, () => uploadWorker()));
             }
 
             if (!signal.aborted) {

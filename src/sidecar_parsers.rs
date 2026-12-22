@@ -3068,7 +3068,7 @@ pub(crate) fn parse_sidecars(
     parse_sidecars_with_config(media_path, siblings, &enabled, &priority, &field_map)
 }
 
-fn parse_sidecars_with_config(
+pub(crate) fn parse_sidecars_with_config(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
     enabled: &[String],

@@ -293,6 +293,7 @@ pub(crate) async fn recount_tags(pool: &PgPool, ids: &[i32]) {
 }
 
 pub(crate) async fn invalidate_all(state: &Arc<AppState>) {
+    crate::uploads::invalidate_tag_catalog();
     if let Some(c) = &state.cache {
         c.invalidate_prefixes(crate::cache::ALL_PREFIXES).await;
     }
