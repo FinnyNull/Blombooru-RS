@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blombooru-v2-__APP_VERSION__-2';
+const CACHE_NAME = 'blombooru-v2-__APP_VERSION__-3';
 const IS_DEBUG = __DEBUG__;
 
 const STATIC_ASSETS = [
@@ -157,10 +157,11 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // JavaScript and locales: network-first so app updates reach existing
-    // clients immediately (the ?v= cache buster is version-constant, and a
-    // cache-first hit here once served stale admin scripts indefinitely).
-    if (url.pathname.startsWith('/static/') && (url.pathname.endsWith('.js') || url.pathname.startsWith('/static/locales/'))) {
+    // JavaScript, CSS and locales: network-first so app updates reach
+    // existing clients immediately (the ?v= cache buster is version-constant,
+    // and a cache-first hit here once served stale admin scripts/styles
+    // indefinitely).
+    if (url.pathname.startsWith('/static/') && (url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.startsWith('/static/locales/'))) {
         event.respondWith(
             fetch(event.request).then((fetchResponse) => {
                 if (fetchResponse && fetchResponse.ok) {
