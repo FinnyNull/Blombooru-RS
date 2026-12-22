@@ -40,8 +40,9 @@ half = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Local ONNX inference (P5). `load-dynamic`: the binary does not link ONNX
-# Runtime; the CUDA images supply libonnxruntime via LD_LIBRARY_PATH and the
-# plain image simply has no local tagger (external HTTP still works).
+# Runtime; the CUDA runtime pack (downloaded from Admin -> AI Tagger into
+# data/cuda-libs) supplies libonnxruntime via LD_LIBRARY_PATH. Without it
+# there is no local tagger (external HTTP still works).
 # `api-22` matches the runtime wheels' API level; `cuda` registers the CUDA
 # execution provider explicitly so a missing GPU runtime fails loudly.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "half"] }

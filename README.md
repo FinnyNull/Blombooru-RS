@@ -41,11 +41,11 @@ between Docker and Podman later is not supported.
 
 ## Images and platforms
 
-There is one image, public on GHCR and built for **`linux/amd64` only** (no arm64):
+Blombooru-RS ships as a **single image**, public on GHCR and built for **`linux/amd64` only** (no arm64):
 
-| Tag | Description |
+| Image | Description |
 |---|---|
-| `ghcr.io/finnynull/blombooru-rs:latest` | Standard app + ffmpeg; the AI tagger's CUDA runtime is downloaded on demand from Admin → AI Tagger (no separate CUDA image needed) |
+| `ghcr.io/finnynull/blombooru-rs:latest` | The app: web UI, backend, database migrations, ffmpeg, AVIF/HEIF/JXL support. There is no other image — the AI tagger's CUDA runtime (latest or legacy) is downloaded on demand from **Admin → AI Tagger**. |
 
 The image includes ffmpeg for video thumbnails and transcoding, and Linux
 AVIF still decoding. Blombooru-RS is based on
@@ -75,10 +75,10 @@ Also included:
   previews, infinite scroll, only-parents view, child-count badges, bulk
   copy/paste of post metadata, handy download button. Settings live under
   **Admin → Toolkit**.
-- **AI tagging on GPU, no CUDA image**: download the CUDA runtime (latest or
-  legacy) once from **Admin → AI Tagger** and the same image runs WD Tagger
-  v3 and PixAI locally (PixAI downloads an FP16 build, ~947 MB instead of
-  ~1,980 MB). Without it the app still works — external HTTP taggers only.
+- **AI tagging on GPU with the same `latest` image**: download the CUDA
+  runtime (latest or legacy) once from **Admin → AI Tagger** and WD Tagger
+  v3 and PixAI run locally (PixAI downloads an FP16 build, ~947 MB instead
+  of ~1,980 MB). Without it the app still works — external HTTP taggers only.
 - **Caching that just works**: an always-on in-process cache needs no
   Redis; optionally share Redis with a Python instance while you test the
   migration side-by-side — both apps stay in sync.
@@ -96,7 +96,7 @@ Also included:
 Clone the public repository:
 
 ```bash
-git clone https://github.com/FinnyNull/Blombooru-rs-v2.git ~/blombooru
+git clone https://github.com/FinnyNull/Blombooru-RS.git ~/blombooru
 cd ~/blombooru
 cp example.env .env
 chmod 600 .env
@@ -298,8 +298,8 @@ Test Model* row) to download it once.
 
 | Choice | Use when | Download |
 |---|---|---|
-| Latest (recommended) | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, cuDNN 9.24) | ~2.0 GB |
-| Legacy | Older NVIDIA driver/GPU if Latest doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) | ~1.9 GB |
+| Latest (recommended) | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, cuDNN 9.24) | 1.94 GB |
+| Legacy | Older NVIDIA driver/GPU if Latest doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) | 1.84 GB |
 
 The runtime is stored in the `data` volume (`data/cuda-libs`) and survives
 image updates. You can switch flavors or remove it from the same menu.

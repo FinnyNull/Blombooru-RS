@@ -1413,7 +1413,7 @@ static WHEEL_CUDNN_LEGACY: WheelSpec = WheelSpec {
     size: 706_758_467,
 };
 /// Shared `onnxruntime-gpu[cuda]` dependencies, identical for both pins
-/// (resolved versions recorded from the cuda-base images).
+/// (resolved from the onnxruntime-gpu[cuda] dependency metadata).
 static DEP_WHEELS: [WheelSpec; 6] = [
     WheelSpec {
         file: "nvidia_cublas_cu12-12.9.3.13-py3-none-manylinux_2_27_x86_64.whl",
@@ -2216,7 +2216,7 @@ fn build_session_with_providers(
     let builder = ort::session::Session::builder(env)
         .map_err(|e| e.to_string())?
         // `ort` defaults new session options to auto EP selection
-        // (`MaxEfficiency` -> prefer NPU). ORT 1.22 (the legacy-cuda image)
+        // (`MaxEfficiency` -> prefer NPU). ORT 1.22 (the legacy runtime pack)
         // crashes in that path when no EP devices are registered, and we
         // register every provider explicitly below. Disable auto-selection.
         .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
