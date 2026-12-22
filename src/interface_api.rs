@@ -4194,23 +4194,48 @@ pub async fn ai_tagger_predict_batch(
     let mut results: Vec<Value> = Vec::new();
     let mut failed_ids: Vec<i32> = Vec::new();
     let mut model_used = effective_model.clone();
-    for media_id in &media_ids {
-        match ai_tagger::predict_media(&state, *media_id, &pp, None).await {
-            Ok((tags, used)) => {
-                model_used = used.clone();
-                results.push(json!({
-                    "media_id": media_id,
-                    "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
-                    "model_used": used,
-                }));
+    let mut idx = 0usize;
+    while idx < media_ids.len() {
+        let end = (idx + ai_tagger::STILL_BATCH_CHUNK).min(media_ids.len());
+        let chunk = &media_ids[idx..end];
+        let outcomes = ai_tagger::predict_stills_batch(&state, chunk, &pp).await;
+        for (media_id, outcome) in chunk.iter().zip(outcomes.into_iter()) {
+            match outcome {
+                ai_tagger::BatchedPredictOutcome::Fallback => {
+                    match ai_tagger::predict_media(&state, *media_id, &pp, None).await {
+                        Ok((tags, used)) => {
+                            model_used = used.clone();
+                            results.push(json!({
+                                "media_id": media_id,
+                                "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
+                                "model_used": used,
+                            }));
+                        }
+                        Err(ai_tagger::PredictError::Http(_status, detail))
+                            if detail == "common.media_not_found" =>
+                        {
+                            failed_ids.push(*media_id);
+                        }
+                        Err(e) => return e.into_response(),
+                    }
+                }
+                ai_tagger::BatchedPredictOutcome::Ok(tags, used) => {
+                    model_used = used.clone();
+                    results.push(json!({
+                        "media_id": media_id,
+                        "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
+                        "model_used": used,
+                    }));
+                }
+                ai_tagger::BatchedPredictOutcome::Err(
+                    ai_tagger::PredictError::Http(_status, detail),
+                ) if detail == "common.media_not_found" => {
+                    failed_ids.push(*media_id);
+                }
+                ai_tagger::BatchedPredictOutcome::Err(e) => return e.into_response(),
             }
-            Err(ai_tagger::PredictError::Http(_status, detail))
-                if detail == "common.media_not_found" =>
-            {
-                failed_ids.push(*media_id);
-            }
-            Err(e) => return e.into_response(),
         }
+        idx = end;
     }
     Json(json!({
         "results": results,
@@ -4415,71 +4440,116 @@ pub async fn ai_tagger_predict_stream(
         let mut processed = 0usize;
         let mut promoted = false;
         if !file_info.is_empty() {
-            for media_id in &file_info {
+            let mut idx = 0usize;
+            while idx < file_info.len() {
                 if ai_tagger::stream_is_promoted(&stream_id) {
                     promoted = true;
                     break;
                 }
-                let mut media_pp = pp.clone();
-                {
-                    let tx_prog = tx.clone();
-                    let mid = *media_id;
-                    media_pp.on_frame_progress =
-                        Some(Arc::new(move |done: i64, frames_total: i64| {
-                            let _ = tx_prog.send(json!({
-                                "type": "frame_progress",
-                                "media_id": mid,
-                                "frames_done": done,
-                                "frames_total": frames_total,
+                let end = (idx + ai_tagger::STILL_BATCH_CHUNK).min(file_info.len());
+                let chunk = &file_info[idx..end];
+                let outcomes = ai_tagger::predict_stills_batch(&state2, chunk, &pp).await;
+                for (media_id, outcome) in chunk.iter().zip(outcomes.into_iter()) {
+                    match outcome {
+                        ai_tagger::BatchedPredictOutcome::Ok(tags, _used) => {
+                            processed += 1;
+                            let cur = existing_map.get(media_id).cloned().unwrap_or_default();
+                            let has_new = tags
+                                .iter()
+                                .any(|t| !cur.contains(&t.name.replace(' ', "_").to_lowercase()));
+                            ai_tagger::stream_record_result(&stream_id, *media_id, &tags, has_new);
+                            let _ = tx.send(json!({
+                                "type": "result",
+                                "media_id": media_id,
+                                "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
+                                "progress": processed,
+                                "total": total,
                             }));
-                        }));
-                }
-                {
-                    let sid = stream_id.clone();
-                    let mid = *media_id;
-                    media_pp.on_frame_checkpoint = Some(Arc::new(
-                        move |ckpt: ai_tagger::FrameCheckpoint| match ckpt {
-                            ai_tagger::FrameCheckpoint::Local { timestamps, scores } => {
-                                ai_tagger::stream_update_local_checkpoint(
-                                    &sid,
-                                    mid,
-                                    &timestamps,
-                                    &scores,
-                                );
+                        }
+                        ai_tagger::BatchedPredictOutcome::Err(
+                            ai_tagger::PredictError::Http(_s, detail),
+                        ) => {
+                            ai_tagger::stream_record_error(&stream_id, *media_id, &detail);
+                            let _ = tx.send(json!({
+                                "type": "error", "media_id": media_id, "error": detail,
+                            }));
+                        }
+                        ai_tagger::BatchedPredictOutcome::Fallback => {
+                            let mut media_pp = pp.clone();
+                            {
+                                let tx_prog = tx.clone();
+                                let mid = *media_id;
+                                media_pp.on_frame_progress =
+                                    Some(Arc::new(move |done: i64, frames_total: i64| {
+                                        let _ = tx_prog.send(json!({
+                                            "type": "frame_progress",
+                                            "media_id": mid,
+                                            "frames_done": done,
+                                            "frames_total": frames_total,
+                                        }));
+                                    }));
                             }
-                            ai_tagger::FrameCheckpoint::External(ec) => {
-                                ai_tagger::stream_update_external_checkpoint(
-                                    &sid,
-                                    mid,
-                                    &ec.timestamps,
-                                    &ec.frame_tags,
-                                );
+                            {
+                                let sid = stream_id.clone();
+                                let mid = *media_id;
+                                media_pp.on_frame_checkpoint = Some(Arc::new(
+                                    move |ckpt: ai_tagger::FrameCheckpoint| match ckpt {
+                                        ai_tagger::FrameCheckpoint::Local {
+                                            timestamps,
+                                            scores,
+                                        } => {
+                                            ai_tagger::stream_update_local_checkpoint(
+                                                &sid, mid, &timestamps, &scores,
+                                            );
+                                        }
+                                        ai_tagger::FrameCheckpoint::External(ec) => {
+                                            ai_tagger::stream_update_external_checkpoint(
+                                                &sid,
+                                                mid,
+                                                &ec.timestamps,
+                                                &ec.frame_tags,
+                                            );
+                                        }
+                                    },
+                                ));
                             }
-                        },
-                    ));
+                            match ai_tagger::predict_media(&state2, *media_id, &media_pp, None)
+                                .await
+                            {
+                                Ok((tags, _used)) => {
+                                    processed += 1;
+                                    let cur =
+                                        existing_map.get(media_id).cloned().unwrap_or_default();
+                                    let has_new = tags.iter().any(|t| {
+                                        !cur.contains(&t.name.replace(' ', "_").to_lowercase())
+                                    });
+                                    ai_tagger::stream_record_result(
+                                        &stream_id, *media_id, &tags, has_new,
+                                    );
+                                    let _ = tx.send(json!({
+                                        "type": "result",
+                                        "media_id": media_id,
+                                        "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
+                                        "progress": processed,
+                                        "total": total,
+                                    }));
+                                }
+                                Err(ai_tagger::PredictError::Http(_s, detail)) => {
+                                    ai_tagger::stream_record_error(
+                                        &stream_id, *media_id, &detail,
+                                    );
+                                    let _ = tx.send(json!({
+                                        "type": "error", "media_id": media_id, "error": detail,
+                                    }));
+                                }
+                            }
+                        }
+                    }
                 }
-                match ai_tagger::predict_media(&state2, *media_id, &media_pp, None).await {
-                    Ok((tags, _used)) => {
-                        processed += 1;
-                        let cur = existing_map.get(media_id).cloned().unwrap_or_default();
-                        let has_new = tags
-                            .iter()
-                            .any(|t| !cur.contains(&t.name.replace(' ', "_").to_lowercase()));
-                        ai_tagger::stream_record_result(&stream_id, *media_id, &tags, has_new);
-                        let _ = tx.send(json!({
-                            "type": "result",
-                            "media_id": media_id,
-                            "tags": tags.iter().map(|t| t.to_value()).collect::<Vec<_>>(),
-                            "progress": processed,
-                            "total": total,
-                        }));
-                    }
-                    Err(ai_tagger::PredictError::Http(_s, detail)) => {
-                        ai_tagger::stream_record_error(&stream_id, *media_id, &detail);
-                        let _ = tx.send(json!({
-                            "type": "error", "media_id": media_id, "error": detail,
-                        }));
-                    }
+                idx = end;
+                if ai_tagger::stream_is_promoted(&stream_id) {
+                    promoted = true;
+                    break;
                 }
             }
         }
