@@ -1551,7 +1551,7 @@ fn extract_wheel_libs(wheel_path: &Path, dest_root: &Path) -> Result<usize, Stri
         if entry.is_dir() {
             continue;
         }
-        let Some(rel) = cuda_lib_target(entry.name()) else {
+        let Some(rel) = entry.name().ok().and_then(|n| cuda_lib_target(&n)) else {
             continue;
         };
         let dest = dest_root.join(&rel);

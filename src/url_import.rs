@@ -2585,7 +2585,13 @@ mod tests {
                 pct_encode_all(&name)
             ))
             .unwrap();
-            let expect = if name.is_empty() { None } else { Some(name.clone()) };
+            // URL parsing resolves single/double dot segments, so those
+            // names never survive as the final path segment.
+            let expect = if name.is_empty() || name == "." || name == ".." {
+                None
+            } else {
+                Some(name.clone())
+            };
             assert_eq!(filename_from_url(&url), expect);
 
             let trailing = reqwest::Url::parse("https://example.com/a/b/").unwrap();

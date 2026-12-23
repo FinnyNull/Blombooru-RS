@@ -2801,7 +2801,9 @@ pub(crate) async fn import_full_backup(
     let mut names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            names.push(entry.name().to_string());
+            if let Ok(name) = entry.name() {
+                names.push(name.to_string());
+            }
         }
     }
     let names_set: HashSet<String> = names.iter().cloned().collect();

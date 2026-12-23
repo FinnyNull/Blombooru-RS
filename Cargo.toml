@@ -27,7 +27,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "json", "chrono"] }
 tokio = { version = "1", features = ["full"] }
 # ZIP read/write for upstream full-backup archives (backup/restore format).
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 futures-core = "0.3"
 # Archive extraction for chunked uploads (.tar.gz support alongside ZIP).
 tar = "0.4"

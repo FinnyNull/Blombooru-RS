@@ -5165,7 +5165,7 @@ fn extract_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
             {
                 return Err("Archive entry compression ratio too high".into());
             }
-            let Some(rel) = sanitize_entry_rel(entry.name()) else {
+            let Some(rel) = entry.name().ok().and_then(|n| sanitize_entry_rel(&n)) else {
                 continue;
             };
             declared_total = declared_total
