@@ -309,15 +309,11 @@ class UpdatePostUrlImport extends UpdatePostModalBase {
         let previewHtml = '';
         if (post.is_video && !post.preview_url) {
             previewHtml = `<div class="w-32 h-32 surface border relative overflow-hidden" style="background-image: linear-gradient(90deg, var(--surface) 0%, color-mix(in srgb, var(--surface-light), var(--surface) 40%) 50%, var(--surface) 100%); background-size: 200% 100%; animation: skeleton-wave 2s infinite linear;" id="upm-thumb-wrap">
-                    <video src="${previewImgUrl}" class="w-full h-full object-contain cursor-pointer opacity-0 transition-opacity duration-300" muted
-                        onloadeddata="this.style.opacity='1'; this.closest('#upm-thumb-wrap').style.animation='none'; this.closest('#upm-thumb-wrap').style.backgroundImage='none';"
-                        onerror="this.style.display='none'; this.closest('#upm-thumb-wrap').style.animation='none'; this.closest('#upm-thumb-wrap').style.backgroundImage='none';"></video>
+                    <video src="${previewImgUrl}" class="w-full h-full object-contain cursor-pointer opacity-0 transition-opacity duration-300" muted></video>
                </div>`;
         } else {
             previewHtml = `<div class="w-32 h-32 surface border relative overflow-hidden" style="background-image: linear-gradient(90deg, var(--surface) 0%, color-mix(in srgb, var(--surface-light), var(--surface) 40%) 50%, var(--surface) 100%); background-size: 200% 100%; animation: skeleton-wave 2s infinite linear;" id="upm-thumb-wrap">
-                    <img src="${previewImgUrl}" alt="Preview" class="w-full h-full object-contain cursor-pointer opacity-0 transition-opacity duration-300"
-                        onload="this.style.opacity='1'; this.closest('#upm-thumb-wrap').style.animation='none'; this.closest('#upm-thumb-wrap').style.backgroundImage='none';"
-                        onerror="this.style.display='none'; this.closest('#upm-thumb-wrap').style.animation='none'; this.closest('#upm-thumb-wrap').style.backgroundImage='none';">
+                    <img src="${previewImgUrl}" alt="Preview" class="w-full h-full object-contain cursor-pointer opacity-0 transition-opacity duration-300">
                </div>`;
         }
 
@@ -470,6 +466,29 @@ class UpdatePostUrlImport extends UpdatePostModalBase {
                 </div>` : ''}
             </div>
         `;
+
+        // Attach preview media listeners in JS (inline onload/onerror are
+        // blocked by a strict CSP).
+        const previewMedia = preview.querySelector('#upm-thumb-wrap img, #upm-thumb-wrap video');
+        if (previewMedia) {
+            const thumbWrap = preview.querySelector('#upm-thumb-wrap');
+            const revealPreview = () => {
+                previewMedia.style.opacity = '1';
+                if (thumbWrap) {
+                    thumbWrap.style.animation = 'none';
+                    thumbWrap.style.backgroundImage = 'none';
+                }
+            };
+            const failPreview = () => {
+                previewMedia.style.display = 'none';
+                if (thumbWrap) {
+                    thumbWrap.style.animation = 'none';
+                    thumbWrap.style.backgroundImage = 'none';
+                }
+            };
+            previewMedia.addEventListener(previewMedia.tagName === 'VIDEO' ? 'loadeddata' : 'load', revealPreview);
+            previewMedia.addEventListener('error', failPreview);
+        }
 
         preview.style.display = '';
 

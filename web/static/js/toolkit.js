@@ -173,6 +173,29 @@
     };
   }
 
+  // Inline `onerror=` handlers are blocked by a strict CSP. Elements opt in
+  // with data attributes instead, and one capturing listener handles them
+  // (the error event does not bubble).
+  function installInlineErrorFallbacks() {
+    document.addEventListener('error', (event) => {
+      const el = event.target;
+      if (!el || el.nodeType !== 1) return;
+
+      const fallback = el.getAttribute('data-fallback-src');
+      if (fallback && el.tagName === 'IMG' && el.getAttribute('src') !== fallback) {
+        el.setAttribute('src', fallback);
+      }
+
+      const hide = el.getAttribute('data-hide-on-error');
+      if (hide === 'visibility') el.style.visibility = 'hidden';
+      else if (hide === 'display') el.style.display = 'none';
+
+      if (el.hasAttribute('data-show-next-on-error') && el.nextElementSibling) {
+        el.nextElementSibling.style.display = 'flex';
+      }
+    }, true);
+  }
+
   // Selector for one gallery tile; the id is escaped so odd values can
   // never break out of the attribute selector.
   const tileSelector = (id) =>
@@ -3562,6 +3585,8 @@
     // Legacy 2.x values are only migrated on real Blombooru pages; every
     // other site matched by @match must stay untouched.
     migrateLegacy();
+
+    installInlineErrorFallbacks();
 
     for (const feature of FEATURES) apply(feature);
     mountSelectIndicatorAnchor();

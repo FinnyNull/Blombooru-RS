@@ -15,6 +15,15 @@ class BooruConfigManager {
             window.trackUnsavedForm?.('admin-booru-config', this.form);
         }
 
+        if (this.tableBody && !this._deleteBound) {
+            this._deleteBound = true;
+            this.tableBody.addEventListener('click', (e) => {
+                const btn = e.target.closest('button[data-action="delete-config"]');
+                if (!btn) return;
+                this.deleteConfig(btn.dataset.domain);
+            });
+        }
+
         this.loadConfigs();
     }
 
@@ -55,7 +64,7 @@ class BooruConfigManager {
                     ${config.has_api_key ? `<span class="text-success">${window.i18n.t('admin.settings.booru_config.has_key')}</span>` : `<span class="text-secondary">${window.i18n.t('common.none')}</span>`}
                 </td>
                 <td class="p-2 text-xs text-right">
-                    <button class="text-danger hover:text-danger transition-colors cursor-pointer" onclick="window.booruConfigManager.deleteConfig('${config.domain}')">
+                    <button class="text-danger hover:text-danger transition-colors cursor-pointer" data-action="delete-config" data-domain="${escapeAttr(config.domain)}">
                         ${window.Icons.trash({ size: 14 })}
                     </button>
                 </td>

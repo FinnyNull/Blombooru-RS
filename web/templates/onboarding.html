@@ -145,7 +145,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script>
+<script nonce="__CSP_NONCE__">
     function showError(message) {
         const errorDiv = document.getElementById('error-message');
         errorDiv.textContent = message;

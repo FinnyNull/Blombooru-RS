@@ -274,6 +274,55 @@ async fn compress_response(
     )
 }
 
+/// Per-response CSP nonce. Inline scripts in templates carry a
+/// `__CSP_NONCE__` placeholder so cached HTML stays nonce-agnostic; it is
+/// replaced here (before compression) and the matching policy is set on the
+/// response. Inline event handler attributes are not permitted by this
+/// policy, so the frontend attaches listeners instead.
+async fn csp_nonce(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut buf = [0u8; 16];
+    let _ = getrandom::getrandom(&mut buf);
+    let nonce: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    let res = next.run(req).await;
+    let is_html = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.starts_with("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(text) if text.contains("__CSP_NONCE__") => {
+            axum::body::Body::from(text.replace("__CSP_NONCE__", &nonce))
+        }
+        _ => axum::body::Body::from(bytes),
+    };
+    let policy = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; \
+         object-src 'none'; base-uri 'self'; form-action 'self'; \
+         frame-ancestors 'self'; worker-src 'self' blob:; manifest-src 'self'"
+    );
+    if let Ok(v) = HeaderValue::from_str(&policy) {
+        parts.headers.insert(
+            axum::http::HeaderName::from_static("content-security-policy"),
+            v,
+        );
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, body)
+}
+
 /// Compatible subset of upstream onboarding: test DB connection, create
 /// schema + admin, persist settings, flip first_run.
 pub(crate) async fn onboarding_inner(state: &Arc<AppState>, payload: Value) -> Response {
@@ -1770,6 +1819,7 @@ async fn main() -> anyhow::Result<()> {
             get(interface_api::custom_background_file),
         )
         .fallback(pages::not_found_page)
+        .layer(axum::middleware::from_fn(csp_nonce))
         .layer(axum::middleware::from_fn(compress_response))
         .layer(axum::middleware::from_fn(static_cache_headers))
         .layer(axum::middleware::from_fn(security_headers))

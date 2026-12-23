@@ -256,7 +256,7 @@ class NearDuplicateView {
             <button type="button" class="nd-thumb-btn relative bg border block p-0 ${extraClass}"
                 ${clickable ? `data-nd-compare="${escapeHtml(entry.key)}" title="${escapeHtml(t('compare'))}"` : 'disabled'}
                 aria-label="${escapeHtml(clickable ? t('compare') : entry.filename)}">
-                <img class="nd-thumb" src="${escapeHtml(entry.thumbUrl)}" alt="" onerror="this.style.visibility='hidden'">
+                <img class="nd-thumb" src="${escapeHtml(entry.thumbUrl)}" alt="" data-hide-on-error="visibility">
                 ${clickable ? `<span class="absolute top-1 right-1 surface border p-0.5 flex">${window.Icons.search({ size: 12 })}</span>` : ''}
             </button>`;
     }

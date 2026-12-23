@@ -145,7 +145,7 @@ Object.assign(BaseGallery.prototype, {
                 return `
                             <div class="relative overflow-hidden w-full h-full aspect-square ${isExplicit ? 'album-thumb-blur' : ''}">
                                 <img src="${thumb}" class="absolute inset-0 w-full h-full object-cover" loading="lazy" 
-                                    onerror="this.src='/static/images/no-thumbnail.png'">
+                                    data-fallback-src="/static/images/no-thumbnail.png">
                             </div>
                             `;
             }).join('')}
@@ -157,7 +157,7 @@ Object.assign(BaseGallery.prototype, {
             thumbnailHTML = `
                 <div class="relative aspect-square overflow-hidden w-full ${isExplicit ? 'album-thumb-blur' : ''}">
                     <img src="${thumbnails[0]}" class="absolute inset-0 w-full h-full object-cover" loading="lazy" 
-                        onerror="this.src='/static/images/no-thumbnail.png'">
+                        data-fallback-src="/static/images/no-thumbnail.png">
                 </div>
             `;
         } else {

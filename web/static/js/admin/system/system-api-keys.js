@@ -139,6 +139,16 @@ Object.assign(AdminSystem.prototype, {
             document.execCommand('copy');
             app.showNotification(window.i18n.t('notifications.admin.api_key_copied'), 'success');
         });
+
+        const keysList = document.getElementById('api-keys-list');
+        if (keysList && !this._manageKeysBound) {
+            this._manageKeysBound = true;
+            keysList.addEventListener('click', (e) => {
+                const btn = e.target.closest('button[data-action="manage-api-key"]');
+                if (!btn) return;
+                this.manageApiKey(Number(btn.dataset.id));
+            });
+        }
     },
 
     async loadApiKeys() {
@@ -182,7 +192,7 @@ Object.assign(AdminSystem.prototype, {
                 </div>
                 <div class="flex-shrink-0">
                     <button class="btn px-3 py-1 text-[10px] uppercase font-bold tracking-wider cursor-pointer" 
-                        onclick="window.adminPanel.system.manageApiKey(${key.id})">
+                        data-action="manage-api-key" data-id="${key.id}">
                         ${window.i18n.t('common.manage')}
                     </button>
                 </div>

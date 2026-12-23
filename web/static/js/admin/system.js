@@ -248,6 +248,13 @@ class AdminSystem {
                     el.value = parseFloat(clamped.toFixed(2)).toString();
                 }
             });
+
+            const resetBtn = document.querySelector(`[data-sim-reset="${cat}"]`);
+            if (resetBtn) {
+                resetBtn.addEventListener('click', () => {
+                    el.value = el.dataset.simDefault;
+                });
+            }
         });
     }
 

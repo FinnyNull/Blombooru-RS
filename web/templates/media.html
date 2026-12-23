@@ -496,7 +496,7 @@ download_icon, share_icon, select_arrow_icon, edit_icon, eye_icon, enlarge_icon,
 <script src="/static/js/pages/media/media-navigation.js?v={{ cache_buster }}"></script>
 <script src="/static/js/pages/media/media-relations.js?v={{ cache_buster }}"></script>
 <script src="/static/js/pages/media/media-sharing.js?v={{ cache_buster }}"></script>
-<script>
+<script nonce="__CSP_NONCE__">
     document.addEventListener('DOMContentLoaded', () => {
         const mediaId = "{{ media_id }}";
         const externalShareUrl = "{{ external_share_url }}" === "None" ? null : "{{ external_share_url }}";

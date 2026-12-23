@@ -946,7 +946,7 @@
                                     class="w-full flex-1 min-w-0 bg px-3 py-2 border text-xs focus:outline-none hover:border-primary transition-colors focus:border-primary"
                                     value="{{ default }}">
                                 <button type="button"
-                                    onclick="document.getElementById('sim-weight-{{ cat }}').value = document.getElementById('sim-weight-{{ cat }}').dataset.simDefault"
+                                    data-sim-reset="{{ cat }}"
                                     title="{{ t('admin.similarity.reset') }}"
                                     class="btn-dark p-2 text-xs text-secondary flex items-center justify-center hover:border-primary transition-colors shrink-0 cursor-pointer">
                                     {{ reset_icon(size=14) }}

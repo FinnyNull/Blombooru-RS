@@ -108,6 +108,19 @@ class TagImplicationManager {
         this.form.addEventListener('submit', (e) => this.handleSubmit(e));
         window.trackUnsavedForm?.('admin-tag-implications', this.form);
 
+        if (this.tableBody && !this._rowActionsBound) {
+            this._rowActionsBound = true;
+            this.tableBody.addEventListener('click', (e) => {
+                const btn = e.target.closest('button[data-action]');
+                if (!btn) return;
+                if (btn.dataset.action === 'edit-implication') {
+                    this.editImplication(Number(btn.dataset.id), btn.dataset.target || '', btn.dataset.implied || '');
+                } else if (btn.dataset.action === 'delete-implication') {
+                    this.deleteImplication(Number(btn.dataset.id));
+                }
+            });
+        }
+
         if (this.cancelBtn) {
             this.cancelBtn.addEventListener('click', () => this.resetForm());
         }
@@ -314,11 +327,11 @@ class TagImplicationManager {
                 <td class="p-2 text-xs font-mono break-all">${imp.implied_tags.map(t => escapeHtml(t.name)).join(' ')}</td>
                 <td class="p-2 text-xs text-right whitespace-nowrap">
                     <button class="text-primary hover:text-primary transition-colors mr-2 cursor-pointer" title="${window.i18n.t('common.edit')}"
-                        onclick="window.tagImplicationManager.editImplication(${imp.id}, '${escapeAttr(this._buildTargetRaw(imp))}', '${escapeAttr(imp.implied_tags.map(t => t.name).join(' '))}')">
+                        data-action="edit-implication" data-id="${imp.id}" data-target="${escapeAttr(this._buildTargetRaw(imp))}" data-implied="${escapeAttr(imp.implied_tags.map(t => t.name).join(' '))}">
                         ${window.Icons.edit({ size: 14 })}
                     </button>
                     <button class="text-danger hover:text-danger transition-colors cursor-pointer" title="${window.i18n.t('common.delete')}"
-                        onclick="window.tagImplicationManager.deleteImplication(${imp.id})">
+                        data-action="delete-implication" data-id="${imp.id}">
                         ${window.Icons.trash({ size: 14 })}
                     </button>
                 </td>

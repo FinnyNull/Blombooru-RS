@@ -59,7 +59,7 @@ class UpdatePostDeviceUpload extends UpdatePostModalBase {
                             <div class="flex items-center gap-3">
                                 <div id="upm-init-current-thumb" class="w-16 h-16 surface border flex items-center justify-center flex-shrink-0 overflow-hidden cursor-pointer" title="${window.i18n.t('common.preview')}">
                                     <img src="${curThumb}" alt="Current" class="w-full h-full object-contain"
-                                         onerror="this.src='${curFileUrl}';">
+                                         data-fallback-src="${curFileUrl}">
                                 </div>
                                 <div class="min-w-0 flex-1 text-xs">
                                     <div class="font-bold truncate" title="${escapeHtml(curFilename)}">
@@ -91,7 +91,7 @@ class UpdatePostDeviceUpload extends UpdatePostModalBase {
                                 </span>
                                 <div id="upm-current-preview-box" class="w-full h-44 surface border flex items-center justify-center overflow-hidden cursor-pointer relative mb-2" title="${window.i18n.t('common.preview')}">
                                     <img id="upm-current-preview-img" src="${curThumb}" alt="Current" class="max-h-full max-w-full object-contain"
-                                         onerror="this.src='${curFileUrl}';">
+                                         data-fallback-src="${curFileUrl}">
                                 </div>
                                 <div class="text-xs flex flex-col gap-1 mt-auto">
                                     <div class="truncate font-medium" title="${escapeHtml(curFilename)}">

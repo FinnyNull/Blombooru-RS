@@ -1280,7 +1280,7 @@ class BulkTagModalBase {
                              loading="lazy"
                              decoding="async"
                              class="w-16 h-16 sm:w-20 sm:h-20 object-cover flex-shrink-0 item-thumbnail cursor-pointer"
-                             onerror="this.src='/static/images/no-thumbnail.png'">
+                             data-fallback-src="/static/images/no-thumbnail.png">
                         
                         <!-- Mobile: Info next to thumbnail -->
                         <div class="flex-1 sm:hidden min-w-0 pr-8">

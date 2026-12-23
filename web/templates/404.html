@@ -33,7 +33,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script>
+<script nonce="__CSP_NONCE__">
     document.addEventListener('DOMContentLoaded', () => {
         const searchInput404 = document.getElementById('search-input-404');
         if (searchInput404 && typeof TagAutocomplete !== 'undefined') {

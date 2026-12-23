@@ -292,7 +292,7 @@ class BulkFieldModalBase extends BulkTagModalBase {
                     <div class="flex gap-3 sm:block shrink-0">
                         <img src="/api/media/${item.mediaId}/thumbnail" alt=""
                              class="w-16 h-16 sm:w-20 sm:h-20 object-cover shrink-0 item-thumbnail cursor-pointer"
-                             onerror="this.src='/static/images/no-thumbnail.png'">
+                             data-fallback-src="/static/images/no-thumbnail.png">
                         <div class="flex-1 sm:hidden min-w-0">
                             <p class="text-sm font-medium truncate mb-1" title="${safeFilename}">${safeFilename}</p>
                             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
