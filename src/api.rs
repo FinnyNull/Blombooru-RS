@@ -482,6 +482,16 @@ async fn list_media(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM blombooru_media m {}", where_part);
+    // The unfiltered total only changes when media change (write-time cache
+    // invalidation), so cache it instead of counting the whole table.
+    let total_cache_key = if where_part.is_empty() {
+        state
+            .cache
+            .as_ref()
+            .map(|_| crate::cache::cache_key("media_list", "unfiltered_total"))
+    } else {
+        None
+    };
 
     let (sort_base, ascending) = match &parsed.order {
         Some((base, asc)) => (base.clone(), *asc),
@@ -507,10 +517,18 @@ async fn list_media(
     let offset_ph = page_binds.len();
 
     // The page query carries the total as a window count, so a filtered
-    // list costs one query instead of COUNT(*) plus the page.
+    // list costs one query instead of COUNT(*) plus the page. Without a
+    // filter there is no benefit: the window forces a scan of every row
+    // before LIMIT, so the page can stop early and the cheap aggregate
+    // count runs only when the page is past the end.
+    let window_col = if where_part.is_empty() {
+        ""
+    } else {
+        ", COUNT(*) OVER() AS total_count"
+    };
     let page_sql = format!(
-        "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_media m {} ORDER BY {} LIMIT ${} OFFSET ${}",
-        MEDIA_COLS, where_part, order_clause, limit_ph, offset_ph
+        "SELECT {}{} FROM blombooru_media m {} ORDER BY {} LIMIT ${} OFFSET ${}",
+        MEDIA_COLS, window_col, where_part, order_clause, limit_ph, offset_ph
     );
     let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&page_sql), &page_binds)
         .fetch_all(&pool)
@@ -546,19 +564,34 @@ async fn list_media(
     // total from, so only then run the separate count.
     let total: i64 = match window_total {
         Some(t) => t,
-        None => match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-            .fetch_one(&pool)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("media count failed: {}", e);
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to retrieve media list",
-                );
+        None => {
+            let cached = match (&state.cache, &total_cache_key) {
+                (Some(c), Some(k)) => c.get(k).await.and_then(|v| v.as_i64()),
+                _ => None,
+            };
+            match cached {
+                Some(t) => t,
+                None => {
+                    let counted = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+                        .fetch_one(&pool)
+                        .await
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::error!("media count failed: {}", e);
+                            return err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Failed to retrieve media list",
+                            );
+                        }
+                    };
+                    if let (Some(c), Some(k)) = (&state.cache, &total_cache_key) {
+                        c.set(k, &json!(counted)).await;
+                    }
+                    counted
+                }
             }
-        },
+        }
     };
     let unfiltered_total = if total == 0 && sidebar_active {
         let (w2, b2) = search::build_where(&pool, &parsed, None).await;
@@ -1333,6 +1366,17 @@ pub async fn tags_list_paginated(
     } else {
         format!("WHERE {} ", clauses.join(" AND "))
     };
+    // The unfiltered total only changes when tags change (every write path
+    // invalidates the cache by prefix), so cache it instead of counting
+    // 100k+ rows on each miss.
+    let total_cache_key = if where_part.is_empty() {
+        state
+            .cache
+            .as_ref()
+            .map(|_| crate::cache::cache_key("tags_list", "unfiltered_total"))
+    } else {
+        None
+    };
     // Indexed q path: compute the matching id set once via the name/alias
     // trigram indexes and materialize it, so ordering/pagination never falls
     // back to a full scan of the post_count index.
@@ -1466,9 +1510,17 @@ pub async fn tags_list_paginated(
         let count_sql = format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part);
         // Total as a window count on the page query; the separate count is
         // only needed when the page is empty (offset past the end).
+        // Total as a window count on the page query when a filter is
+        // present; without one the page can stop after LIMIT rows and the
+        // separate aggregate count is much cheaper than a full window.
+        let window_col = if where_part.is_empty() {
+            ""
+        } else {
+            ", COUNT(*) OVER() AS total_count"
+        };
         let sql = format!(
-            "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
-            TAG_COLS, where_part, sort_col, dir, dir, limit_ph, offset_ph
+            "SELECT {}{} FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
+            TAG_COLS, window_col, where_part, sort_col, dir, dir, limit_ph, offset_ph
         );
         let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&sql), &page_binds)
             .fetch_all(&pool)
@@ -1495,16 +1547,34 @@ pub async fn tags_list_paginated(
         }
         total = match window_total {
             Some(t) => t,
-            None => match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-                .fetch_one(&pool)
-                .await
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::error!("tags count failed: {}", e);
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+            None => {
+                let cached = match (&state.cache, &total_cache_key) {
+                    (Some(c), Some(k)) => c.get(k).await.and_then(|v| v.as_i64()),
+                    _ => None,
+                };
+                match cached {
+                    Some(t) => t,
+                    None => {
+                        let counted = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+                            .fetch_one(&pool)
+                            .await
+                        {
+                            Ok(t) => t,
+                            Err(e) => {
+                                tracing::error!("tags count failed: {}", e);
+                                return err(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Failed to retrieve tags",
+                                );
+                            }
+                        };
+                        if let (Some(c), Some(k)) = (&state.cache, &total_cache_key) {
+                            c.set(k, &json!(counted)).await;
+                        }
+                        counted
+                    }
                 }
-            },
+            }
         };
     }
 

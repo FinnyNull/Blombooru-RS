@@ -227,20 +227,24 @@ async fn compress_response(
             return Response::from_parts(parts, axum::body::Body::empty());
         }
     };
-    let original = bytes.clone();
+    let bytes = std::sync::Arc::new(bytes);
+    let to_compress = bytes.clone();
     let compressed = tokio::task::spawn_blocking(move || {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write;
-        let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::fast());
-        enc.write_all(&bytes).ok()?;
+        let mut enc = GzEncoder::new(
+            Vec::with_capacity(to_compress.len() / 3),
+            Compression::fast(),
+        );
+        enc.write_all(&to_compress[..]).ok()?;
         enc.finish().ok()
     })
     .await
     .ok()
     .flatten();
     let Some(compressed) = compressed else {
-        return Response::from_parts(parts, axum::body::Body::from(original));
+        return Response::from_parts(parts, axum::body::Body::from(bytes.as_ref().clone()));
     };
     let _ = parts.headers.insert(
         axum::http::header::CONTENT_ENCODING,

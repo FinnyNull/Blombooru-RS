@@ -1897,16 +1897,18 @@ async fn import_media(
 
     // Phase 3b: post-insert work in archive order (thumbnail, parent links,
     // tags), using the ids returned by the batched inserts.
+    let mut thumb_jobs: Vec<(i32, PathBuf, String)> = Vec::new();
     for (item, media_id) in inserted {
         let m = &media_list[item.idx];
-        // Thumbnail (from transcoded when present, like upstream).
+        // Thumbnail (from transcoded when present, like upstream). The actual
+        // generation runs concurrently after this loop.
         let thumb_src = item
             .transcoded_rel
             .as_ref()
             .map(|r| base.join(r.replace('\\', "/")))
             .filter(|p| p.exists())
             .unwrap_or_else(|| item.target.clone());
-        let _ = gen_import_thumb(pool, &base, media_id, &thumb_src, &item.file_type).await;
+        thumb_jobs.push((media_id, thumb_src, item.file_type.clone()));
 
         if let Some(parent_hash) = m
             .get("parent_hash")
@@ -2045,6 +2047,35 @@ async fn import_media(
             .execute(pool)
             .await;
         }
+    }
+
+    // Generate the queued thumbnails concurrently. Media sharing a file stem
+    // share one thumbnail path, so they are grouped and serialized while
+    // distinct stems run in parallel (bounded to keep ffmpeg/image work in
+    // check). Thumbnails are independent of the tag/parent writes above.
+    if !thumb_jobs.is_empty() {
+        let mut groups: HashMap<String, Vec<(i32, PathBuf, String)>> = HashMap::new();
+        for (mid, src, ft) in thumb_jobs {
+            let stem = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            groups.entry(stem).or_default().push((mid, src, ft));
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for (_, jobs) in groups {
+            let pool = pool.clone();
+            let base = base.to_path_buf();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                for (mid, src, ft) in jobs {
+                    let _ = gen_import_thumb(&pool, &base, mid, &src, &ft).await;
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
     }
 
     if !parent_links.is_empty() {
