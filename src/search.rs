@@ -3,6 +3,7 @@
 //! unknown `key:value` tokens fall back to literal tag names, as upstream.
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
@@ -377,6 +378,7 @@ fn escape_like(s: &str) -> String {
 }
 
 /// Resolve a tag alias to its target name (single hop, as stored).
+#[allow(dead_code)] // kept for callers outside the batched search path
 pub async fn resolve_alias(pool: &sqlx::PgPool, name: &str) -> String {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT t.name FROM blombooru_tag_aliases a JOIN blombooru_tags t ON t.id = a.target_tag_id WHERE a.alias_name = $1",
@@ -387,6 +389,59 @@ pub async fn resolve_alias(pool: &sqlx::PgPool, name: &str) -> String {
     .ok()
     .flatten();
     row.map(|(n,)| n).unwrap_or_else(|| name.to_string())
+}
+
+/// Batch form of [`resolve_alias`]: resolve every name in one query and
+/// return a map where unaliased names map to themselves. Matching is exact
+/// on `alias_name`, identical to the single-name form (callers pass the
+/// already-lowercased tag values).
+pub async fn resolve_aliases(pool: &sqlx::PgPool, names: &[String]) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> =
+        names.iter().map(|n| (n.clone(), n.clone())).collect();
+    if names.is_empty() {
+        return map;
+    }
+    let wanted: Vec<String> = names.to_vec();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.alias_name, t.name FROM blombooru_tag_aliases a \
+         JOIN blombooru_tags t ON t.id = a.target_tag_id \
+         WHERE a.alias_name = ANY($1)",
+    )
+    .bind(&wanted)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (alias, target) in rows {
+        map.insert(alias, target);
+    }
+    map
+}
+
+/// Enum-typed rating filter with inline, canonical rating literals. Values
+/// come from [`normalize_rating`] (a closed set), so inlining is safe and the
+/// `ratingenum` column keeps its index instead of being cast to text.
+pub fn rating_enum_clause(col: &str, values: &[String], negated: bool) -> Option<String> {
+    let mut vals: Vec<&str> = Vec::new();
+    for v in values {
+        if let Some(r) = normalize_rating(v) {
+            if !vals.contains(&r) {
+                vals.push(r);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    let list = vals
+        .iter()
+        .map(|v| format!("'{}'", v))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(if negated {
+        format!("{} NOT IN ({})", col, list)
+    } else {
+        format!("{} IN ({})", col, list)
+    })
 }
 
 /// Build a WHERE fragment (without the WHERE keyword) from parsed search +
@@ -405,13 +460,21 @@ pub async fn build_where(
         .any(|t| t.key.as_deref() == Some("rating"));
     if let Some(ratings) = sidebar_ratings {
         if !ratings.is_empty() && !has_rating_meta {
-            binds.push(Bind::TextArray(ratings));
-            parts.push(format!("m.rating::text = ANY(${})", binds.len()));
+            if let Some(clause) = rating_enum_clause("m.rating", &ratings, false) {
+                parts.push(clause);
+            }
         }
     }
 
+    // Resolve every tag alias in one query instead of one round-trip per
+    // token, then build the EXISTS fragments from the map.
+    let tag_names: Vec<String> = parsed.tags.iter().map(|t| t.value.clone()).collect();
+    let alias_map = resolve_aliases(pool, &tag_names).await;
     for tok in &parsed.tags {
-        let name = resolve_alias(pool, &tok.value).await;
+        let name = alias_map
+            .get(&tok.value)
+            .cloned()
+            .unwrap_or_else(|| tok.value.clone());
         binds.push(Bind::Text(name));
         let p = binds.len();
         let exists = format!(
@@ -432,14 +495,8 @@ pub async fn build_where(
         match key {
             "rating" => {
                 let list = parse_rating_filter(val);
-                if !list.is_empty() {
-                    binds.push(Bind::TextArray(list));
-                    let p = binds.len();
-                    parts.push(if neg {
-                        format!("m.rating::text <> ALL(${})", p)
-                    } else {
-                        format!("m.rating::text = ANY(${})", p)
-                    });
+                if let Some(clause) = rating_enum_clause("m.rating", &list, neg) {
+                    parts.push(clause);
                 }
             }
             "filetype" => {
@@ -570,12 +627,38 @@ pub async fn build_where(
                 }
             }
             "album" | "pool" | "album_tree" | "pool_tree" => {
-                binds.push(Bind::Text(val.to_string()));
-                let p = binds.len();
-                let exists = format!(
-                    "EXISTS (SELECT 1 FROM blombooru_album_media am JOIN blombooru_albums a ON a.id = am.album_id WHERE am.media_id = m.id AND (am.album_id::text = ${} OR lower(a.name) = lower(${})))",
-                    p, p
-                );
+                // Resolve the value to integer album ids first: a canonical
+                // numeric id matches `album_id::text`, and names match
+                // case-insensitively, exactly like the old
+                // `am.album_id::text = $1 OR lower(a.name) = lower($1)`.
+                let mut album_ids: Vec<i32> = Vec::new();
+                if let Ok(numeric) = val.parse::<i32>() {
+                    if numeric.to_string() == val {
+                        album_ids.push(numeric);
+                    }
+                }
+                let named: Vec<(i32,)> =
+                    sqlx::query_as("SELECT id FROM blombooru_albums WHERE lower(name) = lower($1)")
+                        .bind(val)
+                        .fetch_all(pool)
+                        .await
+                        .unwrap_or_default();
+                album_ids.extend(named.into_iter().map(|(id,)| id));
+                album_ids.sort_unstable();
+                album_ids.dedup();
+                let exists = if album_ids.is_empty() {
+                    "FALSE".to_string()
+                } else {
+                    let list = album_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "EXISTS (SELECT 1 FROM blombooru_album_media am WHERE am.media_id = m.id AND am.album_id IN ({}))",
+                        list
+                    )
+                };
                 parts.push(if neg {
                     format!("NOT ({})", exists)
                 } else {
@@ -619,7 +702,7 @@ pub async fn build_where(
                 };
                 if let Some(cond) = parse_num_cond(val) {
                     let sub = match cat {
-                        Some(c) => format!("(SELECT COUNT(*) FROM blombooru_media_tags mt JOIN blombooru_tags t ON t.id = mt.tag_id WHERE mt.media_id = m.id AND t.category::text = '{}')", c),
+                        Some(c) => format!("(SELECT COUNT(*) FROM blombooru_media_tags mt JOIN blombooru_tags t ON t.id = mt.tag_id WHERE mt.media_id = m.id AND t.category = '{}')", c),
                         None => "(SELECT COUNT(*) FROM blombooru_media_tags mt WHERE mt.media_id = m.id)".to_string(),
                     };
                     let expr = cond.sql(&sub, &mut binds);

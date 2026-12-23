@@ -12,8 +12,8 @@ use crate::maintenance::{
 };
 use crate::media as media_helpers;
 use crate::uploads::{
-    assemble_chunks, chunk_root, ensure_album_path, fetch_implications, load_meta, read_chunk_meta,
-    session_dir, valid_chunk_id,
+    chunk_root, ensure_album_path, fetch_implications, load_meta, read_chunk_meta, session_dir,
+    valid_chunk_id,
 };
 use crate::url_import::download_url_to_temp;
 use crate::write::{
@@ -185,14 +185,21 @@ async fn process_replacement(
 /// XMP created/modified dates (PNG text chunk, JPEG APP1 main/Extended
 /// XMP, WebP `XMP ` chunk, AVIF/JXL metadata, GIF XMP application
 /// extension). Bounds apply via candidate parsing.
-fn extract_image_embedded_date(path: &Path) -> Option<DateTime<Utc>> {
+fn extract_image_embedded_date(
+    path: &Path,
+    embedded: Option<&crate::batch_share::EmbeddedMetadata>,
+) -> Option<DateTime<Utc>> {
+    let loaded = match embedded {
+        Some(_) => None,
+        None => Some(crate::batch_share::EmbeddedMetadata::read(path)),
+    };
+    let embedded = embedded.or(loaded.as_ref()).unwrap();
     let mut candidates: Vec<DateTime<Utc>> = Vec::new();
-    let tags = crate::batch_share::embedded_exif_tags(path);
-    if let Some(dt) = crate::sidecar_parsers::exif_date_from_tags(&tags) {
+    if let Some(dt) = crate::sidecar_parsers::exif_date_from_tags(embedded.exif_tags()) {
         candidates.push(dt);
     }
-    for packet in crate::batch_share::embedded_xmp_packets(path) {
-        let text = String::from_utf8_lossy(&packet).into_owned();
+    for packet in embedded.xmp_packets() {
+        let text = String::from_utf8_lossy(packet).into_owned();
         if let Some(dt) = crate::sidecar_parsers::xmp_earliest_date_from_text(&text) {
             candidates.push(dt);
         }
@@ -209,6 +216,15 @@ fn parse_container_date(s: &str) -> Option<DateTime<Utc>> {
 }
 
 pub(crate) async fn extract_embedded_date(path: &Path) -> Option<DateTime<Utc>> {
+    extract_embedded_date_with(path, None).await
+}
+
+/// `extract_embedded_date` with an optional already-parsed embedded-metadata
+/// snapshot, avoiding another read when a caller already parsed the file.
+pub(crate) async fn extract_embedded_date_with(
+    path: &Path,
+    embedded: Option<crate::batch_share::EmbeddedMetadata>,
+) -> Option<DateTime<Utc>> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -235,7 +251,7 @@ pub(crate) async fn extract_embedded_date(path: &Path) -> Option<DateTime<Utc>> 
     }
     tokio::task::spawn_blocking({
         let p = path.to_path_buf();
-        move || extract_image_embedded_date(&p)
+        move || extract_image_embedded_date(&p, embedded.as_ref())
     })
     .await
     .ok()
@@ -309,18 +325,16 @@ pub async fn update_file_finalize(
         err(StatusCode::INTERNAL_SERVER_ERROR, detail)
     };
     let assembled = dir.join("assembled_file");
+    // Assemble on the blocking pool; the MD5 is computed in the same pass.
+    let new_hash = match tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        let assembled = assembled.clone();
+        move || crate::uploads::assemble_chunks_md5(&dir, total_chunks, &assembled)
+    })
+    .await
     {
-        let mut out = match std::fs::File::create(&assembled) {
-            Ok(f) => f,
-            Err(_) => return fail500("File update failed"),
-        };
-        if assemble_chunks(&dir, total_chunks, &mut out).is_err() {
-            return fail500("File update failed");
-        }
-    }
-    let new_hash = match media_helpers::hash_file_md5(&assembled) {
-        Ok(h) => h,
-        Err(_) => return fail500("File update failed"),
+        Ok(Ok(h)) => h,
+        _ => return fail500("File update failed"),
     };
     if media.hash.as_deref() == Some(new_hash.as_str()) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -416,9 +430,17 @@ pub async fn update_file_finalize(
     if let Some(tp) = &media.transcoded_path {
         let _ = std::fs::remove_file(base.join(rel_slashes(tp)));
     }
-    if std::fs::rename(&assembled, &target_path).is_err()
-        && std::fs::copy(&assembled, &target_path).map(|_| ()).is_err()
-    {
+    let moved = tokio::task::spawn_blocking({
+        let assembled = assembled.clone();
+        let target_path = target_path.clone();
+        move || {
+            std::fs::rename(&assembled, &target_path).is_ok()
+                || std::fs::copy(&assembled, &target_path).is_ok()
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !moved {
         return fail500("File update failed");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1767,7 +1789,7 @@ mod tests {
                 .collect();
             let tiff = make_tiff_le(&entries);
             let path = tmp_bytes(&format!("propembtiff-{}.tiff", seed % 100_000), &tiff);
-            let got = extract_image_embedded_date(&path);
+            let got = extract_image_embedded_date(&path, None);
             prop_assert_eq!(got, Some(Utc.from_utc_datetime(&expected_naive)), "mode={} seed={}", mode, seed);
         }
 
@@ -1902,7 +1924,7 @@ mod tests {
                 &format!("propemb-{}.{}", seed % 100_000, ext),
                 &bytes,
             );
-            let got = extract_image_embedded_date(&path);
+            let got = extract_image_embedded_date(&path, None);
             prop_assert_eq!(
                 got,
                 Some(Utc.from_utc_datetime(&expected)),
@@ -1968,8 +1990,8 @@ mod tests {
                 &format!("propembmal-{}.bin", seed % 100_000),
                 &bytes,
             );
-            let first = extract_image_embedded_date(&path);
-            let second = extract_image_embedded_date(&path);
+            let first = extract_image_embedded_date(&path, None);
+            let second = extract_image_embedded_date(&path, None);
             prop_assert_eq!(first, second);
             if let Some(dt) = first {
                 // Embedded (automatic) dates are always candidate-bounded.

@@ -2590,7 +2590,8 @@ pub struct LoadedModel {
     pub provider: String,
     pub session: ort::session::Session,
     pub meta: SessionMeta,
-    pub tags: TagData,
+    /// Shared so per-chunk snapshots don't deep-clone 100k+ label strings.
+    pub tags: Arc<TagData>,
     /// Adaptive batch size (upstream `_dynamic_batch_size`): starts at 1,
     /// grows on success, backs off after an OOM.
     pub dynamic_batch_size: i64,
@@ -2957,7 +2958,7 @@ impl TaggerService {
                 provider,
                 session,
                 meta,
-                tags,
+                tags: Arc::new(tags),
                 dynamic_batch_size: 1,
                 oom_encountered: false,
             });
@@ -2974,7 +2975,7 @@ impl TaggerService {
                 provider,
                 session,
                 meta,
-                tags,
+                tags: Arc::new(tags),
                 dynamic_batch_size: 1,
                 oom_encountered: false,
             });
@@ -2986,7 +2987,7 @@ impl TaggerService {
         Ok(())
     }
 
-    fn loaded_meta_snapshot(&self, model: &str) -> Result<(SessionMeta, TagData, String), String> {
+    fn loaded_meta_snapshot(&self, model: &str) -> Result<(SessionMeta, Arc<TagData>, String), String> {
         let g = self.loaded.lock().unwrap();
         let l = g
             .as_ref()
@@ -4135,66 +4136,68 @@ pub fn prepare_image(
         }
     };
 
-    let resized: image::DynamicImage = match cfg.resize_mode.as_str() {
+    // Resize/pad straight into the final RGB buffer: the old code built a
+    // full-resolution padded canvas (e.g. 4000x4000 for a 4000x3000 photo),
+    // resized that, then copied the result again via `to_rgb8`.
+    let rgb8_owned;
+    let rgb8: &image::RgbImage = match rgb.as_rgb8() {
+        Some(b) => b,
+        None => {
+            rgb8_owned = rgb.to_rgb8();
+            &rgb8_owned
+        }
+    };
+    let (w, h) = (rgb8.width(), rgb8.height());
+    let buf: image::RgbImage = match cfg.resize_mode.as_str() {
         "pad_black" => {
-            let (w, h) = (rgb.width(), rgb.height());
             if w == size && h == size {
-                rgb.clone()
+                rgb8.clone()
             } else {
                 let scale = (size as f64 / h.max(1) as f64).min(size as f64 / w.max(1) as f64);
-                let nw = ((w as f64 * scale) as u32).max(1);
-                let nh = ((h as f64 * scale) as u32).max(1);
-                let small = rgb.resize_exact(nw, nh, filter);
+                let nw = ((w as f64 * scale) as u32).max(1).min(size);
+                let nh = ((h as f64 * scale) as u32).max(1).min(size);
+                let small = image::imageops::resize(rgb8, nw, nh, filter);
                 let mut canvas = image::RgbImage::from_pixel(size, size, image::Rgb([0, 0, 0]));
-                let mut canvas_img = image::DynamicImage::ImageRgb8(canvas.clone());
-                image::GenericImage::copy_from(
-                    &mut canvas_img,
+                let _ = image::GenericImage::copy_from(
+                    &mut canvas,
                     &small,
                     (size - nw) / 2,
                     (size - nh) / 2,
-                )
-                .ok();
-                canvas = canvas_img.to_rgb8();
-                image::DynamicImage::ImageRgb8(canvas)
+                );
+                canvas
             }
         }
         "stretch" => {
-            if rgb.width() == size && rgb.height() == size {
-                rgb.clone()
+            if w == size && h == size {
+                rgb8.clone()
             } else {
-                rgb.resize_exact(size, size, filter)
+                image::imageops::resize(rgb8, size, size, filter)
             }
         }
         _ => {
-            // pad_white: pad to square on white, then resize.
-            let (w, h) = (rgb.width(), rgb.height());
-            let max_dim = w.max(h);
-            let squared = if w == h {
-                rgb.clone()
+            // pad_white: scale the image to fit, then center it on white.
+            if w == size && h == size {
+                rgb8.clone()
+            } else if w == h {
+                image::imageops::resize(rgb8, size, size, filter)
             } else {
-                let mut canvas = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-                    max_dim,
-                    max_dim,
-                    image::Rgb([255, 255, 255]),
-                ));
-                image::GenericImage::copy_from(
+                let scale = size as f64 / w.max(h).max(1) as f64;
+                let nw = ((w as f64 * scale) as u32).max(1).min(size);
+                let nh = ((h as f64 * scale) as u32).max(1).min(size);
+                let small = image::imageops::resize(rgb8, nw, nh, filter);
+                let mut canvas =
+                    image::RgbImage::from_pixel(size, size, image::Rgb([255, 255, 255]));
+                let _ = image::GenericImage::copy_from(
                     &mut canvas,
-                    rgb,
-                    (max_dim - w) / 2,
-                    (max_dim - h) / 2,
-                )
-                .ok();
+                    &small,
+                    (size - nw) / 2,
+                    (size - nh) / 2,
+                );
                 canvas
-            };
-            if squared.width() == size {
-                squared
-            } else {
-                squared.resize_exact(size, size, filter)
             }
         }
     };
 
-    let buf = resized.to_rgb8();
     let sz = size as usize;
     let mut hwc: Vec<f32> = Vec::with_capacity(sz * sz * 3);
     for px in buf.pixels() {
@@ -4615,50 +4618,18 @@ pub fn filter_tags_blacklist(
 }
 
 /// Preloaded tag/alias/implication tables for post-processing predictions.
-/// Loading all tags + aliases is expensive with large tag libraries, so
-/// batch prediction loads this once per chunk instead of once per media.
+/// Backed by the process-wide [`crate::uploads::TagCatalog`] snapshot, which is
+/// invalidated on tag writes and expires after a short TTL, so batch
+/// prediction no longer reloads the full tag table per chunk (and the
+/// implication rules are no longer fetched with two queries per rule).
 pub struct TagPostprocessCache {
-    by_lower: HashMap<String, (i32, String, String, Option<String>)>,
-    by_id: HashMap<i32, (String, String, Option<String>)>,
-    alias_map: HashMap<String, i32>,
-    implications: Vec<(Vec<i32>, Vec<i32>)>,
+    catalog: std::sync::Arc<crate::uploads::TagCatalog>,
 }
 
 impl TagPostprocessCache {
     pub async fn load(pool: &PgPool) -> Self {
-        let tag_rows: Vec<(i32, String, String, Option<String>)> =
-            sqlx::query_as("SELECT id, name, category::text, rating::text FROM blombooru_tags")
-                .fetch_all(pool)
-                .await
-                .unwrap_or_default();
-        let by_lower: HashMap<String, (i32, String, String, Option<String>)> = tag_rows
-            .iter()
-            .map(|(id, name, cat, rating)| {
-                (
-                    name.to_lowercase(),
-                    (*id, name.clone(), cat.clone(), rating.clone()),
-                )
-            })
-            .collect();
-        let by_id: HashMap<i32, (String, String, Option<String>)> = tag_rows
-            .iter()
-            .map(|(id, name, cat, rating)| (*id, (name.clone(), cat.clone(), rating.clone())))
-            .collect();
-        let alias_map: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
-            "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(a, id)| (a.to_lowercase(), id))
-        .collect();
-        let implications = crate::uploads::fetch_implications(pool).await;
         TagPostprocessCache {
-            by_lower,
-            by_id,
-            alias_map,
-            implications,
+            catalog: crate::uploads::tag_catalog(pool).await,
         }
     }
 
@@ -4696,12 +4667,18 @@ impl TagPostprocessCache {
         let mut resolved_conf: HashMap<String, f64> = HashMap::new();
         for (raw_name, conf) in &conf_map {
             if let Some(tid) = self
-                .by_lower
+                .catalog
+                .by_name_lower
                 .get(raw_name)
-                .map(|(id, _, _, _)| *id)
-                .or_else(|| self.alias_map.get(raw_name).copied())
+                .map(|i| self.catalog.rows[*i].0)
+                .or_else(|| self.catalog.alias_map.get(raw_name).copied())
             {
-                if let Some((cname, cat, rating)) = self.by_id.get(&tid) {
+                if let Some((_, cname, cat, rating)) = self
+                    .catalog
+                    .by_id
+                    .get(&tid)
+                    .map(|i| &self.catalog.rows[*i])
+                {
                     resolved_conf.insert(cname.to_lowercase(), *conf);
                     if seen_ids.insert(tid) {
                         result.push(PredictedTag {
@@ -4720,10 +4697,11 @@ impl TagPostprocessCache {
         for t in &filtered {
             let key = t.name.trim().to_lowercase();
             let resolved_name = self
+                .catalog
                 .alias_map
                 .get(&key)
-                .and_then(|tid| self.by_id.get(tid))
-                .map(|(n, _, _)| n.clone());
+                .and_then(|tid| self.catalog.by_id.get(tid))
+                .map(|i| self.catalog.rows[*i].1.clone());
             let canon = resolved_name.unwrap_or_else(|| t.name.clone());
             if result.iter().any(|r| r.name == canon) {
                 continue;
@@ -4739,24 +4717,40 @@ impl TagPostprocessCache {
                 },
             });
         }
-        // Implication expansion to a fixpoint over DB-known tags.
-        if !self.implications.is_empty() {
+        // Implication expansion to a fixpoint over DB-known tags. Mirrors the
+        // old `fetch_implications` shape: only rules with target ids and
+        // implied ids participate, and target patterns are not consulted.
+        if self
+            .catalog
+            .rules
+            .iter()
+            .any(|r| !r.target_ids.is_empty() && !r.implied_ids.is_empty())
+        {
             for _ in 0..10 {
                 let current_ids: HashSet<i32> = seen_ids.clone();
                 let mut added = false;
-                for (targets, implied_ids) in &self.implications {
-                    if targets.iter().all(|t| current_ids.contains(t)) {
-                        for iid in implied_ids {
-                            if seen_ids.insert(*iid) {
-                                added = true;
-                                if let Some((cname, cat, rating)) = self.by_id.get(iid) {
-                                    result.push(PredictedTag {
-                                        name: cname.clone(),
-                                        category: cat.clone(),
-                                        confidence: 1.0,
-                                        rating: norm_rating(rating.as_deref()),
-                                    });
-                                }
+                for rule in &self.catalog.rules {
+                    if rule.target_ids.is_empty()
+                        || rule.implied_ids.is_empty()
+                        || !rule.target_ids.iter().all(|t| current_ids.contains(t))
+                    {
+                        continue;
+                    }
+                    for iid in &rule.implied_ids {
+                        if seen_ids.insert(*iid) {
+                            added = true;
+                            if let Some((_, cname, cat, rating)) = self
+                                .catalog
+                                .by_id
+                                .get(iid)
+                                .map(|i| &self.catalog.rows[*i])
+                            {
+                                result.push(PredictedTag {
+                                    name: cname.clone(),
+                                    category: cat.clone(),
+                                    confidence: 1.0,
+                                    rating: norm_rating(rating.as_deref()),
+                                });
                             }
                         }
                     }
@@ -7934,21 +7928,6 @@ fn update_job_meta(
     Some(out)
 }
 
-fn append_result(jobs_dir: &Path, job_id: &str, record: &Value) -> Result<(), String> {
-    let path = jobs_dir.join(job_id).join("results.jsonl");
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    writeln!(
-        f,
-        "{}",
-        serde_json::to_string(record).map_err(|e| e.to_string())?
-    )
-    .map_err(|e| e.to_string())
-}
-
 // Cancel registry + foreground streams (used by predict-stream promotion).
 fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     static R: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
@@ -8731,9 +8710,15 @@ async fn predict_local(
 /// Number of media items a bulk loop feeds to the local still-image batch
 /// pipeline per chunk. Decode/preprocess run in parallel across the chunk,
 /// then the prepared frames are run through the model in configured batches.
-/// Kept small so stream/job progress/results stay incremental and the decode
-/// pipeline overlaps GPU inference without holding many decoded frames.
-pub const STILL_BATCH_CHUNK: usize = 4;
+/// A larger chunk keeps decode workers busy across inference and lets the
+/// configured batch size actually be reached; the single-frame streaming path
+/// only holds one prepared frame per worker, and the multi-frame path is
+/// bounded by the chunk size.
+pub const STILL_BATCH_CHUNK: usize = 16;
+
+/// Chunk used by background jobs, which are throughput-oriented (no
+/// interactive progress requirement) and can pipeline more decoded frames.
+pub const STILL_JOB_CHUNK: usize = 32;
 
 /// Outcome of one media item in a batched local still-image prediction.
 pub enum BatchedPredictOutcome {
@@ -8749,6 +8734,39 @@ fn decode_worker_count() -> usize {
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, 4)
+}
+
+/// Minimal media fields needed by the still batch pipeline and the SSE
+/// preflight, fetched for many ids in one query instead of one query per id.
+pub struct MediaBasics {
+    pub filename: String,
+    pub file_type: String,
+    pub path: String,
+}
+
+pub async fn fetch_media_basics(pool: &PgPool, ids: &[i32]) -> HashMap<i32, MediaBasics> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows: Vec<(i32, String, String, String)> = sqlx::query_as(
+        "SELECT id, filename, file_type::text, path FROM blombooru_media WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(id, filename, file_type, path)| {
+            (
+                id,
+                MediaBasics {
+                    filename,
+                    file_type,
+                    path,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Batched local fast path for still images used by the bulk predict
@@ -8813,8 +8831,9 @@ pub async fn predict_stills_batch(
     }
 
     let mut eligible: Vec<(usize, i32, PathBuf)> = Vec::new();
+    let basics = fetch_media_basics(&pool, media_ids).await;
     for (i, media_id) in media_ids.iter().enumerate() {
-        let Some(row) = crate::api::fetch_media_by_id(&pool, *media_id).await else {
+        let Some(row) = basics.get(media_id) else {
             out[i] = BatchedPredictOutcome::Err(PredictError::Http(
                 404,
                 "common.media_not_found".into(),
@@ -9187,6 +9206,13 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
         .get("external_enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Resume state is loaded once and kept in memory: the old loop re-read and
+    // re-parsed the whole results.jsonl before every chunk and after every
+    // item (O(n^2)), and rewrote meta.json twice per item.
+    let mut results_map: HashMap<i32, Value> = read_results_map(&jobs_dir, job_id);
+    let mut last_meta_write = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(10))
+        .unwrap_or_else(std::time::Instant::now);
     let mut stopped = false;
     let mut idx = 0usize;
     while idx < media_ids.len() {
@@ -9197,40 +9223,47 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
         // Gather the next chunk of pending media ids, skipping any that
         // already have a persisted result (resume).
         let mut chunk: Vec<i32> = Vec::new();
-        {
-            let already_results = read_results_map(&jobs_dir, job_id);
-            while idx < media_ids.len() && chunk.len() < STILL_BATCH_CHUNK {
-                let media_id = media_ids[idx];
-                idx += 1;
-                if already_results.contains_key(&media_id) {
-                    continue;
-                }
-                chunk.push(media_id);
+        while idx < media_ids.len() && chunk.len() < STILL_JOB_CHUNK {
+            let media_id = media_ids[idx];
+            idx += 1;
+            if results_map.contains_key(&media_id) {
+                continue;
             }
+            chunk.push(media_id);
         }
         if chunk.is_empty() {
             continue;
         }
+        // Batch the per-item lookups: one media query and one tag query per
+        // chunk instead of two round trips per item.
+        let (basics, tags_map) = match pool_opt.as_ref() {
+            Some(pool) => (
+                fetch_media_basics(pool, &chunk).await,
+                crate::api::fetch_media_tags(pool, &chunk).await,
+            ),
+            None => (HashMap::new(), HashMap::new()),
+        };
         let outcomes = predict_stills_batch(&state, &chunk, &params).await;
+        let mut chunk_records: Vec<(i32, Value)> = Vec::with_capacity(chunk.len());
         for (media_id, outcome) in chunk.iter().zip(outcomes.into_iter()) {
             // Existing tag names for has_new_tags.
             let mut existing_lower: HashSet<String> = HashSet::new();
             let mut filename = String::new();
-            if let Some(pool) = pool_opt.as_ref() {
-                if let Some(row) = crate::api::fetch_media_by_id(pool, *media_id).await {
-                    filename = row.filename.clone();
-                }
-                let tags_map = crate::api::fetch_media_tags(pool, &[*media_id]).await;
-                if let Some(tags) = tags_map.get(media_id) {
-                    for t in tags {
-                        existing_lower.insert(t.row.name.to_lowercase());
-                    }
+            if let Some(b) = basics.get(media_id) {
+                filename = b.filename.clone();
+            }
+            if let Some(tags) = tags_map.get(media_id) {
+                for t in tags {
+                    existing_lower.insert(t.row.name.to_lowercase());
                 }
             }
-            update_job_meta(&jobs_dir, job_id, |obj| {
-                obj.insert("current_media_id".into(), json!(*media_id));
-                obj.insert("current_filename".into(), json!(filename.clone()));
-            });
+            if last_meta_write.elapsed() >= std::time::Duration::from_millis(750) {
+                update_job_meta(&jobs_dir, job_id, |obj| {
+                    obj.insert("current_media_id".into(), json!(*media_id));
+                    obj.insert("current_filename".into(), json!(filename.clone()));
+                });
+                last_meta_write = std::time::Instant::now();
+            }
             let pred_result: Result<(Vec<PredictedTag>, String), PredictError> = match outcome {
                 BatchedPredictOutcome::Ok(tags, used) => Ok((tags, used)),
                 BatchedPredictOutcome::Err(e) => Err(e),
@@ -9297,35 +9330,53 @@ pub async fn run_job(state: Arc<crate::AppState>, job_id: &str) {
                         .iter()
                         .any(|n| !existing_lower.contains(&n.to_lowercase()));
                     let rec = json!({"media_id": media_id, "status": "ok", "tags": names, "has_new_tags": has_new});
-                    if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
-                        tracing::error!("ai tagger job result append failed: {e}");
-                    }
+                    chunk_records.push((*media_id, rec));
                     delete_frame_checkpoint(&checkpoints_dir, *media_id);
                 }
                 Err(PredictError::Http(_, detail)) => {
                     let rec = json!({"media_id": media_id, "status": "error", "error": detail});
-                    if let Err(e) = append_result(&jobs_dir, job_id, &rec) {
-                        tracing::error!("ai tagger job result append failed: {e}");
-                    }
+                    chunk_records.push((*media_id, rec));
                     delete_frame_checkpoint(&checkpoints_dir, *media_id);
                 }
             }
-            let records = read_results_map(&jobs_dir, job_id);
-            let (processed, tagged, skipped, failed, has_pred) = job_counts(&records);
-            update_job_meta(&jobs_dir, job_id, |obj| {
-                obj.insert("processed".into(), json!(processed));
-                obj.insert("tagged".into(), json!(tagged));
-                obj.insert("skipped".into(), json!(skipped));
-                obj.insert("failed".into(), json!(failed));
-                obj.insert("has_predictions".into(), json!(has_pred));
-                obj.insert("frames_done".into(), json!(0));
-                obj.insert("frames_total".into(), json!(0));
-            });
         }
+        // One append per chunk (instead of one file open per item); the
+        // in-memory map only absorbs records that reached disk, so resume
+        // semantics are unchanged.
+        let mut text = String::new();
+        for (_, rec) in &chunk_records {
+            if let Ok(line) = serde_json::to_string(rec) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        if !text.is_empty() {
+            let path = jobs_dir.join(job_id).join("results.jsonl");
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(mut f) => match f.write_all(text.as_bytes()) {
+                    Ok(()) => {
+                        for (mid, rec) in chunk_records {
+                            results_map.insert(mid, rec);
+                        }
+                    }
+                    Err(e) => tracing::error!("ai tagger job result append failed: {e}"),
+                },
+                Err(e) => tracing::error!("ai tagger job result append failed: {e}"),
+            }
+        }
+        let (processed, tagged, skipped, failed, has_pred) = job_counts(&results_map);
+        update_job_meta(&jobs_dir, job_id, |obj| {
+            obj.insert("processed".into(), json!(processed));
+            obj.insert("tagged".into(), json!(tagged));
+            obj.insert("skipped".into(), json!(skipped));
+            obj.insert("failed".into(), json!(failed));
+            obj.insert("has_predictions".into(), json!(has_pred));
+            obj.insert("frames_done".into(), json!(0));
+            obj.insert("frames_total".into(), json!(0));
+        });
     }
 
-    let records = read_results_map(&jobs_dir, job_id);
-    let (processed, tagged, skipped, failed, has_pred) = job_counts(&records);
+    let (processed, tagged, skipped, failed, has_pred) = job_counts(&results_map);
     let now = utc_now_iso();
     if stopped {
         update_job_meta(&jobs_dir, job_id, |obj| {

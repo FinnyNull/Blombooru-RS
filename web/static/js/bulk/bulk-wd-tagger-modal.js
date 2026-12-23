@@ -29,6 +29,9 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         this.isScanningComplete = false;
         this.activeStreamId = null;
         this._pendingScannedItems = [];
+        this._pendingScannedSince = 0;
+        this.scanFlushSize = 50;
+        this.scanFlushIntervalMs = 100;
         this.reviewingJobId = null;
         this.isMovingToBackground = false;
         this.completedFallbackResults = [];
@@ -106,7 +109,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                     </div>
                 </div>
                 <div class="flex-1 overflow-y-auto -mx-4 px-4 pb-2 flex flex-col" style="overscroll-behavior: contain;">
-                    <div class="${prefix}-items space-y-3"></div>
+                    <div class="${prefix}-items"></div>
                 </div>
             </div>
         `;
@@ -307,6 +310,49 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         }
     }
 
+    // Fetch a background job's results in pages. The server keeps `job` and
+    // `failed_ids` complete on every page and only slices `results`, so the
+    // concatenation is identical to the single full response (results are
+    // sorted by media id server-side). Older servers without paging support
+    // simply omit `results_total`, in which case the first response is the
+    // full result set and we stop.
+    async fetchJobResultsPaged(jobId) {
+        const pageSize = 500;
+        const results = [];
+        let job = null;
+        let failedIds = [];
+        let offset = 0;
+        let total = null;
+
+        while (total === null || offset < total) {
+            const res = await this.fetchWithAbort(
+                `/api/ai-tagger/jobs/${encodeURIComponent(jobId)}/results?limit=${pageSize}&offset=${offset}`
+            );
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                const detail = typeof err.detail === 'string' ? window.i18n.t(err.detail) : null;
+                throw new Error(detail || window.i18n.t('notifications.error_occurred'));
+            }
+
+            const page = await res.json();
+            if (this.isCancelled) return { job: job || {}, results, failed_ids: failedIds };
+            if (!job) {
+                job = page.job || {};
+                failedIds = page.failed_ids || [];
+            }
+
+            const pageResults = Array.isArray(page.results) ? page.results : [];
+            for (const entry of pageResults) results.push(entry);
+
+            if (typeof page.results_total !== 'number') break;
+            total = page.results_total;
+            offset += pageResults.length;
+            if (pageResults.length === 0) break;
+        }
+
+        return { job: job || {}, results, failed_ids: failedIds };
+    }
+
     async reviewJob(jobId) {
         if (!this.modalElement) {
             this.init();
@@ -326,14 +372,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
         this.updateProgress(0, 1, window.i18n.t('common.loading'), '');
 
         try {
-            const res = await this.fetchWithAbort(`/api/ai-tagger/jobs/${encodeURIComponent(jobId)}/results`);
-            if (!res.ok) {
-                const err = await res.json().catch(() => ({}));
-                const detail = typeof err.detail === 'string' ? window.i18n.t(err.detail) : null;
-                throw new Error(detail || window.i18n.t('notifications.error_occurred'));
-            }
-
-            const data = await res.json();
+            const data = await this.fetchJobResultsPaged(jobId);
             if (this.isCancelled) return this;
 
             const job = data.job || {};
@@ -708,12 +747,17 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                 if (!this.displayedMediaIds.has(mediaIdStr)) {
                     this.displayedMediaIds.add(mediaIdStr);
                     const mediaData = mediaInfoMap.get(data.media_id) || mediaInfoMap.get(parseInt(data.media_id)) || mediaInfoMap.get(mediaIdStr);
+                    if (this._pendingScannedItems.length === 0) {
+                        this._pendingScannedSince = Date.now();
+                    }
                     this._pendingScannedItems.push({
                         mediaId: data.media_id,
                         rawTags: data.tags || [],
                         mediaData
                     });
-                    if (this._pendingScannedItems.length >= 4) {
+                    const flushDue = this._pendingScannedItems.length >= this.scanFlushSize ||
+                        (this._pendingScannedItems.length >= 4 && Date.now() - this._pendingScannedSince >= this.scanFlushIntervalMs);
+                    if (flushDue) {
                         await this.flushPendingScannedItems();
                     }
                 }
@@ -732,6 +776,7 @@ class BulkWDTaggerModal extends BulkTagModalBase {
     async flushPendingScannedItems() {
         if (!this._pendingScannedItems || this._pendingScannedItems.length === 0) return;
         const entries = this._pendingScannedItems.splice(0);
+        this._pendingScannedSince = 0;
         if (this.isCancelled) return;
         await this.processAndDisplayScannedItems(entries);
     }
@@ -760,11 +805,9 @@ class BulkWDTaggerModal extends BulkTagModalBase {
 
         if (this.isCancelled) return;
 
-        const prefix = this.options.classPrefix;
-        const itemsContainer = this.modalElement.querySelector(`.${prefix}-items`);
         let added = 0;
         for (const p of prepared) {
-            if (this.isCancelled) return;
+            if (this.isCancelled) break;
             const res = resolvedResults[p.mediaId] || resolvedResults[String(p.mediaId)];
             if (!res || !res.added_tags || res.added_tags.length === 0) continue;
 
@@ -777,16 +820,13 @@ class BulkWDTaggerModal extends BulkTagModalBase {
                 filename: p.mediaData?.filename || window.i18n.t('bulk_modal.ai_tags.default_media_name', { id: p.mediaId })
             }, p.mediaData?.tags || [], res.implied_by || {});
 
-            const index = this.itemsData.length;
             this.itemsData.push(item);
-            if (itemsContainer) {
-                itemsContainer.insertAdjacentHTML('beforeend', this.renderItem(item, index));
-            }
             added++;
+        }
+        if (added > 0) {
+            this.refreshVirtualList();
             this.updateProgressCounters();
             this.showSaveButton();
-        }
-        if (itemsContainer && added > 0) {
             await new Promise(resolve => setTimeout(resolve, 0));
         }
     }

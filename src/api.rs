@@ -12,9 +12,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 macro_rules! bind_all {
     ($q:expr, $binds:expr) => {{
@@ -34,6 +35,21 @@ macro_rules! bind_all {
 
 fn err(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
+}
+
+// API-key auth caches: positive lookups live briefly (revocation bounds), and
+// `last_used_at` writes are throttled to once a minute per key.
+const API_KEY_VALID_TTL: Duration = Duration::from_secs(10);
+const API_KEY_LAST_USED_INTERVAL: Duration = Duration::from_secs(60);
+
+fn api_key_valid_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn api_key_touched() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) async fn pool(state: &Arc<AppState>) -> Result<PgPool, Response> {
@@ -95,15 +111,8 @@ pub(crate) async fn check_read_access(
     if let Some(t) = token {
         if let Some((sub, ver)) = auth::decode_token_with_version(&t, &secret, auth::now_unix()) {
             if let Some(p) = &pool_opt {
-                let db_ver: Option<(i32,)> = sqlx::query_as(
-                    "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
-                )
-                .bind(&sub)
-                .fetch_optional(p)
-                .await
-                .ok()
-                .flatten();
-                if matches!(db_ver, Some((current,)) if i64::from(current) == ver) {
+                if matches!(auth::current_token_version(p, &sub).await, Some(current) if i64::from(current) == ver)
+                {
                     return Ok(());
                 }
             }
@@ -126,22 +135,71 @@ pub(crate) async fn check_read_access(
         }
     }
     if let (Some(p), Some(k)) = (pool_opt.clone(), key) {
+        // Hash once (sha256 of the key) and reuse it for lookup and touch.
         let hash = auth::hash_api_key(&k);
-        let found: Option<(i32,)> = sqlx::query_as(
-            "SELECT user_id FROM blombooru_api_keys WHERE key_hash = $1 AND is_active = TRUE",
-        )
-        .bind(hash)
-        .fetch_optional(&p)
-        .await
-        .ok()
-        .flatten();
-        if found.is_some() {
-            let _ = sqlx::query(
-                "UPDATE blombooru_api_keys SET last_used_at = now() WHERE key_hash = $1",
+        let now = Instant::now();
+        let cached_valid = api_key_valid_cache()
+            .lock()
+            .map(|c| c.get(&hash).map(|until| *until > now).unwrap_or(false))
+            .unwrap_or(false);
+        let valid = if cached_valid {
+            true
+        } else {
+            let found: Option<(i32,)> = sqlx::query_as(
+                "SELECT user_id FROM blombooru_api_keys WHERE key_hash = $1 AND is_active = TRUE",
             )
-            .bind(auth::hash_api_key(&k))
-            .execute(&p)
-            .await;
+            .bind(&hash)
+            .fetch_optional(&p)
+            .await
+            .ok()
+            .flatten();
+            if found.is_some() {
+                if let Ok(mut cache) = api_key_valid_cache().lock() {
+                    if cache.len() >= 1024 {
+                        cache.retain(|_, until| *until > now);
+                        if cache.len() >= 1024 {
+                            cache.clear();
+                        }
+                    }
+                    cache.insert(hash.clone(), now + API_KEY_VALID_TTL);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if valid {
+            // Throttle last_used_at to once a minute per key; the write is
+            // fire-and-forget so it never delays the request.
+            let due = {
+                let mut touched = match api_key_touched().lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                let due = touched
+                    .get(&hash)
+                    .map(|t| now.duration_since(*t) >= API_KEY_LAST_USED_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    if touched.len() >= 1024 {
+                        touched.retain(|_, t| now.duration_since(*t) < API_KEY_LAST_USED_INTERVAL);
+                    }
+                    touched.insert(hash.clone(), now);
+                }
+                due
+            };
+            if due {
+                let p = p.clone();
+                let hash = hash.clone();
+                tokio::spawn(async move {
+                    let _ = sqlx::query(
+                        "UPDATE blombooru_api_keys SET last_used_at = now() WHERE key_hash = $1",
+                    )
+                    .bind(hash)
+                    .execute(&p)
+                    .await;
+                });
+            }
             return Ok(());
         }
     }
@@ -383,11 +441,16 @@ async fn list_media(
             ),
         )
     });
-    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        if let Some(body) = c.get_bytes(k).await {
-            return crate::cache::response_from_bytes(body, "application/json");
+    let _flight = match (&state.cache, &cache_key) {
+        (Some(c), Some(k)) => {
+            let (cached, flight) = c.get_bytes_coalesced(k).await;
+            if let Some(body) = cached {
+                return crate::cache::response_from_bytes(body, "application/json");
+            }
+            flight
         }
-    }
+        _ => None,
+    };
     let (settings_default_sort, settings_default_order, items_per_page) = {
         let s = state.settings.read().await;
         (s.default_sort(), s.default_order(), s.items_per_page())
@@ -419,34 +482,6 @@ async fn list_media(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM blombooru_media m {}", where_part);
-    let total: i64 = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("media count failed: {}", e);
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to retrieve media list",
-            );
-        }
-    };
-    let unfiltered_total = if total == 0 && sidebar_active {
-        let (w2, b2) = search::build_where(&pool, &parsed, None).await;
-        let wp2 = if w2.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", w2)
-        };
-        let sql2 = format!("SELECT COUNT(*) FROM blombooru_media m {}", wp2);
-        bind_all!(sqlx::query_scalar(&sql2), &b2)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0)
-    } else {
-        total
-    };
 
     let (sort_base, ascending) = match &parsed.order {
         Some((base, asc)) => (base.clone(), *asc),
@@ -471,11 +506,13 @@ async fn list_media(
     page_binds.push(Bind::Int(offset));
     let offset_ph = page_binds.len();
 
+    // The page query carries the total as a window count, so a filtered
+    // list costs one query instead of COUNT(*) plus the page.
     let page_sql = format!(
-        "SELECT {} FROM blombooru_media m {} ORDER BY {} LIMIT ${} OFFSET ${}",
+        "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_media m {} ORDER BY {} LIMIT ${} OFFSET ${}",
         MEDIA_COLS, where_part, order_clause, limit_ph, offset_ph
     );
-    let rows: Vec<MediaRow> = match bind_all!(sqlx::query_as(&page_sql), &page_binds)
+    let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&page_sql), &page_binds)
         .fetch_all(&pool)
         .await
     {
@@ -487,6 +524,56 @@ async fn list_media(
                 "Failed to retrieve media list",
             );
         }
+    };
+    let mut window_total: Option<i64> = None;
+    let mut rows: Vec<MediaRow> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        if window_total.is_none() {
+            window_total = row.try_get::<i64, _>("total_count").ok();
+        }
+        match MediaRow::from_row(row) {
+            Ok(m) => rows.push(m),
+            Err(e) => {
+                tracing::error!("media list row decode failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve media list",
+                );
+            }
+        }
+    }
+    // Empty page (offset past the end): there is no window row to read the
+    // total from, so only then run the separate count.
+    let total: i64 = match window_total {
+        Some(t) => t,
+        None => match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("media count failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve media list",
+                );
+            }
+        },
+    };
+    let unfiltered_total = if total == 0 && sidebar_active {
+        let (w2, b2) = search::build_where(&pool, &parsed, None).await;
+        let wp2 = if w2.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", w2)
+        };
+        let sql2 = format!("SELECT COUNT(*) FROM blombooru_media m {}", wp2);
+        bind_all!(sqlx::query_scalar(&sql2), &b2)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0)
+    } else {
+        total
     };
     let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
     let tags_map = fetch_media_tags(&pool, &ids).await;
@@ -997,7 +1084,7 @@ pub async fn media_preview(
 
 // ---------------- tags ----------------
 
-fn rating_filter_fragment(param: Option<&str>, binds: &mut Vec<Bind>) -> Option<String> {
+fn rating_filter_fragment(param: Option<&str>, _binds: &mut Vec<Bind>) -> Option<String> {
     let raw = param?;
     let mut values: Vec<String> = Vec::new();
     let mut include_none = false;
@@ -1015,9 +1102,8 @@ fn rating_filter_fragment(param: Option<&str>, binds: &mut Vec<Bind>) -> Option<
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    if !values.is_empty() {
-        binds.push(Bind::TextArray(values));
-        parts.push(format!("rating::text = ANY(${})", binds.len()));
+    if let Some(clause) = search::rating_enum_clause("rating", &values, false) {
+        parts.push(clause);
     }
     if include_none {
         parts.push("rating IS NULL".to_string());
@@ -1227,8 +1313,14 @@ pub async fn tags_list_paginated(
         if valid.is_empty() {
             clauses.push("FALSE".to_string());
         } else {
-            binds.push(Bind::TextArray(valid));
-            clauses.push(format!("category::text = ANY(${})", binds.len()));
+            // `valid` only holds known enum values, so inlining keeps the
+            // enum column (and its index) instead of casting it to text.
+            let list = valid
+                .iter()
+                .map(|c| format!("'{}'", c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            clauses.push(format!("category IN ({})", list));
         }
     }
     if let Some(frag) = rating_filter_fragment(params.get("rating").map(|s| s.as_str()), &mut binds)
@@ -1372,21 +1464,13 @@ pub async fn tags_list_paginated(
         }
     } else {
         let count_sql = format!("SELECT COUNT(*) FROM blombooru_tags {}", where_part);
-        total = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-            .fetch_one(&pool)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("tags count failed: {}", e);
-                return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
-            }
-        };
+        // Total as a window count on the page query; the separate count is
+        // only needed when the page is empty (offset past the end).
         let sql = format!(
-            "SELECT {} FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
+            "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_tags {}ORDER BY {} {}, id {} LIMIT ${} OFFSET ${}",
             TAG_COLS, where_part, sort_col, dir, dir, limit_ph, offset_ph
         );
-        rows = match bind_all!(sqlx::query_as(&sql), &page_binds)
+        let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&sql), &page_binds)
             .fetch_all(&pool)
             .await
         {
@@ -1395,6 +1479,32 @@ pub async fn tags_list_paginated(
                 tracing::error!("tags list failed: {}", e);
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
             }
+        };
+        let mut window_total: Option<i64> = None;
+        for row in &raw_rows {
+            if window_total.is_none() {
+                window_total = row.try_get::<i64, _>("total_count").ok();
+            }
+            match TagRow::from_row(row) {
+                Ok(t) => rows.push(t),
+                Err(e) => {
+                    tracing::error!("tags list row decode failed: {}", e);
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+                }
+            }
+        }
+        total = match window_total {
+            Some(t) => t,
+            None => match bind_all!(sqlx::query_scalar(&count_sql), &binds)
+                .fetch_one(&pool)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("tags count failed: {}", e);
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to retrieve tags");
+                }
+            },
         };
     }
 
@@ -1696,6 +1806,22 @@ pub async fn albums_list(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let cache_key = state.cache.as_ref().map(|_| {
+        crate::cache::cache_key(
+            "albums_list",
+            &crate::cache::url_with_params("/api/albums/", &params),
+        )
+    });
+    let _flight = match (&state.cache, &cache_key) {
+        (Some(c), Some(k)) => {
+            let (cached, flight) = c.get_bytes_coalesced(k).await;
+            if let Some(body) = cached {
+                return crate::cache::response_from_bytes(body, "application/json");
+            }
+            flight
+        }
+        _ => None,
+    };
     let items_per_page = state.settings.read().await.items_per_page();
     let page = parse_page(&params);
     let limit: i64 = params
@@ -1719,8 +1845,9 @@ pub async fn albums_list(
     if let Some(rating_raw) = params.get("rating") {
         let list = search::parse_rating_filter(rating_raw);
         if !list.is_empty() && list.len() < 3 {
-            binds.push(Bind::TextArray(list));
-            clauses.push(format!("cached_rating::text = ANY(${})", binds.len()));
+            if let Some(clause) = search::rating_enum_clause("cached_rating", &list, false) {
+                clauses.push(clause);
+            }
         }
     }
     let where_part = if clauses.is_empty() {
@@ -1729,19 +1856,7 @@ pub async fn albums_list(
         format!("WHERE {} ", clauses.join(" AND "))
     };
     let count_sql = format!("SELECT COUNT(*) FROM blombooru_albums {}", where_part);
-    let total: i64 = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("albums count failed: {}", e);
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to retrieve albums",
-            );
-        }
-    };
+    let count_binds = binds.clone();
     let sort = params
         .get("sort")
         .cloned()
@@ -1772,11 +1887,13 @@ pub async fn albums_list(
     let limit_ph = binds.len();
     binds.push(Bind::Int(offset));
     let offset_ph = binds.len();
+    // Window count on the page query; the separate count only runs for an
+    // empty page (offset past the end).
     let sql = format!(
-        "SELECT {} FROM blombooru_albums {}ORDER BY {} LIMIT ${} OFFSET ${}",
+        "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_albums {}ORDER BY {} LIMIT ${} OFFSET ${}",
         ALBUM_COLS, where_part, order_clause, limit_ph, offset_ph
     );
-    let rows: Vec<AlbumRow> = match bind_all!(sqlx::query_as(&sql), &binds)
+    let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&sql), &binds)
         .fetch_all(&pool)
         .await
     {
@@ -1788,6 +1905,39 @@ pub async fn albums_list(
                 "Failed to retrieve albums",
             );
         }
+    };
+    let mut window_total: Option<i64> = None;
+    let mut rows: Vec<AlbumRow> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        if window_total.is_none() {
+            window_total = row.try_get::<i64, _>("total_count").ok();
+        }
+        match AlbumRow::from_row(row) {
+            Ok(a) => rows.push(a),
+            Err(e) => {
+                tracing::error!("albums list row decode failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve albums",
+                );
+            }
+        }
+    }
+    let total: i64 = match window_total {
+        Some(t) => t,
+        None => match bind_all!(sqlx::query_scalar(&count_sql), &count_binds)
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("albums count failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve albums",
+                );
+            }
+        },
     };
     // Fetch up to 4 thumbnails per album for the whole page in one query
     // instead of one thumbnail query per album row.
@@ -1835,15 +1985,19 @@ pub async fn albums_list(
     } else {
         1
     };
-    Json(json!({
+    let body = json!({
         "items": items,
         "total": total,
         "unfiltered_total": total,
         "page": page,
         "limit": limit,
         "pages": pages,
-    }))
-    .into_response()
+    });
+    let bytes = crate::cache::json_bytes(&body);
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        c.set_bytes(k, bytes.clone()).await;
+    }
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 pub async fn album_detail(
@@ -1859,6 +2013,17 @@ pub async fn album_detail(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let cache_key = state.cache.as_ref().map(|_| {
+        crate::cache::cache_key(
+            "album_detail",
+            &crate::cache::url_with_params(&format!("/api/albums/{}", id), &params),
+        )
+    });
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        if let Some(body) = c.get_bytes(k).await {
+            return crate::cache::response_from_bytes(body, "application/json");
+        }
+    }
     let album: Option<AlbumRow> = sqlx::query_as(&format!(
         "SELECT {} FROM blombooru_albums WHERE id = $1",
         ALBUM_COLS
@@ -1883,7 +2048,7 @@ pub async fn album_detail(
         .fetch_all(&pool)
         .await
         .unwrap_or_default();
-    Json(json!({
+    let body = json!({
         "id": a.id,
         "name": a.name,
         "created_at": opt_ts(&a.created_at),
@@ -1895,8 +2060,12 @@ pub async fn album_detail(
         "parent_ids": parent_ids,
         "default_sort": a.default_sort,
         "default_order": a.default_order,
-    }))
-    .into_response()
+    });
+    let bytes = crate::cache::json_bytes(&body);
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        c.set_bytes(k, bytes.clone()).await;
+    }
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 pub async fn album_contents(
@@ -1911,6 +2080,22 @@ pub async fn album_contents(
     let pool = match pool(&state).await {
         Ok(p) => p,
         Err(r) => return r,
+    };
+    let cache_key = state.cache.as_ref().map(|_| {
+        crate::cache::cache_key(
+            "album_contents",
+            &crate::cache::url_with_params(&format!("/api/albums/{}/contents", id), &params),
+        )
+    });
+    let _flight = match (&state.cache, &cache_key) {
+        (Some(c), Some(k)) => {
+            let (cached, flight) = c.get_bytes_coalesced(k).await;
+            if let Some(body) = cached {
+                return crate::cache::response_from_bytes(body, "application/json");
+            }
+            flight
+        }
+        _ => None,
     };
     let album: Option<AlbumRow> = sqlx::query_as(&format!(
         "SELECT {} FROM blombooru_albums WHERE id = $1",
@@ -1982,26 +2167,16 @@ pub async fn album_contents(
         id,
         if where_sql.is_empty() { String::new() } else { format!("AND {}", where_sql) }
     );
-    let total: i64 = match bind_all!(sqlx::query_scalar(&count_sql), &binds)
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("album contents count failed: {}", e);
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to retrieve album contents",
-            );
-        }
-    };
+    let count_binds = binds.clone();
     let offset = (page - 1) * limit;
     binds.push(Bind::Int(limit));
     let limit_ph = binds.len();
     binds.push(Bind::Int(offset));
     let offset_ph = binds.len();
+    // COUNT(*) OVER() rides along with the page rows; the separate count is
+    // only needed when the page is empty (offset past the end).
     let sql = format!(
-        "SELECT {} FROM blombooru_media m JOIN blombooru_album_media am ON am.media_id = m.id WHERE am.album_id = {} {} ORDER BY {} LIMIT ${} OFFSET ${}",
+        "SELECT {}, COUNT(*) OVER() AS total_count FROM blombooru_media m JOIN blombooru_album_media am ON am.media_id = m.id WHERE am.album_id = {} {} ORDER BY {} LIMIT ${} OFFSET ${}",
         MEDIA_COLS,
         id,
         if where_sql.is_empty() { String::new() } else { format!("AND {}", where_sql) },
@@ -2009,7 +2184,7 @@ pub async fn album_contents(
         limit_ph,
         offset_ph
     );
-    let rows: Vec<MediaRow> = match bind_all!(sqlx::query_as(&sql), &binds)
+    let raw_rows: Vec<sqlx::postgres::PgRow> = match bind_all!(sqlx::query(&sql), &binds)
         .fetch_all(&pool)
         .await
     {
@@ -2021,6 +2196,39 @@ pub async fn album_contents(
                 "Failed to retrieve album contents",
             );
         }
+    };
+    let mut window_total: Option<i64> = None;
+    let mut rows: Vec<MediaRow> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        if window_total.is_none() {
+            window_total = row.try_get::<i64, _>("total_count").ok();
+        }
+        match MediaRow::from_row(row) {
+            Ok(m) => rows.push(m),
+            Err(e) => {
+                tracing::error!("album contents row decode failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve album contents",
+                );
+            }
+        }
+    }
+    let total: i64 = match window_total {
+        Some(t) => t,
+        None => match bind_all!(sqlx::query_scalar(&count_sql), &count_binds)
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("album contents count failed: {}", e);
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to retrieve album contents",
+                );
+            }
+        },
     };
     let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
     let tags_map = fetch_media_tags(&pool, &ids).await;
@@ -2047,7 +2255,7 @@ pub async fn album_contents(
     } else {
         1
     };
-    Json(json!({
+    let body = json!({
         "album": {"id": album.id, "name": album.name},
         "items": items,
         "sub_albums": children.iter().map(|(cid, name)| json!({"id": cid, "name": name})).collect::<Vec<_>>(),
@@ -2055,8 +2263,12 @@ pub async fn album_contents(
         "page": page,
         "limit": limit,
         "pages": pages,
-    }))
-    .into_response()
+    });
+    let bytes = crate::cache::json_bytes(&body);
+    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
+        c.set_bytes(k, bytes.clone()).await;
+    }
+    crate::cache::response_from_bytes(bytes, "application/json")
 }
 
 // ---------------- Danbooru v2 compatibility ----------------

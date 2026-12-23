@@ -9,14 +9,20 @@ class AITaggerJobBanner {
         this._isFetching = false;
         this._pendingRefresh = false;
         this._lastBannerKey = '';
+        this._lastSharedJobsAt = 0;
 
         if (!this.bannerEl) return;
 
         window.addEventListener('aiTaggerJobsUpdated', () => this.refresh());
+        window.addEventListener('aiTaggerJobsFetched', (e) => {
+            this._lastSharedJobsAt = Date.now();
+            this.applyJobsData(e.detail);
+        });
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) {
                 this.refresh();
             }
+            this._schedulePoll();
         });
 
         this.refresh();
@@ -27,17 +33,30 @@ class AITaggerJobBanner {
     }
 
     _schedulePoll() {
-        if (this.pollTimer) {
-            clearInterval(this.pollTimer);
-            this.pollTimer = null;
+        if (this.activeCount <= 0 || !this._canPoll() || document.hidden) {
+            if (this.pollTimer) {
+                clearInterval(this.pollTimer);
+                this.pollTimer = null;
+            }
+            return;
         }
-        if (this.activeCount > 0 && this._canPoll()) {
+        if (!this.pollTimer) {
             this.pollTimer = setInterval(() => {
-                if (!document.hidden) {
-                    this.refresh();
-                }
+                if (document.hidden) return;
+                // The admin jobs list may already be polling and sharing its
+                // responses through `aiTaggerJobsFetched`.
+                if (Date.now() - this._lastSharedJobsAt < 5000) return;
+                this.refresh();
             }, 5000);
         }
+    }
+
+    applyJobsData(data) {
+        if (!data || typeof data !== 'object') return;
+        this.activeCount = data.active_count || 0;
+        this.bannerJobs = Array.isArray(data.banner_jobs) ? data.banner_jobs : [];
+        this.render();
+        this._schedulePoll();
     }
 
     async refresh() {
@@ -60,10 +79,7 @@ class AITaggerJobBanner {
                 return;
             }
             const data = await res.json();
-            this.activeCount = data.active_count || 0;
-            this.bannerJobs = Array.isArray(data.banner_jobs) ? data.banner_jobs : [];
-            this.render();
-            this._schedulePoll();
+            this.applyJobsData(data);
         } catch (e) {
             // Non-fatal background check
         } finally {
@@ -83,10 +99,17 @@ class AITaggerJobBanner {
         if (!this.bannerEl) return;
         if (!this.bannerJobs || this.bannerJobs.length === 0) {
             this._lastBannerKey = '';
+            this._lastRenderKey = '';
             this.bannerEl.style.display = 'none';
             this.bannerEl.innerHTML = '';
             return;
         }
+
+        const renderKey = this.bannerJobs
+            .map(j => [j.id, j.status, j.tagged || 0, j.skipped || 0, j.processed || 0, j.has_predictions ? 1 : 0, j.error || ''].join(':'))
+            .join(',');
+        if (renderKey === this._lastRenderKey) return;
+        this._lastRenderKey = renderKey;
 
         const jobs = this.bannerJobs;
         const single = jobs.length === 1 ? jobs[0] : null;

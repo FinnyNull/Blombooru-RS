@@ -108,7 +108,7 @@ const ZIP_RATIO_MIN_BYTES: u64 = 10 * 1024 * 1024;
 const ZIP_RATIO_MAX: u64 = 1000;
 
 #[allow(dead_code)]
-enum PartStreamError {
+pub(crate) enum PartStreamError {
     TooLarge,
     Read(String),
     Write(String),
@@ -116,7 +116,7 @@ enum PartStreamError {
 
 /// Stream one multipart field to `out` chunk-by-chunk (never whole-buffer),
 /// refusing more than `cap` bytes. The caller deletes the partial file.
-async fn stream_field_to_file(
+pub(crate) async fn stream_field_to_file(
     mut field: axum::extract::multipart::Field<'_>,
     out: &mut tokio::fs::File,
     cap: u64,
@@ -1522,21 +1522,27 @@ async fn prepare_stage_item(
         let s = state.settings.read().await;
         s.metadata_parser_settings()
     };
-    let parsed = {
+    // One embedded-metadata snapshot is shared by the sidecar parser, the AI
+    // metadata extraction and the embedded-date fallback below.
+    let (parsed, embedded_cell) = {
         let fp = file_path.to_path_buf();
         let siblings = sidecar_bytes_list;
         tokio::task::spawn_blocking(move || {
-            crate::sidecar_parsers::parse_sidecars_with_config(
+            let embedded_cell = std::cell::OnceCell::new();
+            let parsed = crate::sidecar_parsers::parse_sidecars_with_config_cell(
                 &fp,
                 &siblings,
                 &enabled_parsers,
                 &priority_parsers,
                 &field_map,
-            )
+                &embedded_cell,
+            );
+            (parsed, embedded_cell)
         })
         .await
         .unwrap_or_default()
     };
+    let embedded = embedded_cell.into_inner();
 
     // Candidate tags: base_tags + parser + media-type tags.
     // Upstream sets parsed_hints = {} whenever parser tags exist, so sidecar
@@ -1616,7 +1622,8 @@ async fn prepare_stage_item(
     }
     // AI prompt tags from embedded metadata (`auto_apply_ai_tags` setting).
     if state.settings.read().await.auto_apply_ai_tags() {
-        let extracted = crate::batch_share::extract_media_metadata(file_path).await;
+        let extracted =
+            crate::batch_share::extract_media_metadata_with(file_path, embedded.clone()).await;
         if let Some(tags) = extracted
             .get("ai")
             .and_then(|a| a.get("prompt_tags"))
@@ -1718,7 +1725,7 @@ async fn prepare_stage_item(
     let embedded_date = if has_booru_date || parsed.date.is_some() {
         None
     } else {
-        crate::update_source::extract_embedded_date(file_path).await
+        crate::update_source::extract_embedded_date_with(file_path, embedded.clone()).await
     };
     let (auto_date, auto_origin) = resolve_date(
         None,
@@ -2168,26 +2175,57 @@ pub async fn session_add_archive_file(
     else {
         return err(StatusCode::BAD_REQUEST, "Invalid file_id");
     };
-    let extracted_dir = chunk_root(&base, true).join(upload_id).join("extracted");
+    let chunk_dir = chunk_root(&base, true).join(upload_id);
+    let extracted_dir = chunk_dir.join("extracted");
     if !extracted_dir.is_dir() {
         return err(StatusCode::BAD_REQUEST, "No extracted files found");
     }
-    let media_prefix = format!("{}.", file_id);
-    let sidecar_prefix = format!("{}_sidecar", file_id);
-    let mut media_src: Option<PathBuf> = None;
-    let mut sidecar_src: Option<PathBuf> = None;
-    if let Ok(entries) = std::fs::read_dir(&extracted_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == file_id || name.starts_with(&media_prefix) {
-                media_src = Some(entry.path());
-            } else if name == sidecar_prefix
-                || name.starts_with(&format!("{}_sidecar.", file_id))
-            {
-                sidecar_src = Some(entry.path());
-            }
+    // Prefer the manifest written at extraction time; fall back to a
+    // blocking directory scan for older extraction dirs.
+    let manifest_entry = tokio::fs::read(archive_manifest_path(&chunk_dir))
+        .await
+        .ok()
+        .and_then(|b| parse_archive_manifest(&b))
+        .and_then(|entries| {
+            // Manifest ids are canonical decimal indices; keep the old
+            // exact-name behaviour for inputs like "00".
+            file_id
+                .parse::<usize>()
+                .ok()
+                .filter(|i| i.to_string() == file_id)
+                .and_then(|i| entries.get(i).cloned())
+        });
+    let (media_src, sidecar_src) = match manifest_entry {
+        Some((media, sidecar)) => (
+            media.map(|m| extracted_dir.join(m)),
+            sidecar.map(|s| extracted_dir.join(s)),
+        ),
+        None => {
+            let extracted_dir = extracted_dir.clone();
+            let file_id = file_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let media_prefix = format!("{}.", file_id);
+                let sidecar_prefix = format!("{}_sidecar", file_id);
+                let mut media_src: Option<PathBuf> = None;
+                let mut sidecar_src: Option<PathBuf> = None;
+                if let Ok(entries) = std::fs::read_dir(&extracted_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name == file_id || name.starts_with(&media_prefix) {
+                            media_src = Some(entry.path());
+                        } else if name == sidecar_prefix
+                            || name.starts_with(&format!("{}_sidecar.", file_id))
+                        {
+                            sidecar_src = Some(entry.path());
+                        }
+                    }
+                }
+                (media_src, sidecar_src)
+            })
+            .await
+            .unwrap_or((None, None))
         }
-    }
+    };
     let Some(media_src) = media_src else {
         return err(StatusCode::NOT_FOUND, "Extracted file not found");
     };
@@ -3974,6 +4012,7 @@ struct CommitTagLookup {
     by_name: HashMap<String, i32>,
     alias_map: HashMap<String, i32>,
     name_by_id: HashMap<i32, String>,
+    rating_by_id: HashMap<i32, Option<String>>,
     rules: Vec<PreviewImplicationRule>,
 }
 
@@ -3987,6 +4026,11 @@ impl CommitTagLookup {
                 .collect(),
             alias_map: catalog.alias_map.clone(),
             name_by_id: catalog.name_by_id.clone(),
+            rating_by_id: catalog
+                .rows
+                .iter()
+                .map(|(id, _, _, rating)| (*id, rating.clone()))
+                .collect(),
             rules: catalog.rules.clone(),
         }
     }
@@ -4015,39 +4059,72 @@ async fn resolve_commit_tags(
             .copied()
             .or_else(|| alias_map.get(&n).copied())
     };
+    // Create every unknown tag of this item in one round trip (previously
+    // INSERT + SELECT per tag).
+    {
+        let mut new_names: Vec<String> = Vec::new();
+        let mut new_categories: Vec<String> = Vec::new();
+        let mut new_ratings: Vec<Option<String>> = Vec::new();
+        let mut seen_new: HashSet<String> = HashSet::new();
+        for t in item_tags {
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+            let n = name.trim().to_lowercase();
+            if n.is_empty() || !seen_new.insert(n.clone()) {
+                continue;
+            }
+            if resolve_name(&n, &lookup.by_name, &lookup.alias_map).is_some() {
+                continue;
+            }
+            let cat = t
+                .get("category")
+                .and_then(Value::as_str)
+                .filter(|c| ["general", "artist", "character", "copyright", "meta"].contains(c))
+                .unwrap_or("general")
+                .to_string();
+            let rating = match t.get("rating").and_then(Value::as_str) {
+                Some("safe") => Some("safe".to_string()),
+                Some("questionable") => Some("questionable".to_string()),
+                Some("explicit") => Some("explicit".to_string()),
+                _ => None,
+            };
+            new_names.push(n);
+            new_categories.push(cat);
+            new_ratings.push(rating);
+        }
+        if !new_names.is_empty() {
+            let _ = sqlx::query(
+                "INSERT INTO blombooru_tags (name, category, rating, post_count) \
+                 SELECT u.name, u.category::tagcategoryenum, u.rating::ratingenum, 0 \
+                 FROM UNNEST($1::text[], $2::text[], $3::text[]) AS u(name, category, rating) \
+                 ON CONFLICT (name) DO NOTHING",
+            )
+            .bind(&new_names)
+            .bind(&new_categories)
+            .bind(&new_ratings)
+            .execute(pool)
+            .await;
+            let rows: Vec<(i32, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, name, rating::text FROM blombooru_tags WHERE name = ANY($1)",
+            )
+            .bind(&new_names)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            for (id, name, rating) in rows {
+                let n = name.trim().to_lowercase();
+                lookup.by_name.insert(n.clone(), id);
+                lookup.name_by_id.entry(id).or_insert(n);
+                lookup.rating_by_id.entry(id).or_insert(rating);
+            }
+        }
+    }
     for t in item_tags {
         let name = t.get("name").and_then(Value::as_str).unwrap_or("");
         let n = name.trim().to_lowercase();
         if n.is_empty() {
             continue;
         }
-        let tid_opt = if let Some(id) = resolve_name(&n, &lookup.by_name, &lookup.alias_map) {
-            Some(id)
-        } else {
-            let cat = t
-                .get("category")
-                .and_then(Value::as_str)
-                .filter(|c| ["general", "artist", "character", "copyright", "meta"].contains(c))
-                .unwrap_or("general");
-            let rating = match t.get("rating").and_then(Value::as_str) {
-                Some("safe") => Some("safe"),
-                Some("questionable") => Some("questionable"),
-                Some("explicit") => Some("explicit"),
-                _ => None,
-            };
-            let _ = sqlx::query("INSERT INTO blombooru_tags (name, category, rating, post_count) VALUES ($1,$2::tagcategoryenum,$3::ratingenum,0) ON CONFLICT (name) DO NOTHING")
-                .bind(&n)
-                .bind(cat)
-                .bind(rating)
-                .execute(pool)
-                .await;
-            sqlx::query_scalar::<_, i32>("SELECT id FROM blombooru_tags WHERE name = $1")
-                .bind(&n)
-                .fetch_optional(pool)
-                .await
-                .ok()
-                .flatten()
-        };
+        let tid_opt = resolve_name(&n, &lookup.by_name, &lookup.alias_map);
         if let Some(tid) = tid_opt {
             lookup.by_name.insert(n.clone(), tid);
             lookup.name_by_id.entry(tid).or_insert_with(|| n.clone());
@@ -4356,21 +4433,32 @@ pub async fn session_commit(
                 }
             }
         }
-        for (name, (category, rating)) in pending_new {
-            let category = if ["general", "artist", "character", "copyright", "meta"]
-                .contains(&category.as_str())
-            {
-                category
-            } else {
-                "general".to_string()
-            };
+        if !pending_new.is_empty() {
+            let mut names: Vec<String> = Vec::with_capacity(pending_new.len());
+            let mut categories: Vec<String> = Vec::with_capacity(pending_new.len());
+            let mut ratings: Vec<Option<String>> = Vec::with_capacity(pending_new.len());
+            for (name, (category, rating)) in pending_new {
+                names.push(name);
+                categories.push(
+                    if ["general", "artist", "character", "copyright", "meta"]
+                        .contains(&category.as_str())
+                    {
+                        category
+                    } else {
+                        "general".to_string()
+                    },
+                );
+                ratings.push(rating);
+            }
             let _ = sqlx::query(
                 "INSERT INTO blombooru_tags (name, category, rating, post_count) \
-                 VALUES ($1, $2::tagcategoryenum, $3::ratingenum, 0) ON CONFLICT (name) DO NOTHING",
+                 SELECT u.name, u.category::tagcategoryenum, u.rating::ratingenum, 0 \
+                 FROM UNNEST($1::text[], $2::text[], $3::text[]) AS u(name, category, rating) \
+                 ON CONFLICT (name) DO NOTHING",
             )
-            .bind(&name)
-            .bind(&category)
-            .bind(&rating)
+            .bind(&names)
+            .bind(&categories)
+            .bind(&ratings)
             .execute(&pool)
             .await;
         }
@@ -4386,6 +4474,7 @@ pub async fn session_commit(
     let mut results: Vec<Value> = Vec::new();
     let mut created_media_by_item: HashMap<String, i32> = HashMap::new();
     let mut touched_tags: HashSet<i32> = HashSet::new();
+    let mut touched_albums: HashSet<i32> = HashSet::new();
     let (mut total_created, mut total_duplicates, mut total_failed) = (0i64, 0i64, 0i64);
 
     for item in &items_snapshot {
@@ -4597,32 +4686,40 @@ pub async fn session_commit(
         let expand = item.get("tags_reviewed").and_then(Value::as_bool) != Some(true);
         let (linked, newly_added) =
             resolve_commit_tags(&pool, &item_tags, expand, &mut commit_tags).await;
-        for (tid, imp, by) in &linked {
-            let _ = sqlx::query("INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(media_id)
-                .bind(tid)
-                .bind(imp)
-                .bind(by)
-                .execute(&pool)
-                .await;
-            touched_tags.insert(*tid);
+        if !linked.is_empty() {
+            let tag_ids: Vec<i32> = linked.iter().map(|(t, _, _)| *t).collect();
+            let implied: Vec<bool> = linked.iter().map(|(_, imp, _)| *imp).collect();
+            let implied_by: Vec<Option<String>> = linked
+                .iter()
+                .map(|(_, _, by)| {
+                    if by.is_null() {
+                        None
+                    } else {
+                        Some(by.to_string())
+                    }
+                })
+                .collect();
+            let _ = sqlx::query(
+                "INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) \
+                 SELECT $1, tid, imp, CASE WHEN by IS NULL THEN NULL ELSE by::jsonb END \
+                 FROM UNNEST($2::int[], $3::bool[], $4::text[]) AS v(tid, imp, by) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(media_id)
+            .bind(&tag_ids)
+            .bind(&implied)
+            .bind(&implied_by)
+            .execute(&pool)
+            .await;
+            touched_tags.extend(tag_ids);
         }
         if !newly_added.is_empty() {
-            let ratings: Vec<Option<String>> = {
-                let mut v = Vec::new();
-                for tid in &newly_added {
-                    let r: Option<String> =
-                        sqlx::query_scalar("SELECT rating::text FROM blombooru_tags WHERE id = $1")
-                            .bind(tid)
-                            .fetch_optional(&pool)
-                            .await
-                            .ok()
-                            .flatten()
-                            .flatten();
-                    v.push(r);
-                }
-                v
-            };
+            // Ratings come from the shared tag catalog (new tags were just
+            // loaded into it), not one query per tag.
+            let ratings: Vec<Option<String>> = newly_added
+                .iter()
+                .map(|tid| commit_tags.rating_by_id.get(tid).cloned().flatten())
+                .collect();
             let bumped = escalate(rating, &ratings);
             if bumped != rating {
                 let _ =
@@ -4634,32 +4731,50 @@ pub async fn session_commit(
             }
         }
 
-        // Albums.
-        for aid in &album_ids {
-            let _ = sqlx::query("INSERT INTO blombooru_album_media (album_id, media_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
-                .bind(aid)
+        // Albums: one membership insert for all albums (stale ids are
+        // filtered, matching the old per-row FK failures being ignored).
+        if !album_ids.is_empty() {
+            let existing: Vec<i32> =
+                sqlx::query_scalar("SELECT id FROM blombooru_albums WHERE id = ANY($1)")
+                    .bind(&album_ids)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap_or_default();
+            if !existing.is_empty() {
+                let _ = sqlx::query(
+                    "INSERT INTO blombooru_album_media (album_id, media_id) \
+                     SELECT v.aid, $2 FROM UNNEST($1::int[]) AS v(aid) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&existing)
                 .bind(media_id)
                 .execute(&pool)
                 .await;
-            crate::tag_album_write::touch_album(&pool, *aid).await;
+                touched_albums.extend(existing);
+            }
         }
 
-        // Relations to existing media.
+        // Relations to existing media (last update per row wins, as before).
+        let mut parent_updates: HashMap<i32, i32> = HashMap::new();
         if let Some(pmid) = item.get("parent_media_id").and_then(Value::as_i64) {
-            let _ = sqlx::query("UPDATE blombooru_media SET parent_id = $1 WHERE id = $2")
-                .bind(pmid as i32)
-                .bind(media_id)
-                .execute(&pool)
-                .await;
+            parent_updates.insert(media_id, pmid as i32);
         }
         if let Some(children) = item.get("child_media_ids").and_then(Value::as_array) {
             for c in children.iter().filter_map(Value::as_i64) {
-                let _ = sqlx::query("UPDATE blombooru_media SET parent_id = $1 WHERE id = $2")
-                    .bind(media_id)
-                    .bind(c as i32)
-                    .execute(&pool)
-                    .await;
+                parent_updates.insert(c as i32, media_id);
             }
+        }
+        if !parent_updates.is_empty() {
+            let parents: Vec<i32> = parent_updates.values().copied().collect();
+            let children_ids: Vec<i32> = parent_updates.keys().copied().collect();
+            let _ = sqlx::query(
+                "UPDATE blombooru_media m SET parent_id = v.parent \
+                 FROM UNNEST($1::int[], $2::int[]) AS v(parent, child) WHERE m.id = v.child",
+            )
+            .bind(&parents)
+            .bind(&children_ids)
+            .execute(&pool)
+            .await;
         }
 
         total_created += 1;
@@ -4669,7 +4784,8 @@ pub async fn session_commit(
         }));
     }
 
-    // Queue-internal relations.
+    // Queue-internal relations, in one statement.
+    let mut queued_parent_updates: HashMap<i32, i32> = HashMap::new();
     for item in &items_snapshot {
         let item_id = item.get("item_id").and_then(Value::as_str).unwrap_or("");
         let Some(my_id) = created_media_by_item.get(item_id).copied() else {
@@ -4677,20 +4793,38 @@ pub async fn session_commit(
         };
         if let Some(pid_item) = item.get("parent_item_id").and_then(Value::as_str) {
             if let Some(parent_media) = created_media_by_item.get(pid_item).copied() {
-                let _ = sqlx::query("UPDATE blombooru_media SET parent_id = $1 WHERE id = $2")
-                    .bind(parent_media)
-                    .bind(my_id)
-                    .execute(&pool)
-                    .await;
+                queued_parent_updates.insert(my_id, parent_media);
             }
         }
     }
+    if !queued_parent_updates.is_empty() {
+        let parents: Vec<i32> = queued_parent_updates.values().copied().collect();
+        let children_ids: Vec<i32> = queued_parent_updates.keys().copied().collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_media m SET parent_id = v.parent \
+             FROM UNNEST($1::int[], $2::int[]) AS v(parent, child) WHERE m.id = v.child",
+        )
+        .bind(&parents)
+        .bind(&children_ids)
+        .execute(&pool)
+        .await;
+    }
 
+    // The session dir is gone, so the session lock no longer protects
+    // anything: release it before the catalog/album maintenance below.
+    let _ = std::fs::remove_dir_all(&sdir);
+    drop(_lock);
     let touched: Vec<i32> = touched_tags.into_iter().collect();
     recount_tags(&pool, &touched).await;
-    crate::tag_album_write::recalculate_all_album_metrics(&pool).await;
+    let touched_albums: Vec<i32> = touched_albums.into_iter().collect();
+    crate::tag_album_write::recalculate_album_metrics_for(&pool, &touched_albums).await;
+    if !touched_albums.is_empty() {
+        let _ = sqlx::query("UPDATE blombooru_albums SET last_modified = now() WHERE id = ANY($1)")
+            .bind(&touched_albums)
+            .execute(&pool)
+            .await;
+    }
     invalidate_all(&state).await;
-    let _ = std::fs::remove_dir_all(&sdir);
 
     Json(json!({
         "results": results,
@@ -4910,6 +5044,55 @@ pub(crate) fn assemble_chunks<W: Write>(dir: &Path, total: i64, out: &mut W) -> 
     Ok(())
 }
 
+/// Write-through wrapper that hashes bytes as they are written, so chunk
+/// assembly and the dedupe hash share one pass over the data.
+struct Md5Writer<W: Write> {
+    inner: W,
+    hasher: md5::Md5,
+}
+
+impl<W: Write> Md5Writer<W> {
+    fn new(inner: W) -> Self {
+        use md5::Digest as _;
+        Self {
+            inner,
+            hasher: md5::Md5::new(),
+        }
+    }
+
+    fn finish(self) -> (W, String) {
+        use md5::Digest as _;
+        (self.inner, hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for Md5Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use md5::Digest as _;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Assemble chunks into `out_path`, returning the MD5 of the written bytes
+/// from the same pass (no second full-file read).
+pub(crate) fn assemble_chunks_md5(
+    dir: &Path,
+    total: i64,
+    out_path: &Path,
+) -> Result<String, String> {
+    let out = std::fs::File::create(out_path).map_err(|e| e.to_string())?;
+    let mut writer = Md5Writer::new(out);
+    assemble_chunks(dir, total, &mut writer)?;
+    let (_out, hash) = writer.finish();
+    Ok(hash)
+}
+
 fn sanitize_entry_rel(name: &str) -> Option<String> {
     let normalized = name.replace('\\', "/");
     let mut parts: Vec<String> = Vec::new();
@@ -5102,6 +5285,165 @@ fn collect_extracted_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Manifest of renumbered archive entries: `file_id` is the index, values
+/// are `(media file name, sidecar file name)` relative to `extracted/`.
+type ArchiveManifestEntry = (Option<String>, Option<String>);
+
+fn archive_manifest_path(dir: &Path) -> PathBuf {
+    dir.join("manifest.json")
+}
+
+fn parse_archive_manifest(bytes: &[u8]) -> Option<Vec<ArchiveManifestEntry>> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let files = v.get("files")?.as_array()?;
+    Some(
+        files
+            .iter()
+            .map(|e| {
+                (
+                    e.get("media").and_then(Value::as_str).map(str::to_string),
+                    e.get("sidecar").and_then(Value::as_str).map(str::to_string),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn find_archive_sidecar(
+    dir_files: &[PathBuf],
+    media: &Path,
+    consumed: &HashSet<PathBuf>,
+    candidates: &[String],
+) -> Option<PathBuf> {
+    for p in dir_files {
+        if p.as_path() == media || consumed.contains(p) {
+            continue;
+        }
+        let n = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if candidates.iter().any(|c| &n == c) {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
+/// Pair extracted media files with their sidecars, renumber everything flat
+/// and persist a manifest for direct lookups by `file_id`. Runs on the
+/// blocking pool; each directory is listed once instead of once per item.
+fn prepare_archive_entries(
+    extracted_dir: &Path,
+    upload_id: &str,
+    manifest_path: &Path,
+) -> Result<Vec<Value>, String> {
+    let all_files = collect_extracted_files(extracted_dir);
+    let is_media = |p: &Path| -> bool {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| SUPPORTED_EXTS.contains(&e.to_lowercase().as_str()))
+            .unwrap_or(false)
+    };
+    let mut media_files: Vec<PathBuf> = all_files.iter().filter(|p| is_media(p)).cloned().collect();
+    media_files.sort();
+    if media_files.is_empty() {
+        return Err("No extracted files found".into());
+    }
+    let mut listings: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for f in &all_files {
+        if let Some(parent) = f.parent() {
+            listings.entry(parent.to_path_buf()).or_default().push(f.clone());
+        }
+    }
+    for files in listings.values_mut() {
+        files.sort();
+    }
+    let rel_of = |p: &Path| -> String {
+        p.strip_prefix(extracted_dir)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+    };
+    let mut result_files: Vec<Value> = Vec::new();
+    let mut manifest: Vec<ArchiveManifestEntry> = Vec::new();
+    let mut consumed_sidecars: HashSet<PathBuf> = HashSet::new();
+    for (idx, mf) in media_files.iter().enumerate() {
+        let filename = mf
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = mf
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = mf
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| extracted_dir.to_path_buf());
+        let empty: Vec<PathBuf> = Vec::new();
+        let dir_files = listings.get(&parent).unwrap_or(&empty);
+        let exact: Vec<String> = ["json", "xmp"]
+            .iter()
+            .map(|e| format!("{}.{}", filename.to_lowercase(), e))
+            .collect();
+        let stemmed: Vec<String> = ["json", "xmp"]
+            .iter()
+            .map(|e| format!("{}.{}", stem.to_lowercase(), e))
+            .collect();
+        let sidecar_path = find_archive_sidecar(dir_files, mf, &consumed_sidecars, &exact)
+            .or_else(|| find_archive_sidecar(dir_files, mf, &consumed_sidecars, &stemmed));
+
+        let ext = mf
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let new_media_name = format!("{}{}", idx, ext);
+        let new_media = extracted_dir.join(&new_media_name);
+        let mut entry = json!({
+            "file_id": idx,
+            "filename": filename,
+            "path": rel_of(mf),
+            "mime_type": sniff_type(mf).1,
+            "url": format!("/api/media/archive-file/{}/{}", upload_id, idx),
+        });
+        let mut sidecar_name: Option<String> = None;
+        if let Some(sp) = &sidecar_path {
+            consumed_sidecars.insert(sp.clone());
+            let sext = sp
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let new_sidecar_name = format!("{}_sidecar{}", idx, sext);
+            let new_sidecar = extracted_dir.join(&new_sidecar_name);
+            let _ = std::fs::rename(sp, &new_sidecar);
+            entry["sidecar_file_id"] = json!(format!("{}_sidecar", idx));
+            entry["sidecar_filename"] = json!(sp
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default());
+            entry["sidecar_url"] = json!(format!(
+                "/api/media/archive-file/{}/{}_sidecar",
+                upload_id, idx
+            ));
+            sidecar_name = Some(new_sidecar_name);
+        }
+        let _ = std::fs::rename(mf, &new_media);
+        result_files.push(entry);
+        manifest.push((Some(new_media_name), sidecar_name));
+    }
+    let manifest_json = json!({
+        "files": manifest
+            .iter()
+            .map(|(media, sidecar)| json!({"media": media, "sidecar": sidecar}))
+            .collect::<Vec<_>>(),
+    });
+    // Best effort: lookups fall back to a directory scan without it.
+    if let Ok(bytes) = serde_json::to_vec(&manifest_json) {
+        let _ = std::fs::write(manifest_path, bytes);
+    }
+    Ok(result_files)
+}
+
 pub async fn extract_archive(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5159,105 +5501,20 @@ pub async fn extract_archive(
         Err(e) => return fail(e.to_string()),
     }
 
-    // Pair sidecars and renumber media flat.
-    let all_files = collect_extracted_files(&extracted_dir);
-    let is_media = |p: &Path| -> bool {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| SUPPORTED_EXTS.contains(&e.to_lowercase().as_str()))
-            .unwrap_or(false)
+    // Pair sidecars and renumber media flat on the blocking pool. The
+    // resulting manifest lets later requests resolve file ids directly.
+    let manifest_path = archive_manifest_path(&dir);
+    let pairing = tokio::task::spawn_blocking({
+        let extracted_dir = extracted_dir.clone();
+        let upload_id = upload_id.clone();
+        move || prepare_archive_entries(&extracted_dir, &upload_id, &manifest_path)
+    })
+    .await;
+    let result_files = match pairing {
+        Ok(Ok(files)) => files,
+        Ok(Err(d)) => return fail(d),
+        Err(e) => return fail(e.to_string()),
     };
-    let mut media_files: Vec<PathBuf> = all_files.iter().filter(|p| is_media(p)).cloned().collect();
-    media_files.sort();
-    if media_files.is_empty() {
-        return fail("No extracted files found".into());
-    }
-    let rel_of = |p: &Path| -> String {
-        p.strip_prefix(&extracted_dir)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
-    };
-    let mut result_files: Vec<Value> = Vec::new();
-    let mut consumed_sidecars: HashSet<PathBuf> = HashSet::new();
-    for (idx, mf) in media_files.iter().enumerate() {
-        let filename = mf
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let stem = mf
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parent = mf
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| extracted_dir.clone());
-        let find_sidecar = |candidates: &[String]| -> Option<PathBuf> {
-            // candidates are lowercased full filenames to match in same dir.
-            if let Ok(entries) = std::fs::read_dir(&parent) {
-                let mut found: Option<PathBuf> = None;
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p == *mf || consumed_sidecars.contains(&p) {
-                        continue;
-                    }
-                    let n = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    if candidates.iter().any(|c| &n == c) {
-                        found = Some(p);
-                        break;
-                    }
-                }
-                found
-            } else {
-                None
-            }
-        };
-        let exact: Vec<String> = ["json", "xmp"]
-            .iter()
-            .map(|e| format!("{}.{}", filename.to_lowercase(), e))
-            .collect();
-        let stemmed: Vec<String> = ["json", "xmp"]
-            .iter()
-            .map(|e| format!("{}.{}", stem.to_lowercase(), e))
-            .collect();
-        let sidecar_path = find_sidecar(&exact).or_else(|| find_sidecar(&stemmed));
-
-        let ext = mf
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let new_media = extracted_dir.join(format!("{}{}", idx, ext));
-        let mut entry = json!({
-            "file_id": idx,
-            "filename": filename,
-            "path": rel_of(mf),
-            "mime_type": sniff_type(mf).1,
-            "url": format!("/api/media/archive-file/{}/{}", upload_id, idx),
-        });
-        if let Some(sp) = &sidecar_path {
-            consumed_sidecars.insert(sp.clone());
-            let sext = sp
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy()))
-                .unwrap_or_default();
-            let new_sidecar = extracted_dir.join(format!("{}_sidecar{}", idx, sext));
-            let _ = std::fs::rename(sp, &new_sidecar);
-            entry["sidecar_file_id"] = json!(format!("{}_sidecar", idx));
-            entry["sidecar_filename"] = json!(sp
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default());
-            entry["sidecar_url"] = json!(format!(
-                "/api/media/archive-file/{}/{}_sidecar",
-                upload_id, idx
-            ));
-        }
-        let _ = std::fs::rename(mf, &new_media);
-        result_files.push(entry);
-    }
     let count = result_files.len();
     Json(json!({
         "upload_id": upload_id,
@@ -5287,29 +5544,68 @@ pub async fn archive_file(
         return err(StatusCode::BAD_REQUEST, "Invalid file_id");
     }
     let base = state.settings.read().await.base_dir.clone();
-    let extracted = chunk_root(&base, true).join(&upload_id).join("extracted");
+    let chunk_dir = chunk_root(&base, true).join(&upload_id);
+    let extracted = chunk_dir.join("extracted");
     let wanted_stem = if is_sidecar {
         format!("{}_sidecar", stem_part)
     } else {
         stem_part.clone()
     };
-    if let Ok(entries) = std::fs::read_dir(&extracted) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let stem = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if stem == wanted_stem {
-                let mime = sniff_type(&p).1;
-                return serve_path(&p, &mime);
+    // Direct lookup through the manifest written at extraction time.
+    // Non-canonical ids (e.g. "00") fall through to the old stem scan, which
+    // would not have matched them either.
+    let manifest_index = stem_part
+        .parse::<usize>()
+        .ok()
+        .filter(|i| i.to_string() == stem_part);
+    if let Some(index) = manifest_index {
+        if let Ok(bytes) = tokio::fs::read(archive_manifest_path(&chunk_dir)).await {
+            if let Some(entries) = parse_archive_manifest(&bytes) {
+                let target = entries
+                    .get(index)
+                    .and_then(|(media, sidecar)| {
+                        if is_sidecar {
+                            sidecar.clone()
+                        } else {
+                            media.clone()
+                        }
+                    });
+                let Some(name) = target else {
+                    return err(StatusCode::NOT_FOUND, "File not found");
+                };
+                let p = extracted.join(name);
+                return tokio::task::spawn_blocking(move || {
+                    let mime = sniff_type(&p).1;
+                    serve_path(&p, &mime)
+                })
+                .await
+                .unwrap_or_else(|_| err(StatusCode::NOT_FOUND, "File not found"));
             }
         }
     }
-    err(StatusCode::NOT_FOUND, "File not found")
+    // Legacy fallback for extraction dirs without a manifest.
+    tokio::task::spawn_blocking(move || -> Option<Response> {
+        if let Ok(entries) = std::fs::read_dir(&extracted) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if stem == wanted_stem {
+                    let mime = sniff_type(&p).1;
+                    return Some(serve_path(&p, &mime));
+                }
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None)
+    .unwrap_or_else(|| err(StatusCode::NOT_FOUND, "File not found"))
 }
 
 pub async fn archive_cleanup(
@@ -5388,16 +5684,34 @@ pub async fn upload_finalize(
     let _ = tokio::fs::create_dir_all(&original_dir).await;
     let unique = media_helpers::get_unique_filename(&original_dir, &filename);
     let dest = original_dir.join(&unique);
-    {
-        let mut out = match std::fs::File::create(&dest) {
-            Ok(f) => f,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        };
-        if let Err(d) = assemble_chunks(&dir, total, &mut out) {
-            let _ = std::fs::remove_file(&dest);
-            return err(StatusCode::BAD_REQUEST, &d);
+    // Assemble on the blocking pool and hash in the same pass.
+    let assembled_hash = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        let dest = dest.clone();
+        move || -> Result<String, (bool, String)> {
+            let out = std::fs::File::create(&dest).map_err(|e| (true, e.to_string()))?;
+            let mut writer = Md5Writer::new(out);
+            assemble_chunks(&dir, total, &mut writer).map_err(|d| (false, d))?;
+            let (_out, hash) = writer.finish();
+            Ok(hash)
         }
-    }
+    })
+    .await;
+    let assembled_hash = match assembled_hash {
+        Ok(Ok(h)) => h,
+        Ok(Err((create_failed, detail))) => {
+            let _ = std::fs::remove_file(&dest);
+            return if create_failed {
+                err(StatusCode::INTERNAL_SERVER_ERROR, &detail)
+            } else {
+                err(StatusCode::BAD_REQUEST, &detail)
+            };
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest);
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
     let rating = fields
         .get("rating")
         .cloned()
@@ -5413,7 +5727,7 @@ pub async fn upload_finalize(
                 .collect()
         })
         .unwrap_or_default();
-    match crate::write::process_and_insert(
+    match crate::write::process_and_insert_with_hash(
         &pool,
         &base,
         &dest,
@@ -5423,6 +5737,7 @@ pub async fn upload_finalize(
         source.as_deref(),
         description.as_deref(),
         &album_ids,
+        Some(&assembled_hash),
     )
     .await
     {

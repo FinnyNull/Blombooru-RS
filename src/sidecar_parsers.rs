@@ -10,9 +10,9 @@
 //! parser per file (no cross-parser merging), matching upstream.
 
 use crate::ai_metadata::{decode_exif_user_comment_bytes, decode_exif_user_comment_str};
-use crate::batch_share::{embedded_exif_tags, embedded_xmp_packets};
+use crate::batch_share::EmbeddedMetadata;
+#[cfg(test)]
 use crate::config::Settings;
-use crate::interface_api::parse_png_text_ordered;
 use crate::uploads::ParsedSidecar;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use serde_json::{Map, Value};
@@ -2449,10 +2449,9 @@ fn date_and_candidate_keys(field_map: &Value) -> (HashSet<String>, HashSet<Strin
     (candidates, dates)
 }
 
-fn has_embedded_structured_metadata(media_path: &Path, field_map: &Value) -> bool {
+fn has_embedded_structured_metadata(field_map: &Value, embedded: &EmbeddedMetadata) -> bool {
     let (candidate_keys, date_keys) = date_and_candidate_keys(field_map);
-    let chunks = parse_png_text_ordered(media_path);
-    for (key, val) in &chunks {
+    for (key, val) in embedded.png_texts() {
         let k_low = key.to_lowercase();
         if (k_low == "xmp" || k_low == "xml:com.adobe.xmp")
             && (val.contains("<rdf:RDF") || val.contains("<x:xmpmeta"))
@@ -2476,14 +2475,13 @@ fn has_embedded_structured_metadata(media_path: &Path, field_map: &Value) -> boo
             return true;
         }
     }
-    for packet in embedded_xmp_packets(media_path) {
-        let text = String::from_utf8_lossy(&packet).into_owned();
+    for packet in embedded.xmp_packets() {
+        let text = String::from_utf8_lossy(packet).into_owned();
         if text.contains("<rdf:RDF") || text.contains("<x:xmpmeta") {
             return true;
         }
     }
-    let exif = embedded_exif_tags(media_path);
-    for raw in exif.values() {
+    for raw in embedded.exif_tags().values() {
         let Some(decoded) = decode_exif_value(raw) else {
             continue;
         };
@@ -2748,7 +2746,10 @@ fn extract_from_dict(
     res
 }
 
-fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSidecar {
+fn parse_embedded_metadata(
+    field_map: &Value,
+    embedded: &EmbeddedMetadata,
+) -> ParsedSidecar {
     let mut out = ParsedSidecar::default();
     let mut tags: Vec<(String, Option<String>)> = Vec::new();
     let mut seen_tags: HashSet<String> = HashSet::new();
@@ -2758,10 +2759,10 @@ fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSideca
     let mut date: Option<String> = None;
 
     // 1. PNG text chunks (and JPEG EXIF values)
-    let chunks = parse_png_text_ordered(media_path);
+    let chunks = embedded.png_texts();
     if !chunks.is_empty() {
         let mut info_map: Map<String, Value> = Map::new();
-        for (k, v) in &chunks {
+        for (k, v) in chunks {
             info_map.insert(k.clone(), Value::String(v.clone()));
         }
         let res_info = extract_from_dict(&info_map, field_map, &mut tags, &mut seen_tags);
@@ -2777,7 +2778,7 @@ fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSideca
         if date.is_none() && res_info.date.is_some() {
             date = res_info.date;
         }
-        for (key, val) in &chunks {
+        for (key, val) in chunks {
             let k_low = key.to_lowercase();
             if k_low == "xmp" || k_low == "xml:com.adobe.xmp" {
                 let parsed_xmp = parse_xmp_content(val);
@@ -2822,8 +2823,8 @@ fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSideca
     // 1b. Embedded XMP packets from non-PNG containers (JPEG APP1, WebP
     // `XMP `) plus any PNG XMP not already merged above. Same extraction
     // as sidecar/PNG-chunk XMP; deduped through `seen_tags`.
-    for packet in embedded_xmp_packets(media_path) {
-        let text = String::from_utf8_lossy(&packet).into_owned();
+    for packet in embedded.xmp_packets() {
+        let text = String::from_utf8_lossy(packet).into_owned();
         let parsed_xmp = parse_xmp_content(&text);
         for t in parsed_xmp.tags {
             if seen_tags.insert(t.0.to_lowercase()) {
@@ -2844,7 +2845,7 @@ fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSideca
         }
     }
     // 2. EXIF tags with JSON payloads
-    let exif = embedded_exif_tags(media_path);
+    let exif = embedded.exif_tags();
     for raw in exif.values() {
         let Some(decoded) = decode_exif_value(raw) else {
             continue;
@@ -2871,7 +2872,7 @@ fn parse_embedded_metadata(media_path: &Path, field_map: &Value) -> ParsedSideca
     // 3. Direct EXIF datetime tags (Original/Digitized/DateTime with
     // companion offsets) as a date fallback when nothing above supplied one.
     if date.is_none() {
-        if let Some(dt) = exif_date_from_tags(&exif) {
+        if let Some(dt) = exif_date_from_tags(exif) {
             date = Some(iso_date(&dt));
         }
     }
@@ -2887,6 +2888,7 @@ fn exif_xmp_parse(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
     field_map: &Value,
+    embedded_cell: &std::cell::OnceCell<EmbeddedMetadata>,
 ) -> ParsedSidecar {
     let mut sidecar_result: Option<ParsedSidecar> = None;
     if let Some(idx) = find_xmp_sidecar(media_path, siblings) {
@@ -2895,7 +2897,8 @@ fn exif_xmp_parse(
     }
     let mut embedded_result: Option<ParsedSidecar> = None;
     if is_image_path(media_path) {
-        embedded_result = Some(parse_embedded_metadata(media_path, field_map));
+        let embedded = embedded_cell.get_or_init(|| EmbeddedMetadata::read(media_path));
+        embedded_result = Some(parse_embedded_metadata(field_map, embedded));
     }
     let has_content = |p: &ParsedSidecar| -> bool {
         !p.tags.is_empty()
@@ -3015,6 +3018,7 @@ fn can_handle(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
     field_map: &Value,
+    embedded_cell: &std::cell::OnceCell<EmbeddedMetadata>,
 ) -> bool {
     match kind {
         ParserKind::GalleryDl => find_gallery_sidecar(media_path, siblings).is_some(),
@@ -3023,7 +3027,11 @@ fn can_handle(
             if find_xmp_sidecar(media_path, siblings).is_some() {
                 return true;
             }
-            is_image_path(media_path) && has_embedded_structured_metadata(media_path, field_map)
+            is_image_path(media_path)
+                && has_embedded_structured_metadata(
+                    field_map,
+                    embedded_cell.get_or_init(|| EmbeddedMetadata::read(media_path)),
+                )
         }
     }
 }
@@ -3033,6 +3041,7 @@ fn parse_with_kind(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
     field_map: &Value,
+    embedded_cell: &std::cell::OnceCell<EmbeddedMetadata>,
 ) -> ParsedSidecar {
     match kind {
         ParserKind::GalleryDl => {
@@ -3051,7 +3060,7 @@ fn parse_with_kind(
             }
             ParsedSidecar::default()
         }
-        ParserKind::ExifXmp => exif_xmp_parse(media_path, siblings, field_map),
+        ParserKind::ExifXmp => exif_xmp_parse(media_path, siblings, field_map, embedded_cell),
     }
 }
 
@@ -3059,6 +3068,7 @@ fn parse_with_kind(
 /// parser's results with `parser_name` set to that parser's display name
 /// (upstream `metadata_source`), or an empty result with `parser_name = None`
 /// when no parser can handle the file.
+#[cfg(test)]
 pub(crate) fn parse_sidecars(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
@@ -3068,6 +3078,7 @@ pub(crate) fn parse_sidecars(
     parse_sidecars_with_config(media_path, siblings, &enabled, &priority, &field_map)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_sidecars_with_config(
     media_path: &Path,
     siblings: &[(String, Vec<u8>)],
@@ -3075,10 +3086,57 @@ pub(crate) fn parse_sidecars_with_config(
     priority: &[String],
     field_map: &Value,
 ) -> ParsedSidecar {
+    parse_sidecars_with_config_embedded(
+        media_path,
+        siblings,
+        enabled,
+        priority,
+        field_map,
+        None,
+    )
+}
+
+/// `parse_sidecars_with_config` with an optional already-parsed
+/// embedded-metadata snapshot. When absent the media file is read lazily at
+/// most once (only if the EXIF/XMP parser is reached).
+#[cfg(test)]
+pub(crate) fn parse_sidecars_with_config_embedded(
+    media_path: &Path,
+    siblings: &[(String, Vec<u8>)],
+    enabled: &[String],
+    priority: &[String],
+    field_map: &Value,
+    embedded: Option<&EmbeddedMetadata>,
+) -> ParsedSidecar {
+    let embedded_cell: std::cell::OnceCell<EmbeddedMetadata> = std::cell::OnceCell::new();
+    if let Some(e) = embedded {
+        let _ = embedded_cell.set(e.clone());
+    }
+    parse_sidecars_with_config_cell(
+        media_path,
+        siblings,
+        enabled,
+        priority,
+        field_map,
+        &embedded_cell,
+    )
+}
+
+/// Like `parse_sidecars_with_config_embedded`, but the caller owns the
+/// embedded-metadata cell, so a snapshot parsed lazily here can be reused by
+/// later date / AI metadata extraction.
+pub(crate) fn parse_sidecars_with_config_cell(
+    media_path: &Path,
+    siblings: &[(String, Vec<u8>)],
+    enabled: &[String],
+    priority: &[String],
+    field_map: &Value,
+    embedded_cell: &std::cell::OnceCell<EmbeddedMetadata>,
+) -> ParsedSidecar {
     let configured = get_configured_parsers(enabled, priority);
     for kind in configured {
-        if can_handle(kind, media_path, siblings, field_map) {
-            let mut parsed = parse_with_kind(kind, media_path, siblings, field_map);
+        if can_handle(kind, media_path, siblings, field_map, embedded_cell) {
+            let mut parsed = parse_with_kind(kind, media_path, siblings, field_map, embedded_cell);
             parsed.parser_name = Some(kind.name().to_string());
             return parsed;
         }
@@ -3397,6 +3455,7 @@ mod tests {
             media,
             &[sidecar],
             &default_config().2,
+            &std::cell::OnceCell::new(),
         );
         assert_eq!(
             parsed.description.as_deref(),
@@ -3427,6 +3486,7 @@ mod tests {
             media,
             &[sidecar],
             &default_config().2,
+            &std::cell::OnceCell::new(),
         );
         assert_eq!(parsed.rating.as_deref(), Some("explicit"));
         assert_eq!(
@@ -3487,6 +3547,7 @@ mod tests {
             media,
             &[camel],
             &default_config().2,
+            &std::cell::OnceCell::new(),
         );
         assert_eq!(parsed.rating.as_deref(), Some("safe"));
         assert_eq!(
@@ -3532,6 +3593,7 @@ mod tests {
             media,
             &[legacy],
             &default_config().2,
+            &std::cell::OnceCell::new(),
         );
         assert_eq!(parsed2.rating.as_deref(), Some("questionable"));
         assert_eq!(

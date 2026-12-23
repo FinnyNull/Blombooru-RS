@@ -101,6 +101,179 @@ async fn security_headers(
     res
 }
 
+/// Cache policy for served static assets: versioned URLs (`?v=…`) never
+/// change, so they get a year of immutable caching; unversioned ones must
+/// revalidate against the file server's ETag/Last-Modified.
+async fn static_cache_headers(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_static = req.uri().path().starts_with("/static/")
+        || req.uri().path().starts_with("/data/themes/");
+    let versioned = req
+        .uri()
+        .query()
+        .map(|q| q.split('&').any(|p| p.split('=').next() == Some("v")))
+        .unwrap_or(false);
+    let mut res = next.run(req).await;
+    let cacheable = matches!(
+        res.status(),
+        axum::http::StatusCode::OK | axum::http::StatusCode::NOT_MODIFIED
+    );
+    if is_static && cacheable {
+        let value: &'static str = if versioned {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=0, must-revalidate"
+        };
+        let _ = res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static(value),
+        );
+    }
+    res
+}
+
+/// Whether an `Accept-Encoding` header allows gzip (including `*`, and
+/// honouring `q=0` as a rejection).
+fn accepts_gzip(value: &str) -> bool {
+    value.split(',').any(|part| {
+        let mut it = part.trim().split(';');
+        let coding = it.next().unwrap_or("").trim();
+        if coding != "gzip" && coding != "*" {
+            return false;
+        }
+        let q = it
+            .find_map(|p| p.trim().strip_prefix("q="))
+            .and_then(|q| q.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        q > 0.0
+    })
+}
+
+/// Gzip text-like responses when the client accepts it. Only fully buffered,
+/// exactly-sized bodies are compressed: streaming responses (SSE, media
+/// downloads, range replies) have no exact size hint and pass through as-is.
+async fn compress_response(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::body::HttpBody as _;
+
+    let gzip_ok = req
+        .headers()
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(accepts_gzip)
+        .unwrap_or(false);
+    let eligible_request = gzip_ok
+        && req.method() == axum::http::Method::GET
+        && !req.headers().contains_key(axum::http::header::RANGE);
+    let res = next.run(req).await;
+    if !eligible_request || res.status() != axum::http::StatusCode::OK {
+        return res;
+    }
+    if res
+        .headers()
+        .contains_key(axum::http::header::CONTENT_ENCODING)
+        || res
+            .headers()
+            .contains_key(axum::http::header::CONTENT_DISPOSITION)
+    {
+        return res;
+    }
+    let content_type = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let compressible = !content_type.starts_with("text/event-stream")
+        && (content_type.starts_with("text/")
+            || matches!(
+                content_type.as_str(),
+                "application/json"
+                    | "application/javascript"
+                    | "application/xml"
+                    | "image/svg+xml"
+                    | "application/manifest+json"
+            ));
+    if !compressible {
+        return res;
+    }
+    let len = res
+        .body()
+        .size_hint()
+        .exact()
+        .map(|n| n as usize)
+        .or_else(|| {
+            res.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok())
+        });
+    let Some(len) = len else {
+        return res;
+    };
+    if !(512..=1024 * 1024).contains(&len) {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let bytes = match axum::body::to_bytes(body, len).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("response buffering for compression failed: {}", e);
+            parts.status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            return Response::from_parts(parts, axum::body::Body::empty());
+        }
+    };
+    let original = bytes.clone();
+    let compressed = tokio::task::spawn_blocking(move || {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::fast());
+        enc.write_all(&bytes).ok()?;
+        enc.finish().ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(compressed) = compressed else {
+        return Response::from_parts(parts, axum::body::Body::from(original));
+    };
+    let _ = parts.headers.insert(
+        axum::http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip"),
+    );
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    // The ETag identifies the uncompressed representation; drop it rather
+    // than serve a mismatched validator, and advertise the encoding.
+    parts.headers.remove(axum::http::header::ETAG);
+    parts.headers.remove(axum::http::header::ACCEPT_RANGES);
+    parts.headers.remove(axum::http::header::CONTENT_RANGE);
+    let vary = parts
+        .headers
+        .get(axum::http::header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !vary.to_ascii_lowercase().contains("accept-encoding") {
+        let combined = if vary.is_empty() {
+            "accept-encoding".to_string()
+        } else {
+            format!("{}, accept-encoding", vary)
+        };
+        if let Ok(v) = HeaderValue::from_str(&combined) {
+            let _ = parts.headers.insert(axum::http::header::VARY, v);
+        }
+    }
+    Response::from_parts(
+        parts,
+        axum::body::Body::from(axum::body::Bytes::from(compressed)),
+    )
+}
+
 /// Compatible subset of upstream onboarding: test DB connection, create
 /// schema + admin, persist settings, flip first_run.
 pub(crate) async fn onboarding_inner(state: &Arc<AppState>, payload: Value) -> Response {
@@ -281,7 +454,7 @@ async fn login(
     let Some(stored) = stored else {
         // Unknown username: burn one full PBKDF2 verification against a
         // fixed dummy hash so timing matches the wrong-password path.
-        auth::verify_password_dummy(&password);
+        auth::verify_password_dummy_async(password.clone()).await;
         let remaining = state
             .login_limiter
             .record_failed_attempt_for_request(&headers, Some(peer));
@@ -291,7 +464,7 @@ async fn login(
         )
             .into_response();
     };
-    if !auth::verify_password(&password, &stored) {
+    if !auth::verify_password_async(password.clone(), stored.clone()).await {
         let remaining = state
             .login_limiter
             .record_failed_attempt_for_request(&headers, Some(peer));
@@ -307,7 +480,7 @@ async fn login(
     // Transparent PBKDF2 upgrade: persist a v2 hash when the stored one is
     // legacy. Best-effort — a failed upgrade never blocks a valid login.
     if auth::password_hash_needs_upgrade(&stored) {
-        let upgraded = auth::hash_password(&password);
+        let upgraded = auth::hash_password_async(password.clone()).await;
         if let Err(e) =
             sqlx::query("UPDATE blombooru_users SET password_hash = $1 WHERE username = $2")
                 .bind(&upgraded)
@@ -399,7 +572,7 @@ async fn update_admin_password(
                 .into_response()
         }
     };
-    let hash = auth::hash_password(&new_password);
+    let hash = auth::hash_password_async(new_password.clone()).await;
     // Rotate the hash and bump token_version in one transaction: every
     // session JWT issued before this change (including the caller's) stops
     // validating at the gates, forcing a fresh login with the new password.
@@ -418,6 +591,7 @@ async fn update_admin_password(
     .await;
     match result {
         Ok(_) => {
+            auth::invalidate_token_version_cache();
             tracing::info!("password updated for user: {}", username);
             Json(json!({"message_key": "notifications.admin.password_updated"})).into_response()
         }
@@ -701,7 +875,7 @@ async fn reset_password(
         }
         return invalid(&state, &headers, peer);
     }
-    let hash = auth::hash_password(&new_password);
+    let hash = auth::hash_password_async(new_password.clone()).await;
     let result: Result<(), sqlx::Error> = async {
         let mut tx = pool.begin().await?;
         sqlx::query(
@@ -724,6 +898,7 @@ async fn reset_password(
     .await;
     match result {
         Ok(_) => {
+            auth::invalidate_token_version_cache();
             state
                 .login_limiter
                 .clear_failed_attempts_for_request(&headers, Some(peer));
@@ -1595,6 +1770,8 @@ async fn main() -> anyhow::Result<()> {
             get(interface_api::custom_background_file),
         )
         .fallback(pages::not_found_page)
+        .layer(axum::middleware::from_fn(compress_response))
+        .layer(axum::middleware::from_fn(static_cache_headers))
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(state);
 

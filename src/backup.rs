@@ -147,7 +147,14 @@ fn category_num(cat: &str) -> i64 {
     }
 }
 
-async fn tags_csv_text(pool: &PgPool) -> String {
+struct TagsCsvRow {
+    name: String,
+    category: i64,
+    post_count: i64,
+    aliases: String,
+}
+
+async fn tags_csv_rows(pool: &PgPool) -> Vec<TagsCsvRow> {
     let aliases: Vec<(i32, String)> =
         sqlx::query_as("SELECT target_tag_id, alias_name FROM blombooru_tag_aliases ORDER BY id")
             .fetch_all(pool)
@@ -163,18 +170,39 @@ async fn tags_csv_text(pool: &PgPool) -> String {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    let mut out = String::new();
-    for (id, name, cat, count) in tags {
-        let alias_str = by_tag.get(&id).map(|v| v.join(",")).unwrap_or_default();
-        out.push_str(&format!(
-            "{},{},{},{}\n",
-            csv_escape(&name),
-            category_num(&cat),
-            count,
-            csv_escape(&alias_str)
-        ));
+    tags.into_iter()
+        .map(|(id, name, cat, count)| TagsCsvRow {
+            name,
+            category: category_num(&cat),
+            post_count: count,
+            aliases: by_tag.get(&id).map(|v| v.join(",")).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Write the tag CSV bytes; the ZIP export streams rows straight into the
+/// archive entry instead of materialising one huge String.
+fn write_tags_csv<W: Write>(rows: &[TagsCsvRow], out: &mut W) -> std::io::Result<()> {
+    for r in rows {
+        writeln!(
+            out,
+            "{},{},{},{}",
+            csv_escape(&r.name),
+            r.category,
+            r.post_count,
+            csv_escape(&r.aliases)
+        )?;
     }
-    out
+    Ok(())
+}
+
+async fn tags_csv_text(pool: &PgPool) -> String {
+    let rows = tags_csv_rows(pool).await;
+    let mut out: Vec<u8> = Vec::new();
+    if write_tags_csv(&rows, &mut out).is_err() {
+        return String::new();
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +442,36 @@ async fn build_backup_json(pool: &PgPool, state: &Arc<AppState>) -> Value {
         .fetch_all(pool)
         .await
         .unwrap_or_default();
+    // One query each for album media and hierarchy instead of two per album.
+    let album_media_rows: Vec<(i32, Option<String>, Option<DateTime<Utc>>, Option<i32>)> =
+        sqlx::query_as(
+            "SELECT am.album_id, m.hash, am.added_at, am.sort_position FROM blombooru_album_media am \
+             JOIN blombooru_media m ON m.id = am.media_id ORDER BY am.album_id, am.added_at, m.id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    let mut media_by_album: HashMap<i32, Vec<(Option<String>, Option<DateTime<Utc>>, Option<i32>)>> =
+        HashMap::new();
+    for (aid, hash, added_at, sort_position) in album_media_rows {
+        media_by_album
+            .entry(aid)
+            .or_default()
+            .push((hash, added_at, sort_position));
+    }
+    let album_child_rows: Vec<(i32, i32, Option<i32>)> = sqlx::query_as(
+        "SELECT parent_album_id, child_album_id, sort_position FROM blombooru_album_hierarchy ORDER BY parent_album_id, child_album_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut children_by_album: HashMap<i32, Vec<(i32, Option<i32>)>> = HashMap::new();
+    for (parent, child, sort_position) in album_child_rows {
+        children_by_album
+            .entry(parent)
+            .or_default()
+            .push((child, sort_position));
+    }
     let mut album_list = Vec::new();
     for (
         aid,
@@ -426,21 +484,8 @@ async fn build_backup_json(pool: &PgPool, state: &Arc<AppState>) -> Value {
         last_modified,
     ) in albums
     {
-        let media_rows: Vec<(Option<String>, Option<DateTime<Utc>>, Option<i32>)> = sqlx::query_as(
-            "SELECT m.hash, am.added_at, am.sort_position FROM blombooru_album_media am \
-             JOIN blombooru_media m ON m.id = am.media_id WHERE am.album_id = $1 ORDER BY am.added_at, m.id",
-        )
-        .bind(aid)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        let child_rows: Vec<(i32, Option<i32>)> = sqlx::query_as(
-            "SELECT child_album_id, sort_position FROM blombooru_album_hierarchy WHERE parent_album_id = $1 ORDER BY child_album_id",
-        )
-        .bind(aid)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let media_rows = media_by_album.remove(&aid).unwrap_or_default();
+        let child_rows = children_by_album.remove(&aid).unwrap_or_default();
         album_list.push(json!({
             "id": aid,
             "name": name,
@@ -600,22 +645,31 @@ async fn build_backup_json(pool: &PgPool, state: &Arc<AppState>) -> Value {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    // Batch the per-implication target/implied name lookups.
+    let imp_target_rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT x.implication_id, t.name FROM blombooru_implication_targets x JOIN blombooru_tags t ON t.id = x.tag_id ORDER BY x.implication_id, t.name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut targets_by_imp: HashMap<i32, Vec<String>> = HashMap::new();
+    for (imp_id, name) in imp_target_rows {
+        targets_by_imp.entry(imp_id).or_default().push(name);
+    }
+    let imp_implied_rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT x.implication_id, t.name FROM blombooru_implication_implied x JOIN blombooru_tags t ON t.id = x.tag_id ORDER BY x.implication_id, t.name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut implied_by_imp: HashMap<i32, Vec<String>> = HashMap::new();
+    for (imp_id, name) in imp_implied_rows {
+        implied_by_imp.entry(imp_id).or_default().push(name);
+    }
     let mut implications_list = Vec::new();
     for (imp_id, patterns, created_at) in imp_rows {
-        let target_tags: Vec<String> = sqlx::query_scalar(
-            "SELECT t.name FROM blombooru_implication_targets x JOIN blombooru_tags t ON t.id = x.tag_id WHERE x.implication_id = $1 ORDER BY t.name",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        let implied_tags: Vec<String> = sqlx::query_scalar(
-            "SELECT t.name FROM blombooru_implication_implied x JOIN blombooru_tags t ON t.id = x.tag_id WHERE x.implication_id = $1 ORDER BY t.name",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let target_tags = targets_by_imp.remove(&imp_id).unwrap_or_default();
+        let implied_tags = implied_by_imp.remove(&imp_id).unwrap_or_default();
         implications_list.push(json!({
             "target_tags": target_tags,
             "target_tag_patterns": patterns.unwrap_or_else(|| json!([])),
@@ -904,31 +958,34 @@ pub async fn backup_media(
         return r;
     }
     let original_dir = state.settings.read().await.original_dir();
-    let entries = collect_media_files(&original_dir);
-    let (tmp, file) = match create_temp_file("media-backup", ".zip") {
-        Ok(v) => v,
-        Err(_) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to create backup file",
-            )
+    // Walking the media tree and copying every file into the ZIP is blocking
+    // work; keep it off the request task.
+    let built = tokio::task::spawn_blocking(move || -> Result<PathBuf, &'static str> {
+        let entries = collect_media_files(&original_dir);
+        let (tmp, file) =
+            create_temp_file("media-backup", ".zip").map_err(|_| "Failed to create backup file")?;
+        {
+            let mut zw = zip::ZipWriter::new(file);
+            for (arcname, path) in &entries {
+                let _ = write_stored_file(&mut zw, arcname, path);
+            }
+            if let Err(e) = zw.finish() {
+                tracing::error!("media backup zip finish failed: {}", e);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("Backup generation failed");
+            }
         }
-    };
-    {
-        let mut zw = zip::ZipWriter::new(file);
-        for (arcname, path) in &entries {
-            let _ = write_stored_file(&mut zw, arcname, path);
-        }
-        if let Err(e) = zw.finish() {
-            tracing::error!("media backup zip finish failed: {}", e);
-            let _ = std::fs::remove_file(&tmp);
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Backup generation failed",
-            );
-        }
+        Ok(tmp)
+    })
+    .await;
+    match built {
+        Ok(Ok(tmp)) => serve_temp_zip(tmp, zip_filename("blombooru_media_backup")),
+        Ok(Err(detail)) => err(StatusCode::INTERNAL_SERVER_ERROR, detail),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Backup generation failed",
+        ),
     }
-    serve_temp_zip(tmp, zip_filename("blombooru_media_backup"))
 }
 
 pub async fn backup_full(
@@ -958,68 +1015,81 @@ pub async fn backup_full(
         )
     };
     let metadata = build_backup_json(&pool, &state).await;
-    let csv = tags_csv_text(&pool).await;
+    let csv_rows = tags_csv_rows(&pool).await;
     let metadata_text = serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| "{}".into());
 
-    let (tmp, file) = match create_temp_file("full-backup", ".zip") {
-        Ok(v) => v,
-        Err(_) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to create backup file",
-            )
-        }
-    };
-    let mut ok = true;
-    {
-        let mut zw = zip::ZipWriter::new(file);
-        if write_stored_bytes(&mut zw, "tags.csv", csv.as_bytes()).is_err() {
-            ok = false;
-        }
-        if ok && write_stored_bytes(&mut zw, "backup.json", metadata_text.as_bytes()).is_err() {
-            ok = false;
-        }
-        if ok {
-            if let Ok(entries) = std::fs::read_dir(&themes_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() && p.extension().map(|e| e == "css").unwrap_or(false) {
-                        let name = p
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let _ = write_stored_file(&mut zw, &format!("custom_themes/{}", name), &p);
+    // ZIP assembly (tags.csv rows, backup.json, themes, background and every
+    // media file) is blocking file IO; run it off the request task.
+    let built = tokio::task::spawn_blocking(move || -> Result<PathBuf, &'static str> {
+        let (tmp, file) =
+            create_temp_file("full-backup", ".zip").map_err(|_| "Failed to create backup file")?;
+        let mut ok = true;
+        {
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            if zw.start_file("tags.csv", opts).is_err() {
+                ok = false;
+            }
+            if ok && write_tags_csv(&csv_rows, &mut zw).is_err() {
+                ok = false;
+            }
+            if ok && write_stored_bytes(&mut zw, "backup.json", metadata_text.as_bytes()).is_err()
+            {
+                ok = false;
+            }
+            if ok {
+                if let Ok(entries) = std::fs::read_dir(&themes_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && p.extension().map(|e| e == "css").unwrap_or(false) {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let _ = write_stored_file(
+                                &mut zw,
+                                &format!("custom_themes/{}", name),
+                                &p,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(uploaded) = &bg_uploaded {
-                if is_valid_bg_filename(uploaded) {
-                    let p = bg_dir.join(uploaded);
-                    if p.is_file() {
-                        let _ = write_stored_file(
-                            &mut zw,
-                            &format!("custom_backgrounds/{}", uploaded),
-                            &p,
-                        );
+                if let Some(uploaded) = &bg_uploaded {
+                    if is_valid_bg_filename(uploaded) {
+                        let p = bg_dir.join(uploaded);
+                        if p.is_file() {
+                            let _ = write_stored_file(
+                                &mut zw,
+                                &format!("custom_backgrounds/{}", uploaded),
+                                &p,
+                            );
+                        }
                     }
                 }
+                for (arcname, path) in collect_media_files(&original_dir) {
+                    let _ = write_stored_file(&mut zw, &arcname, &path);
+                }
             }
-            for (arcname, path) in collect_media_files(&original_dir) {
-                let _ = write_stored_file(&mut zw, &arcname, &path);
+            if zw.finish().is_err() {
+                ok = false;
             }
         }
-        if zw.finish().is_err() {
-            ok = false;
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Backup generation failed");
         }
-    }
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        return err(
+        Ok(tmp)
+    })
+    .await;
+    match built {
+        Ok(Ok(tmp)) => serve_temp_zip(tmp, zip_filename("blombooru_full_backup")),
+        Ok(Err(detail)) => err(StatusCode::INTERNAL_SERVER_ERROR, detail),
+        Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Backup generation failed",
-        );
+        ),
     }
-    serve_temp_zip(tmp, zip_filename("blombooru_full_backup"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1269,13 @@ async fn get_or_create_tag_id(
 }
 
 async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
-    let (mut tag_map, _) = refresh_tag_maps(pool).await;
+    let (mut tag_map, mut alias_map) = refresh_tag_maps(pool).await;
+
+    // Existing tags get their rating updated (last occurrence wins, like the
+    // old sequential loop); unknown tags are inserted in one batch.
+    let mut rating_updates: HashMap<String, String> = HashMap::new();
+    let mut new_tags: Vec<(String, String, String, i32)> = Vec::new();
+    let mut new_seen: HashSet<String> = HashSet::new();
     for t in tags {
         let name = t
             .get("name")
@@ -1223,16 +1299,11 @@ async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
             },
             Some(_) => (None, false),
         };
-        if let Some(id) = tag_map.get(&name).copied() {
+        if tag_map.contains_key(&name) {
             if has_rating {
-                let _ =
-                    sqlx::query("UPDATE blombooru_tags SET rating = $1::ratingenum WHERE id = $2")
-                        .bind(rating)
-                        .bind(id)
-                        .execute(pool)
-                        .await;
+                rating_updates.insert(name, rating.unwrap_or("").to_string());
             }
-        } else {
+        } else if new_seen.insert(name.clone()) {
             let category = t
                 .get("category")
                 .and_then(Value::as_str)
@@ -1243,29 +1314,64 @@ async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
                 } else {
                     "general"
                 };
-            let post_count = t.get("post_count").and_then(Value::as_i64).unwrap_or(0);
-            let _ = sqlx::query("INSERT INTO blombooru_tags (name, category, rating, post_count) VALUES ($1, $2::tagcategoryenum, $3::ratingenum, $4) ON CONFLICT (name) DO NOTHING")
-                .bind(&name)
-                .bind(category)
-                .bind(rating)
-                .bind(post_count as i32)
-                .execute(pool)
-                .await;
-            if let Some(id) =
-                sqlx::query_scalar::<_, i32>("SELECT id FROM blombooru_tags WHERE name = $1")
-                    .bind(&name)
-                    .fetch_optional(pool)
-                    .await
-                    .ok()
-                    .flatten()
-            {
-                tag_map.insert(name, id);
-            }
+            let post_count = t.get("post_count").and_then(Value::as_i64).unwrap_or(0) as i32;
+            new_tags.push((
+                name,
+                category.to_string(),
+                rating.unwrap_or("").to_string(),
+                post_count,
+            ));
+        } else if has_rating {
+            // A later entry for a tag created earlier in this batch: the old
+            // loop applied its rating update after the insert.
+            rating_updates.insert(name, rating.unwrap_or("").to_string());
         }
     }
-    let (_, _) = ((), ());
-    let (tag_map2, mut alias_map) = refresh_tag_maps(pool).await;
-    let _ = &tag_map;
+    if !new_tags.is_empty() {
+        let names: Vec<String> = new_tags.iter().map(|t| t.0.clone()).collect();
+        let categories: Vec<String> = new_tags.iter().map(|t| t.1.clone()).collect();
+        let ratings: Vec<String> = new_tags.iter().map(|t| t.2.clone()).collect();
+        let counts: Vec<i32> = new_tags.iter().map(|t| t.3).collect();
+        let _ = sqlx::query(
+            "INSERT INTO blombooru_tags (name, category, rating, post_count) \
+             SELECT u.name, u.category::tagcategoryenum, NULLIF(u.rating, '')::ratingenum, u.post_count \
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int[]) AS u(name, category, rating, post_count) \
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(&names)
+        .bind(&categories)
+        .bind(&ratings)
+        .bind(&counts)
+        .execute(pool)
+        .await;
+        let rows: Vec<(String, i32)> =
+            sqlx::query_as("SELECT name, id FROM blombooru_tags WHERE name = ANY($1)")
+                .bind(&names)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default();
+        for (name, id) in rows {
+            tag_map.insert(name, id);
+        }
+    }
+    // Applied after the batch insert so a later duplicate entry's rating also
+    // lands on a tag created earlier in this run.
+    if !rating_updates.is_empty() {
+        let names: Vec<String> = rating_updates.keys().cloned().collect();
+        let ratings: Vec<String> = names.iter().map(|n| rating_updates[n].clone()).collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_tags SET rating = NULLIF(u.rating, '')::ratingenum \
+             FROM UNNEST($1::text[], $2::text[]) AS u(name, rating) \
+             WHERE blombooru_tags.name = u.name",
+        )
+        .bind(&names)
+        .bind(&ratings)
+        .execute(pool)
+        .await;
+    }
+
+    let mut pending_aliases: Vec<(String, i32)> = Vec::new();
+    let mut pending_seen: HashSet<String> = HashSet::new();
     for a in aliases {
         let name = a
             .get("alias_name")
@@ -1282,22 +1388,225 @@ async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
         if name.is_empty()
             || name == target
             || alias_map.contains_key(&name)
-            || tag_map2.contains_key(&name)
+            || tag_map.contains_key(&name)
         {
             continue;
         }
-        let Some(tid) = tag_map2.get(&target).copied() else {
+        let Some(tid) = tag_map.get(&target).copied() else {
             continue;
         };
-        if sqlx::query("INSERT INTO blombooru_tag_aliases (alias_name, target_tag_id) VALUES ($1, $2) ON CONFLICT (alias_name) DO NOTHING")
-            .bind(&name)
-            .bind(tid)
-            .execute(pool)
-            .await
-            .map(|r| r.rows_affected() > 0)
-            .unwrap_or(false)
-        {
+        if !pending_seen.insert(name.clone()) {
+            continue;
+        }
+        pending_aliases.push((name, tid));
+    }
+    if !pending_aliases.is_empty() {
+        let names: Vec<String> = pending_aliases.iter().map(|a| a.0.clone()).collect();
+        let tids: Vec<i32> = pending_aliases.iter().map(|a| a.1).collect();
+        let _ = sqlx::query(
+            "INSERT INTO blombooru_tag_aliases (alias_name, target_tag_id) \
+             SELECT u.alias, u.target FROM UNNEST($1::text[], $2::int[]) AS u(alias, target) \
+             ON CONFLICT (alias_name) DO NOTHING",
+        )
+        .bind(&names)
+        .bind(&tids)
+        .execute(pool)
+        .await;
+        for (name, tid) in pending_aliases {
             alias_map.insert(name, tid);
+        }
+    }
+}
+
+/// One media row prepared for insertion by `import_media`.
+struct ImportMediaItem {
+    idx: usize,
+    file_hash: String,
+    target: PathBuf,
+    stored_name: String,
+    rel_path: String,
+    transcoded_rel: Option<String>,
+    phash: Option<String>,
+    file_type: String,
+    mime_type: Option<String>,
+    file_size: i64,
+    width: Option<i32>,
+    height: Option<i32>,
+    duration: Option<f64>,
+    rating: String,
+    source: Option<String>,
+    description: Option<String>,
+    description_enlarged: bool,
+    uploaded_at: DateTime<Utc>,
+    custom_date: DateTime<Utc>,
+    is_shared: bool,
+    share_uuid: Option<String>,
+    share_ai_metadata: bool,
+    share_language: Option<String>,
+}
+
+const MEDIA_INSERT_BATCH: usize = 100;
+
+/// Single-row insert, used as the fallback when a batch fails.
+async fn insert_one_media(pool: &PgPool, item: &ImportMediaItem) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar::<_, i32>(
+        "INSERT INTO blombooru_media \
+         (filename, path, transcoded_path, hash, phash, file_type, mime_type, file_size, width, height, duration, \
+          rating, source, description, description_enlarged, uploaded_at, custom_date, is_shared, share_uuid, share_ai_metadata, share_language) \
+         VALUES ($1,$2,$3,$4,$5,$6::filetypeenum,$7,$8,$9,$10,$11,$12::ratingenum,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id",
+    )
+    .bind(&item.stored_name)
+    .bind(&item.rel_path)
+    .bind(&item.transcoded_rel)
+    .bind(&item.file_hash)
+    .bind(&item.phash)
+    .bind(&item.file_type)
+    .bind(&item.mime_type)
+    .bind(&item.file_size)
+    .bind(&item.width)
+    .bind(&item.height)
+    .bind(&item.duration)
+    .bind(&item.rating)
+    .bind(&item.source)
+    .bind(&item.description)
+    .bind(&item.description_enlarged)
+    .bind(&item.uploaded_at)
+    .bind(&item.custom_date)
+    .bind(&item.is_shared)
+    .bind(&item.share_uuid)
+    .bind(&item.share_ai_metadata)
+    .bind(&item.share_language)
+    .fetch_one(pool)
+    .await
+}
+
+/// Insert one prepared batch and record the resulting ids. All columns are
+/// supplied through parallel `UNNEST` arrays; `RETURNING id, hash` is mapped
+/// back by hash. `blombooru_media.hash` has a unique index and the caller
+/// never puts the same hash in a batch twice, so the mapping is unambiguous.
+/// Media with a NULL/missing hash never reach here (they are skipped before
+/// extraction, exactly like the old per-row loop).
+async fn flush_media_batch(
+    pool: &PgPool,
+    batch: &mut Vec<ImportMediaItem>,
+    existing_hashes: &mut HashSet<String>,
+    imported: &mut i64,
+    inserted: &mut Vec<(ImportMediaItem, i32)>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let items = std::mem::take(batch);
+    let filenames: Vec<String> = items.iter().map(|i| i.stored_name.clone()).collect();
+    let paths: Vec<String> = items.iter().map(|i| i.rel_path.clone()).collect();
+    let transcoded: Vec<Option<String>> =
+        items.iter().map(|i| i.transcoded_rel.clone()).collect();
+    let hashes: Vec<String> = items.iter().map(|i| i.file_hash.clone()).collect();
+    let phashes: Vec<Option<String>> = items.iter().map(|i| i.phash.clone()).collect();
+    let file_types: Vec<String> = items.iter().map(|i| i.file_type.clone()).collect();
+    let mime_types: Vec<Option<String>> = items.iter().map(|i| i.mime_type.clone()).collect();
+    let file_sizes: Vec<i64> = items.iter().map(|i| i.file_size).collect();
+    let widths: Vec<Option<i32>> = items.iter().map(|i| i.width).collect();
+    let heights: Vec<Option<i32>> = items.iter().map(|i| i.height).collect();
+    let durations: Vec<Option<f64>> = items.iter().map(|i| i.duration).collect();
+    let ratings: Vec<String> = items.iter().map(|i| i.rating.clone()).collect();
+    let sources: Vec<Option<String>> = items.iter().map(|i| i.source.clone()).collect();
+    let descriptions: Vec<Option<String>> = items.iter().map(|i| i.description.clone()).collect();
+    let enlarged: Vec<bool> = items.iter().map(|i| i.description_enlarged).collect();
+    let uploaded: Vec<DateTime<Utc>> = items.iter().map(|i| i.uploaded_at.clone()).collect();
+    let custom: Vec<DateTime<Utc>> = items.iter().map(|i| i.custom_date.clone()).collect();
+    let shared: Vec<bool> = items.iter().map(|i| i.is_shared).collect();
+    let share_uuids: Vec<Option<String>> = items.iter().map(|i| i.share_uuid.clone()).collect();
+    let share_ai: Vec<bool> = items.iter().map(|i| i.share_ai_metadata).collect();
+    let share_langs: Vec<Option<String>> = items.iter().map(|i| i.share_language.clone()).collect();
+    let batch_res = sqlx::query_as::<_, (i32, Option<String>)>(
+        "INSERT INTO blombooru_media \
+         (filename, path, transcoded_path, hash, phash, file_type, mime_type, file_size, width, height, duration, \
+          rating, source, description, description_enlarged, uploaded_at, custom_date, is_shared, share_uuid, share_ai_metadata, share_language) \
+         SELECT u.filename, u.path, u.transcoded_path, u.hash, u.phash, u.file_type::filetypeenum, u.mime_type, u.file_size, \
+                u.width, u.height, u.duration, u.rating::ratingenum, u.source, u.description, u.description_enlarged, \
+                u.uploaded_at, u.custom_date, u.is_shared, u.share_uuid, u.share_ai_metadata, u.share_language \
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[], \
+                     $9::int[], $10::int[], $11::double precision[], $12::text[], $13::text[], $14::text[], $15::bool[], \
+                     $16::timestamptz[], $17::timestamptz[], $18::bool[], $19::text[], $20::bool[], $21::text[]) \
+              AS u(filename, path, transcoded_path, hash, phash, file_type, mime_type, file_size, width, height, duration, \
+                   rating, source, description, description_enlarged, uploaded_at, custom_date, is_shared, share_uuid, \
+                   share_ai_metadata, share_language) \
+         RETURNING id, hash",
+    )
+    .bind(&filenames)
+    .bind(&paths)
+    .bind(&transcoded)
+    .bind(&hashes)
+    .bind(&phashes)
+    .bind(&file_types)
+    .bind(&mime_types)
+    .bind(&file_sizes)
+    .bind(&widths)
+    .bind(&heights)
+    .bind(&durations)
+    .bind(&ratings)
+    .bind(&sources)
+    .bind(&descriptions)
+    .bind(&enlarged)
+    .bind(&uploaded)
+    .bind(&custom)
+    .bind(&shared)
+    .bind(&share_uuids)
+    .bind(&share_ai)
+    .bind(&share_langs)
+    .fetch_all(pool)
+    .await;
+    match batch_res {
+        Ok(rows) => {
+            let mut by_hash: HashMap<String, i32> = rows
+                .into_iter()
+                .filter_map(|(id, hash)| hash.map(|h| (h, id)))
+                .collect();
+            let missing: Vec<String> = items
+                .iter()
+                .filter(|i| !by_hash.contains_key(&i.file_hash))
+                .map(|i| i.file_hash.clone())
+                .collect();
+            if !missing.is_empty() {
+                // The insert succeeded, so every row exists; recover ids by
+                // hash rather than treating a mapping miss as a failure and
+                // deleting a file that is already referenced.
+                let rows: Vec<(i32, Option<String>)> =
+                    sqlx::query_as("SELECT id, hash FROM blombooru_media WHERE hash = ANY($1)")
+                        .bind(&missing)
+                        .fetch_all(pool)
+                        .await
+                        .unwrap_or_default();
+                for (id, hash) in rows {
+                    if let Some(hash) = hash {
+                        by_hash.insert(hash, id);
+                    }
+                }
+            }
+            for item in items {
+                if let Some(id) = by_hash.get(&item.file_hash).copied() {
+                    existing_hashes.insert(item.file_hash.clone());
+                    *imported += 1;
+                    inserted.push((item, id));
+                }
+            }
+        }
+        Err(_) => {
+            // One bad row must not fail the whole batch: retry row by row so
+            // each row keeps the old fail/remove-its-own-file semantics.
+            for item in items {
+                match insert_one_media(pool, &item).await {
+                    Ok(id) => {
+                        existing_hashes.insert(item.file_hash.clone());
+                        *imported += 1;
+                        inserted.push((item, id));
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&item.target);
+                    }
+                }
+            }
         }
     }
 }
@@ -1305,7 +1614,7 @@ async fn import_tags_logical(pool: &PgPool, tags: &[Value], aliases: &[Value]) {
 async fn import_media(
     pool: &PgPool,
     state: &Arc<AppState>,
-    archive: &mut zip::ZipArchive<std::fs::File>,
+    zip_path: &Path,
     names: &HashSet<String>,
     names_ordered: &[String],
     media_list: &[Value],
@@ -1323,7 +1632,25 @@ async fn import_media(
     let (mut imported, mut skipped, mut affected_tags) = (0i64, 0i64, HashSet::<i32>::new());
     let mut parent_links: Vec<(i32, String, Option<i32>)> = Vec::new();
 
-    for m in media_list {
+    // Archive order (upstream namelist order), not HashSet order: index the
+    // first matching media entry per file name once instead of scanning the
+    // full entry list for every media record.
+    let mut entry_by_filename: HashMap<String, String> = HashMap::new();
+    for n in names_ordered {
+        if !n.starts_with("media/") {
+            continue;
+        }
+        if let Some(f) = Path::new(n.as_str()).file_name() {
+            entry_by_filename
+                .entry(f.to_string_lossy().into_owned())
+                .or_insert_with(|| n.clone());
+        }
+    }
+
+    // Phase 1: choose the archive entry for each media record that will be
+    // imported (same order and fallbacks as the old inline loop).
+    let mut plans: Vec<(usize, String, String)> = Vec::new();
+    for (idx, m) in media_list.iter().enumerate() {
         let Some(file_hash) = m
             .get("hash")
             .and_then(Value::as_str)
@@ -1332,7 +1659,6 @@ async fn import_media(
             continue;
         };
         if existing_hashes.contains(file_hash) {
-            skipped += 1;
             continue;
         }
         let filename = m
@@ -1351,19 +1677,7 @@ async fn import_media(
                 None
             }
         }
-        .or_else(|| {
-            // Archive order (upstream namelist order), not HashSet order.
-            names_ordered
-                .iter()
-                .find(|n| {
-                    n.starts_with("media/")
-                        && Path::new(n.as_str())
-                            .file_name()
-                            .map(|f| f.to_string_lossy() == filename)
-                            .unwrap_or(false)
-                })
-                .cloned()
-        })
+        .or_else(|| entry_by_filename.get(filename).cloned())
         .or_else(|| {
             let cand = format!("media/{}", filename);
             if names.contains(&cand) {
@@ -1378,29 +1692,96 @@ async fn import_media(
         let Some(rel_dest) = sanitize_rel_dest(&entry_name) else {
             continue;
         };
-        let target = unique_dest(&original_dir.join(&rel_dest));
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let extracted_size = {
-            let entry = archive.by_name(&entry_name);
-            match entry {
-                Ok(mut e) => {
-                    let mut out = match std::fs::File::create(&target) {
-                        Ok(f) => f,
-                        Err(_) => continue,
-                    };
-                    match copy_capped(&mut e, &mut out, MAX_BACKUP_ENTRY_BYTES) {
-                        Ok(n) => n as i64,
-                        Err(_) => {
-                            let _ = std::fs::remove_file(&target);
-                            continue;
-                        }
+        plans.push((idx, entry_name, rel_dest));
+    }
+
+    // Phase 2: ZIP reads and file writes are blocking; run them off the
+    // request task on a second read handle to the same archive file.
+    let zip_path = zip_path.to_path_buf();
+    let extract_root = original_dir.clone();
+    let extracted: HashMap<usize, (PathBuf, i64, String)> =
+        tokio::task::spawn_blocking(move || {
+            let mut out: HashMap<usize, (PathBuf, i64, String)> = HashMap::new();
+            let Ok(file) = std::fs::File::open(&zip_path) else {
+                return out;
+            };
+            let Ok(mut archive) = zip::ZipArchive::new(file) else {
+                return out;
+            };
+            for (idx, entry_name, rel_dest) in plans {
+                let target = unique_dest(&extract_root.join(&rel_dest));
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let Ok(mut e) = archive.by_name(&entry_name) else {
+                    continue;
+                };
+                let Ok(mut out_file) = std::fs::File::create(&target) else {
+                    continue;
+                };
+                match copy_capped(&mut e, &mut out_file, MAX_BACKUP_ENTRY_BYTES) {
+                    Ok(n) => {
+                        out.insert(idx, (target, n as i64, rel_dest));
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&target);
                     }
                 }
-                Err(_) => continue,
             }
+            out
+        })
+        .await
+        .unwrap_or_default();
+    let mut extracted = extracted;
+
+    // Phase 3a: insert media rows in batches. Records are prepared in
+    // archive order; a batch is flushed when full or when the same hash
+    // appears twice (the unique hash index needs the first outcome first).
+    let mut inserted: Vec<(ImportMediaItem, i32)> = Vec::new();
+    let mut batch: Vec<ImportMediaItem> = Vec::new();
+    for (idx, m) in media_list.iter().enumerate() {
+        let Some(file_hash) = m
+            .get("hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
         };
+        if existing_hashes.contains(file_hash) {
+            // A duplicate hash later in the same backup was planned twice
+            // (the set only grows on success): drop the redundant file.
+            if let Some((target, _, _)) = extracted.remove(&idx) {
+                let _ = std::fs::remove_file(&target);
+            }
+            skipped += 1;
+            continue;
+        }
+        if batch.iter().any(|it| it.file_hash.as_str() == file_hash) {
+            flush_media_batch(
+                pool,
+                &mut batch,
+                &mut existing_hashes,
+                &mut imported,
+                &mut inserted,
+            )
+            .await;
+            // The first occurrence is now resolved: skip this duplicate when
+            // it succeeded, otherwise give it its own attempt.
+            if existing_hashes.contains(file_hash) {
+                if let Some((target, _, _)) = extracted.remove(&idx) {
+                    let _ = std::fs::remove_file(&target);
+                }
+                skipped += 1;
+                continue;
+            }
+        }
+        let Some((target, extracted_size, rel_dest)) = extracted.remove(&idx) else {
+            continue;
+        };
+        let filename = m
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or(file_hash);
 
         let file_type = m
             .get("file_type")
@@ -1454,50 +1835,78 @@ async fn import_media(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| filename.to_string());
 
-        let media_id: i32 = match sqlx::query_scalar(
-            "INSERT INTO blombooru_media \
-             (filename, path, transcoded_path, hash, phash, file_type, mime_type, file_size, width, height, duration, \
-              rating, source, description, description_enlarged, uploaded_at, custom_date, is_shared, share_uuid, share_ai_metadata, share_language) \
-             VALUES ($1,$2,$3,$4,$5,$6::filetypeenum,$7,$8,$9,$10,$11,$12::ratingenum,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id",
-        )
-        .bind(&stored_name)
-        .bind(&rel_path)
-        .bind(&transcoded_rel)
-        .bind(file_hash)
-        .bind(normalize_phash(m.get("phash").and_then(Value::as_str)))
-        .bind(file_type)
-        .bind(m.get("mime_type").and_then(Value::as_str))
-        .bind(file_size)
-        .bind(m.get("width").and_then(Value::as_i64).map(|v| v as i32))
-        .bind(m.get("height").and_then(Value::as_i64).map(|v| v as i32))
-        .bind(m.get("duration").and_then(Value::as_f64))
-        .bind(rating)
-        .bind(m.get("source").and_then(Value::as_str))
-        .bind(m.get("description").and_then(Value::as_str))
-        .bind(m.get("description_enlarged").and_then(Value::as_bool).unwrap_or(false))
-        .bind(uploaded_at)
-        .bind(custom_date)
-        .bind(m.get("is_shared").and_then(Value::as_bool).unwrap_or(false))
-        .bind(m.get("share_uuid").and_then(Value::as_str))
-        .bind(m.get("share_ai_metadata").and_then(Value::as_bool).unwrap_or(false))
-        .bind(m.get("share_language").and_then(Value::as_str))
-        .fetch_one(pool)
-        .await
-        {
-            Ok(id) => id,
-            Err(_) => {
-                let _ = std::fs::remove_file(&target);
-                continue;
-            }
-        };
+        batch.push(ImportMediaItem {
+            idx,
+            file_hash: file_hash.to_string(),
+            target,
+            stored_name,
+            rel_path,
+            transcoded_rel,
+            phash: normalize_phash(m.get("phash").and_then(Value::as_str)),
+            file_type: file_type.to_string(),
+            mime_type: m.get("mime_type").and_then(Value::as_str).map(str::to_string),
+            file_size,
+            width: m.get("width").and_then(Value::as_i64).map(|v| v as i32),
+            height: m.get("height").and_then(Value::as_i64).map(|v| v as i32),
+            duration: m.get("duration").and_then(Value::as_f64),
+            rating: rating.to_string(),
+            source: m.get("source").and_then(Value::as_str).map(str::to_string),
+            description: m
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            description_enlarged: m
+                .get("description_enlarged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            uploaded_at,
+            custom_date,
+            is_shared: m.get("is_shared").and_then(Value::as_bool).unwrap_or(false),
+            share_uuid: m
+                .get("share_uuid")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            share_ai_metadata: m
+                .get("share_ai_metadata")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            share_language: m
+                .get("share_language")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+        if batch.len() >= MEDIA_INSERT_BATCH {
+            flush_media_batch(
+                pool,
+                &mut batch,
+                &mut existing_hashes,
+                &mut imported,
+                &mut inserted,
+            )
+            .await;
+        }
+    }
+    flush_media_batch(
+        pool,
+        &mut batch,
+        &mut existing_hashes,
+        &mut imported,
+        &mut inserted,
+    )
+    .await;
 
+    // Phase 3b: post-insert work in archive order (thumbnail, parent links,
+    // tags), using the ids returned by the batched inserts.
+    for (item, media_id) in inserted {
+        let m = &media_list[item.idx];
         // Thumbnail (from transcoded when present, like upstream).
-        let thumb_src = transcoded_rel
+        let thumb_src = item
+            .transcoded_rel
             .as_ref()
             .map(|r| base.join(r.replace('\\', "/")))
             .filter(|p| p.exists())
-            .unwrap_or_else(|| target.clone());
-        let _ = gen_import_thumb(pool, &base, media_id, &thumb_src, file_type).await;
+            .unwrap_or_else(|| item.target.clone());
+        let _ = gen_import_thumb(pool, &base, media_id, &thumb_src, &item.file_type).await;
 
         if let Some(parent_hash) = m
             .get("parent_hash")
@@ -1513,9 +1922,10 @@ async fn import_media(
             ));
         }
 
-        // Tags + implied bookkeeping.
-        let mut implied_by_tid: HashMap<i32, Value> = HashMap::new();
-        let mut link_ids: Vec<i32> = Vec::new();
+        // Tags + implied bookkeeping. Existing names/aliases resolve from
+        // the prefetched maps; unknown names are created in one batch per
+        // media item instead of an insert+select per tag.
+        let mut wanted: Vec<(String, bool, Value)> = Vec::new();
         if let Some(tags_arr) = m.get("tags").and_then(Value::as_array) {
             for entry in tags_arr {
                 let (tname, e_implied, e_by) = if let Some(obj) = entry.as_object() {
@@ -1534,26 +1944,58 @@ async fn import_media(
                 if norm.is_empty() {
                     continue;
                 }
-                let tid = if let Some(id) = all_tags
-                    .get(&norm)
-                    .copied()
-                    .or_else(|| all_aliases.get(&norm).copied())
-                {
-                    Some(id)
-                } else {
-                    get_or_create_tag_id(pool, &norm, &mut all_tags).await
-                };
-                if let Some(tid) = tid {
-                    if !link_ids.contains(&tid) {
-                        link_ids.push(tid);
-                    }
-                    affected_tags.insert(tid);
-                    if e_implied {
-                        implied_by_tid.insert(
-                            tid,
-                            json!(resolve_groups_to_ids(&e_by, &all_tags, &all_aliases)),
-                        );
-                    }
+                wanted.push((norm, e_implied, e_by));
+            }
+        }
+        let missing: Vec<String> = {
+            let mut seen: HashSet<&str> = HashSet::new();
+            wanted
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .filter(|n| {
+                    !all_tags.contains_key(*n)
+                        && !all_aliases.contains_key(*n)
+                        && seen.insert(*n)
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        if !missing.is_empty() {
+            let _ = sqlx::query(
+                "INSERT INTO blombooru_tags (name, category, post_count) \
+                 SELECT u.name, 'general'::tagcategoryenum, 0 FROM UNNEST($1::text[]) AS u(name) \
+                 ON CONFLICT (name) DO NOTHING",
+            )
+            .bind(&missing)
+            .execute(pool)
+            .await;
+            let rows: Vec<(String, i32)> =
+                sqlx::query_as("SELECT name, id FROM blombooru_tags WHERE name = ANY($1)")
+                    .bind(&missing)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap_or_default();
+            for (name, id) in rows {
+                all_tags.insert(name, id);
+            }
+        }
+        let mut implied_by_tid: HashMap<i32, Value> = HashMap::new();
+        let mut link_ids: Vec<i32> = Vec::new();
+        for (norm, e_implied, e_by) in wanted {
+            let tid = all_tags
+                .get(&norm)
+                .copied()
+                .or_else(|| all_aliases.get(&norm).copied());
+            if let Some(tid) = tid {
+                if !link_ids.contains(&tid) {
+                    link_ids.push(tid);
+                }
+                affected_tags.insert(tid);
+                if e_implied {
+                    implied_by_tid.insert(
+                        tid,
+                        json!(resolve_groups_to_ids(&e_by, &all_tags, &all_aliases)),
+                    );
                 }
             }
         }
@@ -1576,19 +2018,33 @@ async fn import_media(
                 }
             }
         }
-        for tid in &link_ids {
-            let imp = implied_by_tid.contains_key(tid);
-            let by = implied_by_tid.get(tid).cloned();
-            let _ = sqlx::query("INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(media_id)
-                .bind(tid)
-                .bind(imp)
-                .bind(by)
-                .execute(pool)
-                .await;
+        if !link_ids.is_empty() {
+            let implied: Vec<bool> = link_ids
+                .iter()
+                .map(|tid| implied_by_tid.contains_key(tid))
+                .collect();
+            let implied_by: Vec<String> = link_ids
+                .iter()
+                .map(|tid| {
+                    implied_by_tid
+                        .get(tid)
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+                        .unwrap_or_default()
+                })
+                .collect();
+            let _ = sqlx::query(
+                "INSERT INTO blombooru_media_tags (media_id, tag_id, implied, implied_by) \
+                 SELECT $1::int, u.tag_id, u.implied, NULLIF(u.implied_by, '')::jsonb \
+                 FROM UNNEST($2::int[], $3::bool[], $4::text[]) AS u(tag_id, implied, implied_by) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(media_id)
+            .bind(&link_ids)
+            .bind(&implied)
+            .bind(&implied_by)
+            .execute(pool)
+            .await;
         }
-        existing_hashes.insert(file_hash.to_string());
-        imported += 1;
     }
 
     if !parent_links.is_empty() {
@@ -1600,17 +2056,32 @@ async fn import_media(
         .unwrap_or_default()
         .into_iter()
         .collect();
+        let mut links: Vec<(i32, Option<i32>, i32)> = Vec::new();
         for (child_id, parent_hash, sort_pos) in parent_links {
             if let Some(pid) = hash_to_id.get(&parent_hash).copied() {
                 if pid != child_id {
-                    let _ = sqlx::query("UPDATE blombooru_media SET parent_id = $1, parent_sort_position = $2 WHERE id = $3")
-                        .bind(pid)
-                        .bind(sort_pos)
-                        .bind(child_id)
-                        .execute(pool)
-                        .await;
+                    links.push((pid, sort_pos, child_id));
                 }
             }
+        }
+        if !links.is_empty() {
+            let parent_ids: Vec<i32> = links.iter().map(|l| l.0).collect();
+            let sort_positions: Vec<i32> = links.iter().map(|l| l.1.unwrap_or(0)).collect();
+            let has_sort: Vec<bool> = links.iter().map(|l| l.1.is_some()).collect();
+            let child_ids: Vec<i32> = links.iter().map(|l| l.2).collect();
+            let _ = sqlx::query(
+                "UPDATE blombooru_media SET parent_id = u.parent_id, \
+                 parent_sort_position = CASE WHEN u.has_sort THEN u.sort_position ELSE NULL END \
+                 FROM UNNEST($1::int[], $2::int[], $3::bool[], $4::int[]) \
+                 AS u(parent_id, sort_position, has_sort, child_id) \
+                 WHERE blombooru_media.id = u.child_id",
+            )
+            .bind(&parent_ids)
+            .bind(&sort_positions)
+            .bind(&has_sort)
+            .bind(&child_ids)
+            .execute(pool)
+            .await;
         }
     }
     let affected: Vec<i32> = affected_tags.into_iter().collect();
@@ -1709,6 +2180,10 @@ async fn import_albums(pool: &PgPool, albums_list: &[Value]) -> Value {
     .unwrap_or_default()
     .into_iter()
     .collect();
+    let mut pending_links: Vec<(i32, i32, DateTime<Utc>, Option<i32>)> = Vec::new();
+    let mut pending_link_updates: HashMap<(i32, i32), i32> = HashMap::new();
+    let mut pending_children: Vec<(i32, i32, Option<i32>)> = Vec::new();
+    let mut pending_child_updates: HashMap<(i32, i32), i32> = HashMap::new();
     for alb in albums_list {
         let id_key = alb
             .get("id")
@@ -1749,24 +2224,9 @@ async fn import_albums(pool: &PgPool, albums_list: &[Value]) -> Value {
             let Some(mid) = hash.and_then(|h| media_map.get(&h).copied()) else {
                 continue;
             };
-            let res = sqlx::query("INSERT INTO blombooru_album_media (album_id, media_id, added_at, sort_position) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(db_id)
-                .bind(mid)
-                .bind(added_at.unwrap_or_else(Utc::now))
-                .bind(sort_pos)
-                .execute(pool)
-                .await;
-            if let Ok(r) = res {
-                if r.rows_affected() > 0 {
-                    links_created += 1;
-                } else if sort_pos.is_some() {
-                    let _ = sqlx::query("UPDATE blombooru_album_media SET sort_position = $1 WHERE album_id = $2 AND media_id = $3")
-                        .bind(sort_pos)
-                        .bind(db_id)
-                        .bind(mid)
-                        .execute(pool)
-                        .await;
-                }
+            pending_links.push((db_id, mid, added_at.unwrap_or_else(Utc::now), sort_pos));
+            if let Some(sp) = sort_pos {
+                pending_link_updates.insert((db_id, mid), sp);
             }
         }
         // Hierarchy (upstream falls back to child_ids only when the
@@ -1801,23 +2261,118 @@ async fn import_albums(pool: &PgPool, albums_list: &[Value]) -> Value {
             if child_db == db_id {
                 continue;
             }
-            let res = sqlx::query("INSERT INTO blombooru_album_hierarchy (parent_album_id, child_album_id, sort_position) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-                .bind(db_id)
-                .bind(child_db)
-                .bind(sort_pos)
-                .execute(pool)
-                .await;
-            if let Ok(r) = res {
-                if r.rows_affected() == 0 && sort_pos.is_some() {
-                    let _ = sqlx::query("UPDATE blombooru_album_hierarchy SET sort_position = $1 WHERE parent_album_id = $2 AND child_album_id = $3")
-                        .bind(sort_pos)
-                        .bind(db_id)
-                        .bind(child_db)
-                        .execute(pool)
-                        .await;
-                }
+            pending_children.push((db_id, child_db, sort_pos));
+            if let Some(sp) = sort_pos {
+                pending_child_updates.insert((db_id, child_db), sp);
             }
         }
+    }
+    if !pending_links.is_empty() {
+        // First occurrence wins for the inserted values; later duplicates
+        // only updated the sort position in the old per-row loop.
+        let mut first: HashMap<(i32, i32), (DateTime<Utc>, Option<i32>)> = HashMap::new();
+        for (album_id, media_id, added_at, sort_position) in pending_links {
+            first
+                .entry((album_id, media_id))
+                .or_insert((added_at, sort_position));
+        }
+        let mut rows: Vec<(i32, i32, DateTime<Utc>, Option<i32>)> = first
+            .into_iter()
+            .map(|((a, m), (at, sp))| (a, m, at, sp))
+            .collect();
+        rows.sort_by_key(|(a, m, _, _)| (*a, *m));
+        let album_ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
+        let media_ids: Vec<i32> = rows.iter().map(|r| r.1).collect();
+        let added_ats: Vec<DateTime<Utc>> = rows.iter().map(|r| r.2).collect();
+        let sort_positions: Vec<i32> = rows.iter().map(|r| r.3.unwrap_or(0)).collect();
+        let has_sort: Vec<bool> = rows.iter().map(|r| r.3.is_some()).collect();
+        let res = sqlx::query(
+            "INSERT INTO blombooru_album_media (album_id, media_id, added_at, sort_position) \
+             SELECT u.album_id, u.media_id, u.added_at, CASE WHEN u.has_sort THEN u.sort_position ELSE NULL END \
+             FROM UNNEST($1::int[], $2::int[], $3::timestamptz[], $4::int[], $5::bool[]) \
+             AS u(album_id, media_id, added_at, sort_position, has_sort) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&album_ids)
+        .bind(&media_ids)
+        .bind(&added_ats)
+        .bind(&sort_positions)
+        .bind(&has_sort)
+        .execute(pool)
+        .await;
+        if let Ok(r) = res {
+            links_created += r.rows_affected() as i64;
+        }
+    }
+    if !pending_link_updates.is_empty() {
+        let mut ups: Vec<(i32, i32, i32)> = pending_link_updates
+            .into_iter()
+            .map(|((a, m), sp)| (a, m, sp))
+            .collect();
+        ups.sort();
+        let album_ids: Vec<i32> = ups.iter().map(|u| u.0).collect();
+        let media_ids: Vec<i32> = ups.iter().map(|u| u.1).collect();
+        let sort_positions: Vec<i32> = ups.iter().map(|u| u.2).collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_album_media SET sort_position = u.sort_position \
+             FROM UNNEST($1::int[], $2::int[], $3::int[]) AS u(album_id, media_id, sort_position) \
+             WHERE blombooru_album_media.album_id = u.album_id \
+             AND blombooru_album_media.media_id = u.media_id",
+        )
+        .bind(&album_ids)
+        .bind(&media_ids)
+        .bind(&sort_positions)
+        .execute(pool)
+        .await;
+    }
+    if !pending_children.is_empty() {
+        let mut first: HashMap<(i32, i32), Option<i32>> = HashMap::new();
+        for (parent_id, child_id, sort_position) in pending_children {
+            first.entry((parent_id, child_id)).or_insert(sort_position);
+        }
+        let mut rows: Vec<(i32, i32, Option<i32>)> = first
+            .into_iter()
+            .map(|((p, c), sp)| (p, c, sp))
+            .collect();
+        rows.sort();
+        let parents: Vec<i32> = rows.iter().map(|r| r.0).collect();
+        let children: Vec<i32> = rows.iter().map(|r| r.1).collect();
+        let sort_positions: Vec<i32> = rows.iter().map(|r| r.2.unwrap_or(0)).collect();
+        let has_sort: Vec<bool> = rows.iter().map(|r| r.2.is_some()).collect();
+        let _ = sqlx::query(
+            "INSERT INTO blombooru_album_hierarchy (parent_album_id, child_album_id, sort_position) \
+             SELECT u.parent_id, u.child_id, CASE WHEN u.has_sort THEN u.sort_position ELSE NULL END \
+             FROM UNNEST($1::int[], $2::int[], $3::int[], $4::bool[]) \
+             AS u(parent_id, child_id, sort_position, has_sort) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&parents)
+        .bind(&children)
+        .bind(&sort_positions)
+        .bind(&has_sort)
+        .execute(pool)
+        .await;
+    }
+    if !pending_child_updates.is_empty() {
+        let mut ups: Vec<(i32, i32, i32)> = pending_child_updates
+            .into_iter()
+            .map(|((p, c), sp)| (p, c, sp))
+            .collect();
+        ups.sort();
+        let parents: Vec<i32> = ups.iter().map(|u| u.0).collect();
+        let children: Vec<i32> = ups.iter().map(|u| u.1).collect();
+        let sort_positions: Vec<i32> = ups.iter().map(|u| u.2).collect();
+        let _ = sqlx::query(
+            "UPDATE blombooru_album_hierarchy SET sort_position = u.sort_position \
+             FROM UNNEST($1::int[], $2::int[], $3::int[]) AS u(parent_id, child_id, sort_position) \
+             WHERE blombooru_album_hierarchy.parent_album_id = u.parent_id \
+             AND blombooru_album_hierarchy.child_album_id = u.child_id",
+        )
+        .bind(&parents)
+        .bind(&children)
+        .bind(&sort_positions)
+        .execute(pool)
+        .await;
     }
     recalculate_all_album_metrics(pool).await;
     json!({"albums_created": created, "albums_existing": existing, "links_created": links_created})
@@ -2206,6 +2761,27 @@ async fn import_settings(
     json!({"imported": true, "keys": keys, "custom_background_file_restored": bg_file_restored})
 }
 
+/// Read one text entry from a backup ZIP with the import-side size cap.
+fn read_zip_text_entry(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap_msg: &str,
+) -> Result<Option<String>, String> {
+    let mut text = String::new();
+    if let Ok(mut e) = archive.by_name(name) {
+        if let Ok(n) = e
+            .by_ref()
+            .take(MAX_BACKUP_TEXT_BYTES + 1)
+            .read_to_string(&mut text)
+        {
+            if n as u64 > MAX_BACKUP_TEXT_BYTES {
+                return Err(cap_msg.to_string());
+            }
+        }
+    }
+    Ok(Some(text))
+}
+
 /// Full restore. Returns Ok(stats-value) or Err(detail) for a 400 response.
 /// The archive is read from a seekable temp file on disk (streamed there
 /// by the import handlers), never fully buffered in RAM.
@@ -2230,37 +2806,50 @@ pub(crate) async fn import_full_backup(
     }
     let names_set: HashSet<String> = names.iter().cloned().collect();
 
+    let want_tags = names_set.contains("tags.csv");
+    let want_json = names_set.contains("backup.json");
     let mut tag_stats = json!({});
-    if names_set.contains("tags.csv") {
-        let mut text = String::new();
-        if let Ok(mut e) = archive.by_name("tags.csv") {
-            if let Ok(n) = e
-                .by_ref()
-                .take(MAX_BACKUP_TEXT_BYTES + 1)
-                .read_to_string(&mut text)
-            {
-                if n as u64 > MAX_BACKUP_TEXT_BYTES {
-                    return Err("tags.csv exceeds maximum size".into());
-                }
-            }
-        }
+    if want_tags {
+        // Reading (and inflating) entries from the ZIP is blocking work.
+        let zip_path = zip_path.to_path_buf();
+        let text = match tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let file =
+                std::fs::File::open(&zip_path).map_err(|_| "Invalid ZIP file".to_string())?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|_| "Invalid ZIP file".to_string())?;
+            read_zip_text_entry(&mut archive, "tags.csv", "tags.csv exceeds maximum size")
+                .map(|t| t.unwrap_or_default())
+        })
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(detail)) => return Err(detail),
+            Err(_) => return Err("Invalid ZIP file".into()),
+        };
         tag_stats = import_tags_csv_text(pool.clone(), &text).await;
     }
 
     let mut backup_data = json!({});
-    if names_set.contains("backup.json") {
-        let mut text = String::new();
-        if let Ok(mut e) = archive.by_name("backup.json") {
-            if let Ok(n) = e
-                .by_ref()
-                .take(MAX_BACKUP_TEXT_BYTES + 1)
-                .read_to_string(&mut text)
-            {
-                if n as u64 > MAX_BACKUP_TEXT_BYTES {
-                    return Err("backup.json exceeds maximum size".into());
-                }
-            }
-        }
+    if want_json {
+        let zip_path = zip_path.to_path_buf();
+        let text = match tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let file =
+                std::fs::File::open(&zip_path).map_err(|_| "Invalid ZIP file".to_string())?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|_| "Invalid ZIP file".to_string())?;
+            read_zip_text_entry(
+                &mut archive,
+                "backup.json",
+                "backup.json exceeds maximum size",
+            )
+            .map(|t| t.unwrap_or_default())
+        })
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(detail)) => return Err(detail),
+            Err(_) => return Err("Invalid ZIP file".into()),
+        };
         backup_data = serde_json::from_str::<Value>(&text)
             .map_err(|e| format!("Error parsing backup.json: {}", e))?;
     }
@@ -2296,7 +2885,7 @@ pub(crate) async fn import_full_backup(
     let media_stats = if media_list.is_empty() {
         json!({"imported": 0, "skipped": 0, "total": 0})
     } else {
-        import_media(pool, state, &mut archive, &names_set, &names, &media_list).await
+        import_media(pool, state, zip_path, &names_set, &names, &media_list).await
     };
 
     let albums_list = backup_data

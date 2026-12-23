@@ -307,6 +307,52 @@ struct RuleLite {
     implied_ids: Vec<i32>,
 }
 
+/// Read-only view over an implication rule so expansion can run directly on
+/// a cached catalog without deep-cloning every rule first.
+trait RuleView {
+    fn id(&self) -> i32;
+    fn target_ids(&self) -> &[i32];
+    fn patterns(&self) -> &[String];
+    fn implied_ids(&self) -> &[i32];
+}
+
+impl RuleView for RuleLite {
+    fn id(&self) -> i32 {
+        self.id
+    }
+    fn target_ids(&self) -> &[i32] {
+        &self.target_ids
+    }
+    fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+    fn implied_ids(&self) -> &[i32] {
+        &self.implied_ids
+    }
+}
+
+struct BorrowedRule<'a> {
+    id: i32,
+    target_ids: &'a [i32],
+    patterns: &'a [String],
+    implied_ids: &'a [i32],
+}
+
+impl RuleView for BorrowedRule<'_> {
+    fn id(&self) -> i32 {
+        self.id
+    }
+    fn target_ids(&self) -> &[i32] {
+        self.target_ids
+    }
+    fn patterns(&self) -> &[String] {
+        self.patterns
+    }
+    fn implied_ids(&self) -> &[i32] {
+        self.implied_ids
+    }
+}
+
 async fn load_rules(pool: &PgPool) -> Vec<RuleLite> {
     let pattern_rows: Vec<(i32, Option<Value>)> = sqlx::query_as(
         "SELECT id, target_tag_patterns FROM blombooru_tag_implications ORDER BY id",
@@ -446,11 +492,31 @@ fn build_rule_trigger_groups(
 /// `seed_lower`, when present, restricts firing to groups touching a seed
 /// (the seed set grows with newly implied tags, as upstream).
 /// Returns (sorted implied tag names, implied_by keyed by implied name).
-fn expand_pure(
+fn expand_pure<R: RuleView>(
     initial_names_lower: &HashSet<String>,
     seed_lower: Option<&HashSet<String>>,
-    rules: &[RuleLite],
+    rules: &[R],
     name_by_id: &HashMap<i32, String>,
+    max_depth: usize,
+) -> (Vec<String>, HashMap<String, Vec<Vec<String>>>) {
+    expand_pure_with(
+        initial_names_lower,
+        seed_lower,
+        rules,
+        name_by_id,
+        None,
+        max_depth,
+    )
+}
+
+/// Same as [`expand_pure`], but callers resolving many items against one
+/// catalog can reuse a precomputed lowercase-name -> id map.
+fn expand_pure_with<R: RuleView>(
+    initial_names_lower: &HashSet<String>,
+    seed_lower: Option<&HashSet<String>>,
+    rules: &[R],
+    name_by_id: &HashMap<i32, String>,
+    lower_to_id: Option<&HashMap<String, i32>>,
     max_depth: usize,
 ) -> (Vec<String>, HashMap<String, Vec<Vec<String>>>) {
     if initial_names_lower.is_empty() {
@@ -463,10 +529,17 @@ fn expand_pure(
             return (Vec::new(), HashMap::new());
         }
     }
-    let lower_to_id: HashMap<String, i32> = name_by_id
-        .iter()
-        .map(|(id, n)| (n.to_lowercase(), *id))
-        .collect();
+    let lower_to_id_owned: HashMap<String, i32>;
+    let lower_to_id: &HashMap<String, i32> = match lower_to_id {
+        Some(map) => map,
+        None => {
+            lower_to_id_owned = name_by_id
+                .iter()
+                .map(|(id, n)| (n.to_lowercase(), *id))
+                .collect();
+            &lower_to_id_owned
+        }
+    };
     let mut active_ids: HashSet<i32> = HashSet::new();
     let mut active_names: HashSet<String> = HashSet::new();
     for n in initial_names_lower {
@@ -488,18 +561,18 @@ fn expand_pure(
         let mut newly_implied_ids: HashSet<i32> = HashSet::new();
         let mut added_any_attribution = false;
         for rule in rules {
-            if applied.contains(&rule.id) {
+            if applied.contains(&rule.id()) {
                 continue;
             }
             // Firing conditions (upstream): target-tag rules need every
             // target active; pattern constraints need a match per pattern.
-            if !rule.target_ids.is_empty()
-                && !rule.target_ids.iter().all(|t| active_ids.contains(t))
+            if !rule.target_ids().is_empty()
+                && !rule.target_ids().iter().all(|t| active_ids.contains(t))
             {
                 continue;
             }
-            if !rule.patterns.is_empty()
-                && !rule.patterns.iter().all(|pat| {
+            if !rule.patterns().is_empty()
+                && !rule.patterns().iter().all(|pat| {
                     let pat_l = pat.to_lowercase();
                     active_names
                         .iter()
@@ -508,22 +581,22 @@ fn expand_pure(
             {
                 continue;
             }
-            if rule.target_ids.is_empty() && rule.patterns.is_empty() {
+            if rule.target_ids().is_empty() && rule.patterns().is_empty() {
                 continue;
             }
             let base_names: Vec<String> = rule
-                .target_ids
+                .target_ids()
                 .iter()
                 .filter_map(|t| name_by_id.get(t).cloned())
                 .collect();
-            let mut groups = build_rule_trigger_groups(&base_names, &rule.patterns, &active_names);
+            let mut groups = build_rule_trigger_groups(&base_names, rule.patterns(), &active_names);
             if let Some(elig) = &eligible {
                 groups.retain(|g| g.iter().any(|n| elig.contains(&n.to_lowercase())));
             }
             if groups.is_empty() {
                 continue;
             }
-            applied.insert(rule.id);
+            applied.insert(rule.id());
             let mut rule_ancestors: HashSet<String> = HashSet::new();
             for grp in &groups {
                 for trig in grp {
@@ -533,7 +606,7 @@ fn expand_pure(
                     }
                 }
             }
-            for iid in &rule.implied_ids {
+            for iid in rule.implied_ids() {
                 let Some(iname) = name_by_id.get(iid) else {
                     continue;
                 };
@@ -903,48 +976,53 @@ pub(crate) async fn batch_resolve_combined_tags(
         }
     }
 
-    // 2. Canonical names + existing-tag casing map.
-    let mut existing_by_name: HashMap<String, String> = HashMap::new();
+    // 2. Canonical names + existing-tag casing lookups. These borrow the
+    // cached catalog rows instead of copying every tag name into a fresh map
+    // on each request; alias targets not backed by a tag row are kept in a
+    // small side map (rows take precedence, as before).
+    let mut alias_targets: HashMap<String, String> = HashMap::new();
     for target in alias_map.values() {
-        existing_by_name.insert(target.to_lowercase(), target.clone());
+        alias_targets.insert(target.to_lowercase(), target.clone());
     }
-    for raw in &all_raw {
-        if let Some(idx) = catalog.by_name_lower.get(raw) {
-            let t = &catalog.rows[*idx];
-            existing_by_name.insert(raw.clone(), t.1.clone());
-        }
-    }
-    for row in &catalog.rows {
-        existing_by_name.insert(row.1.to_lowercase(), row.1.clone());
-    }
-    let rules: Vec<RuleLite> = catalog
+    let existing_name = |key: &str| -> Option<String> {
+        catalog
+            .by_name_lower
+            .get(key)
+            .map(|idx| catalog.rows[*idx].1.clone())
+            .or_else(|| alias_targets.get(key).cloned())
+    };
+    let normalized_patterns: Vec<Vec<String>> = catalog
         .rules
         .iter()
+        .map(|r| r.patterns.iter().map(|p| p.to_lowercase()).collect())
+        .collect();
+    let rules: Vec<BorrowedRule<'_>> = catalog
+        .rules
+        .iter()
+        .zip(normalized_patterns.iter())
         .enumerate()
-        .map(|(i, r)| RuleLite {
+        .map(|(i, (r, patterns))| BorrowedRule {
             id: i as i32,
-            target_ids: r.target_ids.clone(),
-            patterns: r.patterns.clone(),
-            implied_ids: r.implied_ids.clone(),
+            target_ids: &r.target_ids,
+            patterns: patterns.as_slice(),
+            implied_ids: &r.implied_ids,
         })
         .collect();
-    let name_by_id: HashMap<i32, String> = catalog.name_by_id.clone();
+    let lower_to_id: HashMap<String, i32> = catalog
+        .name_by_id
+        .iter()
+        .map(|(id, n)| (n.to_lowercase(), *id))
+        .collect();
 
     let canonical_current = |raw: &str| -> String {
         let clean = raw.trim().replace(' ', "_");
         let norm = clean.to_lowercase();
         let raw_lower = raw.trim().to_lowercase();
         if let Some(target) = alias_map.get(&norm).or_else(|| alias_map.get(&raw_lower)) {
-            return existing_by_name
-                .get(&target.to_lowercase())
-                .cloned()
-                .unwrap_or_else(|| target.clone());
+            return existing_name(&target.to_lowercase()).unwrap_or_else(|| target.clone());
         }
-        if let Some(c) = existing_by_name
-            .get(&norm)
-            .or_else(|| existing_by_name.get(&raw_lower))
-        {
-            return c.clone();
+        if let Some(c) = existing_name(&norm).or_else(|| existing_name(&raw_lower)) {
+            return c;
         }
         clean
     };
@@ -953,12 +1031,9 @@ pub(crate) async fn batch_resolve_combined_tags(
         let norm = clean.to_lowercase();
         let raw_lower = raw.trim().to_lowercase();
         if let Some(target) = alias_map.get(&norm).or_else(|| alias_map.get(&raw_lower)) {
-            return existing_by_name.get(&target.to_lowercase()).cloned();
+            return existing_name(&target.to_lowercase());
         }
-        existing_by_name
-            .get(&norm)
-            .or_else(|| existing_by_name.get(&raw_lower))
-            .cloned()
+        existing_name(&norm).or_else(|| existing_name(&raw_lower))
     };
 
     let mut results = serde_json::Map::new();
@@ -1004,11 +1079,17 @@ pub(crate) async fn batch_resolve_combined_tags(
             .chain(resolved_new.iter().cloned())
             .collect();
         let initial_lower: HashSet<String> = combined.iter().map(|c| c.to_lowercase()).collect();
-        let (implied_names, raw_implied_by) =
-            expand_pure(&initial_lower, None, &rules, &name_by_id, 10);
+        let (implied_names, raw_implied_by) = expand_pure_with(
+            &initial_lower,
+            None,
+            &rules,
+            &catalog.name_by_id,
+            Some(&lower_to_id),
+            10,
+        );
 
-        // DB casing for implied tags is already in `existing_by_name`
-        // (seeded from the full tag load above).
+        // DB casing for implied tags is resolved through the cached catalog
+        // (rows first, then alias targets).
 
         let mut resolved_implied: Vec<String> = Vec::new();
         let mut item_implied_by = serde_json::Map::new();
@@ -1024,9 +1105,9 @@ pub(crate) async fn batch_resolve_combined_tags(
             }
             let norm = clean.to_lowercase();
             let canonical = if let Some(target) = alias_map.get(&norm) {
-                existing_by_name.get(&target.to_lowercase()).cloned()
+                existing_name(&target.to_lowercase())
             } else {
-                existing_by_name.get(&norm).cloned()
+                existing_name(&norm)
             };
             let Some(canonical) = canonical else {
                 continue;

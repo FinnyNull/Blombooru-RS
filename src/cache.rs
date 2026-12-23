@@ -26,17 +26,29 @@ pub const ALL_PREFIXES: &[&str] = &[
     "autocomplete",
     "album_tree",
     "album_autocomplete",
+    "albums_list",
+    "album_detail",
+    "album_contents",
     "page",
 ];
 
 const REDIS_TTL_SECS: usize = 3600;
-// Kept very short: the in-process layer cannot be invalidated by another
+// With Redis connected, the in-process layer cannot be invalidated by another
 // process sharing the same database (e.g. upstream Python deleting a post),
-// so cross-process changes must become visible almost immediately. Redis
-// (when connected) is the shared layer both apps invalidate coherently.
-const L1_TTL: Duration = Duration::from_secs(1);
+// so cross-process changes must become visible almost immediately. Redis is
+// the shared layer both apps invalidate coherently.
+const L1_TTL_REDIS: Duration = Duration::from_secs(1);
+// Redis disabled: this process is the only cache owner and every write path
+// invalidates by prefix, so a longer L1 TTL is safe (misses still revalidate
+// against the database) and avoids re-running identical queries every second.
+const L1_TTL_LOCAL: Duration = Duration::from_secs(30);
 const L1_MAX_ENTRIES: usize = 1024;
 const L1_MAX_BYTES: usize = 64 * 1024 * 1024;
+// How long an identical request waits for the task already computing a miss
+// before giving up and doing the work itself.
+const FLIGHT_WAIT: Duration = Duration::from_secs(10);
+// Poll slice while waiting on an in-flight miss (see get_bytes_coalesced).
+const FLIGHT_POLL: Duration = Duration::from_millis(250);
 
 struct Entry {
     body: Bytes,
@@ -44,10 +56,37 @@ struct Entry {
     created: Instant,
 }
 
+type Flights = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>;
+
+/// Held by the task computing a cache miss; dropping it wakes identical
+/// waiters and clears the in-flight marker.
+pub struct FlightGuard {
+    flights: Flights,
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.flights.lock() {
+            if map
+                .get(&self.key)
+                .map(|n| Arc::ptr_eq(n, &self.notify))
+                .unwrap_or(false)
+            {
+                map.remove(&self.key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub struct Cache {
     conn: Option<redis::aio::ConnectionManager>,
     l1: Arc<RwLock<HashMap<String, Entry>>>,
+    ttl: Duration,
+    flights: Flights,
 }
 
 fn percent_encode(s: &str) -> String {
@@ -79,6 +118,8 @@ impl Cache {
         Cache {
             conn: None,
             l1: Arc::new(RwLock::new(HashMap::new())),
+            ttl: L1_TTL_LOCAL,
+            flights: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -97,6 +138,8 @@ impl Cache {
         Some(Cache {
             conn: Some(conn),
             l1: Arc::new(RwLock::new(HashMap::new())),
+            ttl: L1_TTL_REDIS,
+            flights: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -137,7 +180,7 @@ impl Cache {
             key,
             Entry {
                 body,
-                expires: now + L1_TTL,
+                expires: now + self.ttl,
                 created: now,
             },
         );
@@ -164,6 +207,95 @@ impl Cache {
     pub async fn get(&self, key: &str) -> Option<Value> {
         let body = self.get_bytes(key).await?;
         serde_json::from_slice(&body).ok()
+    }
+
+    /// Like [`get_bytes`](Self::get_bytes), but coalesces identical misses:
+    /// only one caller computes a given key while the others wait for it.
+    /// Returns `(cached, guard)`; `guard` must stay alive until the computed
+    /// value has been stored (its drop wakes the waiters).
+    pub async fn get_bytes_coalesced(
+        &self,
+        key: &str,
+    ) -> (Option<Bytes>, Option<FlightGuard>) {
+        if let Some(body) = self.get_bytes(key).await {
+            return (Some(body), None);
+        }
+        // Resolve the in-flight marker in its own scope: keeping the
+        // MutexGuard in the same scope as the wait below makes the future
+        // !Send (the guard is considered live across the await).
+        enum FlightAction {
+            Wait(Arc<tokio::sync::Notify>),
+            Lead(Arc<tokio::sync::Notify>),
+        }
+        let action = {
+            let mut flights = match self.flights.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            match flights.get(key) {
+                Some(existing) => FlightAction::Wait(existing.clone()),
+                None => {
+                    let n = Arc::new(tokio::sync::Notify::new());
+                    flights.insert(key.to_string(), n.clone());
+                    FlightAction::Lead(n)
+                }
+            }
+        };
+        let notify = match action {
+            FlightAction::Wait(existing) => {
+                // Re-check after grabbing the marker: the leader may have
+                // stored the value between our miss and this lookup.
+                if let Some(body) = self.l1_get(key) {
+                    return (Some(body), None);
+                }
+                // Poll in short slices instead of one long wait: a missed
+                // notification (leader finishing right as we register)
+                // then costs at most one slice, not the whole timeout.
+                let deadline = Instant::now() + FLIGHT_WAIT;
+                while Instant::now() < deadline {
+                    let _ = tokio::time::timeout(FLIGHT_POLL, existing.notified()).await;
+                    if let Some(body) = self.l1_get(key) {
+                        return (Some(body), None);
+                    }
+                    let still_running = self
+                        .flights
+                        .lock()
+                        .map(|m| {
+                            m.get(key)
+                                .map(|n| Arc::ptr_eq(n, &existing))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if !still_running {
+                        break;
+                    }
+                }
+                // Leader gave up without storing: take over.
+                let mut flights = match self.flights.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if flights
+                    .get(key)
+                    .map(|n| Arc::ptr_eq(n, &existing))
+                    .unwrap_or(false)
+                {
+                    flights.remove(key);
+                }
+                let n = Arc::new(tokio::sync::Notify::new());
+                flights.insert(key.to_string(), n.clone());
+                n
+            }
+            FlightAction::Lead(n) => n,
+        };
+        (
+            None,
+            Some(FlightGuard {
+                flights: self.flights.clone(),
+                key: key.to_string(),
+                notify,
+            }),
+        )
     }
 
     pub async fn set_bytes(&self, key: &str, body: Bytes) {

@@ -13,6 +13,9 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Legacy PBKDF2 iteration count (upstream format, still accepted on verify).
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
@@ -111,6 +114,84 @@ pub fn password_hash_needs_upgrade(stored: &str) -> bool {
 /// password check (no user-enumeration timing oracle).
 pub fn verify_password_dummy(plain: &str) {
     let _ = verify_password(plain, DUMMY_PASSWORD_HASH);
+}
+
+// ----- blocking-pool wrappers -------------------------------------------------
+// PBKDF2 at 600k iterations takes hundreds of milliseconds: it must never run
+// on a Tokio worker thread.
+
+/// [`hash_password`] on the blocking pool.
+pub async fn hash_password_async(password: String) -> String {
+    let fallback = password.clone();
+    match tokio::task::spawn_blocking(move || hash_password(&password)).await {
+        Ok(hash) => hash,
+        // Only on panic/cancellation of the blocking task.
+        Err(_) => hash_password(&fallback),
+    }
+}
+
+/// [`verify_password`] on the blocking pool.
+pub async fn verify_password_async(plain: String, stored: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_password(&plain, &stored))
+        .await
+        .unwrap_or(false)
+}
+
+/// [`verify_password_dummy`] on the blocking pool.
+pub async fn verify_password_dummy_async(plain: String) {
+    let _ = tokio::task::spawn_blocking(move || verify_password_dummy(&plain)).await;
+}
+
+// ----- token-version lookup cache --------------------------------------------
+
+const TOKEN_VERSION_TTL: Duration = Duration::from_secs(5);
+const TOKEN_VERSION_MAX_ENTRIES: usize = 1024;
+
+fn token_version_cache() -> &'static Mutex<HashMap<String, (i32, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (i32, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Current `token_version` for a user, cached for a few seconds. The
+/// per-request revocation check would otherwise cost a database round-trip on
+/// every authenticated request. Credential changes bump the version and call
+/// [`invalidate_token_version_cache`], so revocation is immediate in-process;
+/// the short TTL bounds staleness across processes.
+pub async fn current_token_version(pool: &sqlx::PgPool, username: &str) -> Option<i32> {
+    if let Ok(cache) = token_version_cache().lock() {
+        if let Some((version, at)) = cache.get(username) {
+            if at.elapsed() < TOKEN_VERSION_TTL {
+                return Some(*version);
+            }
+        }
+    }
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
+    )
+    .bind(username)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (version,) = row?;
+    if let Ok(mut cache) = token_version_cache().lock() {
+        if cache.len() >= TOKEN_VERSION_MAX_ENTRIES {
+            cache.retain(|_, (_, at)| at.elapsed() < TOKEN_VERSION_TTL);
+            if cache.len() >= TOKEN_VERSION_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(username.to_string(), (version, Instant::now()));
+    }
+    Some(version)
+}
+
+/// Drop cached token versions after a credential change (password reset,
+/// explicit session revocation).
+pub fn invalidate_token_version_cache() {
+    if let Ok(mut cache) = token_version_cache().lock() {
+        cache.clear();
+    }
 }
 
 /// Generate a one-time password-reset token (64 hex chars, 256 bits).

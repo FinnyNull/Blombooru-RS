@@ -1175,13 +1175,21 @@ pub(crate) fn parse_png_text_ordered(path: &std::path::Path) -> Vec<(String, Str
         }
     };
     let mut out = Vec::new();
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(mut f) = std::fs::File::open(path) else {
         return out;
     };
-    if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
+    // Check the 8-byte PNG signature before reading the rest: this parser is
+    // also called for non-PNG files, and reading whole JXL/AVIF/PSD files just
+    // to reject them spiked memory.
+    let mut sig = [0u8; 8];
+    if f.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
         return out;
     }
-    let mut pos = 8usize;
+    let mut data = Vec::new();
+    if f.read_to_end(&mut data).is_err() {
+        return out;
+    }
+    let mut pos = 0usize;
     while pos + 8 <= data.len() {
         let len =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
@@ -3144,7 +3152,12 @@ pub async fn ai_tagger_jobs_list(
         return r;
     }
     let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
-    Json(ai_tagger::list_jobs(&jobs_dir)).into_response()
+    // Directory scans + JSON parsing of every job's meta.json are blocking
+    // file I/O; keep them off the async runtime.
+    let jobs = tokio::task::spawn_blocking(move || ai_tagger::list_jobs(&jobs_dir))
+        .await
+        .unwrap_or_else(|_| json!({"jobs": [], "active_count": 0, "banner_jobs": []}));
+    Json(jobs).into_response()
 }
 
 pub async fn custom_background_file(
@@ -4350,8 +4363,9 @@ pub async fn ai_tagger_predict_stream(
                 tags.iter().map(|t| t.row.name.to_lowercase()).collect(),
             );
         }
+        let basics = ai_tagger::fetch_media_basics(pool, &media_ids).await;
         for media_id in &media_ids {
-            match fetch_media_by_id(pool, *media_id).await {
+            match basics.get(media_id) {
                 Some(row)
                     if ai_tagger::find_media_file(
                         &original_dir,
@@ -5268,8 +5282,31 @@ pub async fn ai_tagger_job_results(
         return r;
     }
     let jobs_dir = state.settings.read().await.ai_tagger_jobs_dir();
-    match ai_tagger::get_job_results(&jobs_dir, &job_id) {
-        Some(data) => Json(data).into_response(),
+    // Parsing the full results.jsonl is blocking file I/O: run it off the
+    // async runtime, and optionally page the results array (?limit=&offset=)
+    // without changing the default full response.
+    let data = tokio::task::spawn_blocking(move || ai_tagger::get_job_results(&jobs_dir, &job_id))
+        .await
+        .unwrap_or(None);
+    let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok());
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    match data {
+        Some(mut data) => {
+            if let Some(limit) = limit {
+                if let Some(arr) = data.get_mut("results").and_then(Value::as_array_mut) {
+                    let total = arr.len();
+                    *arr = arr.iter().skip(offset).take(limit).cloned().collect();
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("results_total".into(), json!(total));
+                        obj.insert("offset".into(), json!(offset));
+                    }
+                }
+            }
+            Json(data).into_response()
+        }
         None => err(StatusCode::NOT_FOUND, "admin.ai_tagger.error_job_not_found"),
     }
 }

@@ -17,6 +17,12 @@ class BulkTagModalBase {
         this.selectedItems = new Set();
         this.itemsData = [];
 
+        // Virtualized review list (see renderItems)
+        this._virtState = null;
+        this._virtEstimateHeight = 140;
+        this._virtOverscan = 5;
+        this._virtRafPending = false;
+
         // Cancellation support
         this.abortController = null;
         this.activeReader = null;
@@ -303,7 +309,7 @@ class BulkTagModalBase {
                     <p class="text-secondary text-xs sm:text-sm">${window.i18n.t('bulk_modal.messages.review_tags')}</p>
                     ${this.getHideImpliedCheckboxHTML()}
                 </div>
-                <div class="${prefix}-items space-y-3 overflow-y-auto flex-1 -mx-4 px-4 pb-2" style="overscroll-behavior: contain;"></div>
+                <div class="${prefix}-items overflow-y-auto flex-1 -mx-4 px-4 pb-2" style="overscroll-behavior: contain;"></div>
             </div>
         `;
     }
@@ -897,6 +903,9 @@ class BulkTagModalBase {
         if (itemsContainer) itemsContainer.innerHTML = '';
         if (hideImpliedCb) hideImpliedCb.checked = this.isHideImpliedEnabled();
 
+        // Cancel any chunked render still queued from a previous session.
+        this._itemsRenderToken = (this._itemsRenderToken || 0) + 1;
+        this._virtState = null;
         this.itemsData = [];
     }
 
@@ -907,6 +916,12 @@ class BulkTagModalBase {
             const el = this.modalElement?.querySelector(`.${prefix}-${s}`);
             if (el) el.style.display = (s === state) ? 'flex' : 'none';
         });
+
+        if (state === 'content' && this._virtState) {
+            // The list may have been rendered while the modal was hidden
+            // (clientHeight 0); re-measure once it is visible.
+            this._requestFrame(() => this._updateVirtualWindow(true));
+        }
     }
 
     showError(message) {
@@ -1262,6 +1277,8 @@ class BulkTagModalBase {
                     <div class="flex gap-3 sm:block flex-shrink-0">
                         <img src="/api/media/${item.mediaId}/thumbnail" 
                              alt="" 
+                             loading="lazy"
+                             decoding="async"
                              class="w-16 h-16 sm:w-20 sm:h-20 object-cover flex-shrink-0 item-thumbnail cursor-pointer"
                              onerror="this.src='/static/images/no-thumbnail.png'">
                         
@@ -1302,10 +1319,285 @@ class BulkTagModalBase {
         if (!container) return;
 
         container.scrollTop = 0;
-        const html = this.itemsData.map((item, index) => this.renderItem(item, index)).join('');
-        container.innerHTML = html;
-        const inputs = container.querySelectorAll(`.${prefix}-input`);
-        inputs.forEach(input => this.triggerValidation(input));
+
+        const token = (this._itemsRenderToken || 0) + 1;
+        this._itemsRenderToken = token;
+
+        container.innerHTML = '';
+        const topSpacer = document.createElement('div');
+        topSpacer.setAttribute('aria-hidden', 'true');
+        topSpacer.style.cssText = 'height: 0px; margin: 0; padding: 0;';
+        const bottomSpacer = document.createElement('div');
+        bottomSpacer.setAttribute('aria-hidden', 'true');
+        bottomSpacer.style.cssText = 'height: 0px; margin: 0; padding: 0;';
+        container.appendChild(topSpacer);
+        container.appendChild(bottomSpacer);
+
+        const count = this.itemsData.length;
+        const state = {
+            container,
+            token,
+            count,
+            scrollParent: this._virtScrollParent(container),
+            heights: new Array(count).fill(0),
+            offsets: new Array(count + 1).fill(0),
+            estimate: this._virtEstimateHeight || 140,
+            gap: 12,
+            overscan: this._virtOverscan || 5,
+            start: -1,
+            end: -1,
+            els: new Map(),
+            validated: new Set(),
+            validationQueue: new Map(),
+            validationScheduled: false,
+            topSpacer,
+            bottomSpacer,
+            measureRetries: 0
+        };
+        this._virtState = state;
+        this._bindVirtualScroll(state.scrollParent);
+        this._rebuildVirtualOffsets(state);
+        this._updateVirtualWindow(true);
+    }
+
+    // ==================== Virtualized list helpers ====================
+
+    _virtScrollParent(container) {
+        const isScrollable = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            return /(auto|scroll)/.test(window.getComputedStyle(el).overflowY);
+        };
+        if (isScrollable(container)) return container;
+        let node = container.parentElement;
+        while (node && node !== document.body) {
+            if (isScrollable(node)) return node;
+            node = node.parentElement;
+        }
+        return container;
+    }
+
+    _bindVirtualScroll(scrollParent) {
+        if (!scrollParent) return;
+        if (!this._virtScrollBound) this._virtScrollBound = new WeakSet();
+        if (this._virtScrollBound.has(scrollParent)) return;
+        this._virtScrollBound.add(scrollParent);
+        scrollParent.addEventListener('scroll', () => this._scheduleVirtualUpdate(), { passive: true });
+    }
+
+    _virtHeightAt(state, index) {
+        const h = state.heights[index];
+        return h > 0 ? h : state.estimate;
+    }
+
+    _rebuildVirtualOffsets(state) {
+        const offsets = state.offsets;
+        offsets.length = state.count + 1;
+        offsets[0] = 0;
+        for (let i = 0; i < state.count; i++) {
+            offsets[i + 1] = offsets[i] + this._virtHeightAt(state, i) + state.gap;
+        }
+    }
+
+    _virtIndexAtOffset(state, y) {
+        let lo = 0;
+        let hi = state.count;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (state.offsets[mid + 1] <= y) lo = mid + 1;
+            else hi = mid;
+        }
+        return Math.min(lo, state.count - 1);
+    }
+
+    _applyVirtualSpacers(state) {
+        const total = state.offsets[state.count] || 0;
+        state.topSpacer.style.height = `${Math.max(0, state.offsets[state.start] || 0)}px`;
+        state.bottomSpacer.style.height = `${Math.max(0, total - (state.offsets[state.end] || 0))}px`;
+    }
+
+    _scheduleVirtualUpdate() {
+        if (this._virtRafPending) return;
+        if (!this._virtState) return;
+        this._virtRafPending = true;
+        this._requestFrame(() => {
+            this._virtRafPending = false;
+            this._updateVirtualWindow();
+        });
+    }
+
+    /// Re-sync the virtualized window after items were appended elsewhere
+    /// (e.g. the streaming tagger) without resetting the scroll position.
+    refreshVirtualList() {
+        if (!this._virtState || this._virtState.token !== this._itemsRenderToken) {
+            this.renderItems();
+            return;
+        }
+        this._updateVirtualWindow(true);
+    }
+
+    _updateVirtualWindow(force = false) {
+        const state = this._virtState;
+        if (!state || state.token !== this._itemsRenderToken) return;
+        if (!state.container.isConnected) return;
+
+        if (this.itemsData.length !== state.count) {
+            if (this.itemsData.length < state.count) return;
+            while (state.heights.length < this.itemsData.length) state.heights.push(0);
+            state.count = this.itemsData.length;
+            this._rebuildVirtualOffsets(state);
+            force = true;
+        }
+        if (state.count === 0) {
+            state.start = 0;
+            state.end = 0;
+            this._applyVirtualSpacers(state);
+            return;
+        }
+
+        const viewportHeight = state.scrollParent.clientHeight;
+        if (viewportHeight <= 0) {
+            // Rendered while the modal is hidden: keep the first window and
+            // retry a few frames; showState() also forces a re-measure.
+            if ((state.measureRetries || 0) < 5) {
+                state.measureRetries = (state.measureRetries || 0) + 1;
+                this._requestFrame(() => this._updateVirtualWindow(true));
+            }
+        } else {
+            state.measureRetries = 0;
+        }
+
+        const viewTop = Math.max(0, state.scrollParent.scrollTop);
+        const viewBottom = viewTop + (viewportHeight > 0 ? viewportHeight : 600);
+        let start = this._virtIndexAtOffset(state, viewTop);
+        let end = start + 1;
+        while (end < state.count && state.offsets[end] < viewBottom) end++;
+        start = Math.max(0, start - state.overscan);
+        end = Math.min(state.count, end + state.overscan);
+
+        if (force || start !== state.start || end !== state.end) {
+            this._renderVirtualWindow(state, start, end);
+        }
+    }
+
+    _renderVirtualWindow(state, start, end) {
+        const prefix = this.options.classPrefix;
+        const container = state.container;
+
+        // Flush edits from items leaving the window before dropping them.
+        for (const [index, el] of Array.from(state.els)) {
+            if (index >= start && index < end) continue;
+            const input = el.querySelector(`.${prefix}-input`);
+            if (input) this.flushInputState(input, index);
+            el.remove();
+            state.els.delete(index);
+        }
+
+        for (let i = start; i < end; i++) {
+            if (state.els.has(i)) continue;
+            const template = document.createElement('template');
+            template.innerHTML = this.renderItem(this.itemsData[i], i);
+            const el = template.content.firstElementChild;
+            if (!el) continue;
+            let anchor = state.bottomSpacer;
+            for (let j = i + 1; j < end; j++) {
+                const next = state.els.get(j);
+                if (next) {
+                    anchor = next;
+                    break;
+                }
+            }
+            container.insertBefore(el, anchor);
+            state.els.set(i, el);
+        }
+
+        state.start = start;
+        state.end = end;
+        this._applyVirtualSpacers(state);
+        this._measureVirtualWindow(state);
+        this._queueValidation(state);
+    }
+
+    _isElementInViewport(state, el) {
+        if (typeof el.getBoundingClientRect !== 'function') return true;
+        const parentRect = state.scrollParent.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.bottom > parentRect.top && rect.top < parentRect.bottom;
+    }
+
+    _measureVirtualWindow(state) {
+        let changed = false;
+        let sum = 0;
+        let measured = 0;
+        for (const [index, el] of state.els) {
+            // Items in the overscan may be skipped by content-visibility and
+            // report their intrinsic size; only trust on-screen measurements.
+            if (!this._isElementInViewport(state, el)) continue;
+            const h = el.offsetHeight;
+            if (h <= 0) continue;
+            sum += h;
+            measured++;
+            if (Math.abs(h - state.heights[index]) > 0.5) {
+                state.heights[index] = h;
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        if (measured > 0) {
+            const avg = sum / measured;
+            const prev = this._virtEstimateHeight || 140;
+            this._virtEstimateHeight = Math.max(40, Math.round(prev * 0.7 + avg * 0.3));
+        }
+        // Refining the estimate for unmeasured items changes their offsets;
+        // keep the item at the top of the window anchored while we do it.
+        const before = state.offsets[state.start] || 0;
+        state.estimate = this._virtEstimateHeight || state.estimate;
+        this._rebuildVirtualOffsets(state);
+        const after = state.offsets[state.start] || 0;
+        if (after !== before && state.scrollParent) {
+            state.scrollParent.scrollTop = Math.max(0, state.scrollParent.scrollTop + (after - before));
+        }
+        this._applyVirtualSpacers(state);
+        // Measured heights can move the window boundaries; re-check next frame.
+        this._scheduleVirtualUpdate();
+    }
+
+    _queueValidation(state) {
+        const prefix = this.options.classPrefix;
+        for (const [index, el] of state.els) {
+            if (state.validated.has(index) || state.validationQueue.has(index)) continue;
+            const input = el.querySelector(`.${prefix}-input`);
+            if (!input) continue;
+            state.validationQueue.set(index, input);
+        }
+        if (state.validationScheduled || state.validationQueue.size === 0) return;
+        state.validationScheduled = true;
+        const run = () => {
+            if (state.token !== this._itemsRenderToken) {
+                state.validationScheduled = false;
+                return;
+            }
+            const batch = Array.from(state.validationQueue).slice(0, 10);
+            for (const [index, input] of batch) {
+                state.validationQueue.delete(index);
+                if (!input.isConnected) continue;
+                state.validated.add(index);
+                this.triggerValidation(input);
+            }
+            if (state.validationQueue.size > 0) {
+                this._requestFrame(run);
+            } else {
+                state.validationScheduled = false;
+            }
+        };
+        run();
+    }
+
+    _requestFrame(callback) {
+        if (typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(callback);
+        } else {
+            setTimeout(callback, 0);
+        }
     }
 
     // ==================== Button Feedback ====================

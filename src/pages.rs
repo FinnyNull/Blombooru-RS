@@ -363,17 +363,10 @@ async fn compute_is_admin(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     let Some(pool) = state.pool.read().await.clone() else {
         return false;
     };
-    let db_ver: Option<(i32,)> = sqlx::query_as(
-        "SELECT COALESCE(token_version, 0) FROM blombooru_users WHERE username = $1",
-    )
-    .bind(&sub)
-    .fetch_optional(&pool)
-    .await
-    .ok()
-    .flatten();
-    matches!(db_ver, Some((current,)) if i64::from(current) == ver)
+    matches!(auth::current_token_version(&pool, &sub).await, Some(current) if i64::from(current) == ver)
 }
 
+#[derive(Clone)]
 struct PageEnvValues {
     language: String,
     keybindings: Value,
@@ -495,6 +488,61 @@ fn make_env(state: &Arc<AppState>, values: &PageEnvValues, is_admin: bool) -> En
     env
 }
 
+type EnvCache = std::sync::Mutex<HashMap<String, Arc<Environment<'static>>>>;
+
+fn env_cache() -> &'static EnvCache {
+    static CACHE: std::sync::OnceLock<EnvCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Compiled MiniJinja environment for this exact set of render inputs, kept
+/// in process so page-cache misses do not re-read locales from disk and
+/// re-compile templates every time. The key contains every value baked into
+/// the environment, so a settings/language change simply yields a new entry
+/// instead of stale output (bounded to keep memory in check). The first miss
+/// per key builds the environment on the blocking pool (locale/file reads).
+async fn cached_env(
+    state: &Arc<AppState>,
+    values: &PageEnvValues,
+    is_admin: bool,
+) -> Arc<Environment<'static>> {
+    // JSON keeps the fields unambiguous even when a language id or a
+    // background path contains the separator characters.
+    let key = serde_json::to_string(&(
+        &values.language,
+        is_admin,
+        values.require_auth,
+        values.blur,
+        values.backgrounds_dir.display().to_string(),
+        cache_buster(),
+        &values.keybindings,
+        &values.custom_bg,
+    ))
+    .unwrap_or_default();
+    if let Ok(map) = env_cache().lock() {
+        if let Some(env) = map.get(&key) {
+            return env.clone();
+        }
+    }
+    let state_for_build = state.clone();
+    let values_for_build = values.clone();
+    let env = match tokio::task::spawn_blocking(move || {
+        make_env(&state_for_build, &values_for_build, is_admin)
+    })
+    .await
+    {
+        Ok(env) => Arc::new(env),
+        Err(_) => Arc::new(make_env(state, values, is_admin)),
+    };
+    if let Ok(mut map) = env_cache().lock() {
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(key, env.clone());
+    }
+    env
+}
+
 async fn render(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -502,9 +550,10 @@ async fn render(
     context: Value,
     status: StatusCode,
 ) -> Response {
-    render_inner(state, headers, template, context, status, None, None).await
+    render_inner(state, headers, template, context, status, None, None, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_inner(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -513,8 +562,12 @@ async fn render_inner(
     status: StatusCode,
     lang_override: Option<String>,
     bg_override: Option<Value>,
+    is_admin_override: Option<bool>,
 ) -> Response {
-    let is_admin = compute_is_admin(state, headers).await;
+    let is_admin = match is_admin_override {
+        Some(v) => v,
+        None => compute_is_admin(state, headers).await,
+    };
     let values = load_page_env_values(state, lang_override, bg_override).await;
     let proto = headers
         .get("x-forwarded-proto")
@@ -547,14 +600,19 @@ async fn render_inner(
         );
         Some(crate::cache::cache_key("page", &material))
     };
-    if let (Some(c), Some(k)) = (&state.cache, &cache_key) {
-        if let Some(bytes) = c.get_bytes(k).await {
-            let mut r = crate::cache::response_from_bytes(bytes, "text/html; charset=utf-8");
-            *r.status_mut() = status;
-            return r;
+    let _flight = match (&state.cache, &cache_key) {
+        (Some(c), Some(k)) => {
+            let (cached, flight) = c.get_bytes_coalesced(k).await;
+            if let Some(bytes) = cached {
+                let mut r = crate::cache::response_from_bytes(bytes, "text/html; charset=utf-8");
+                *r.status_mut() = status;
+                return r;
+            }
+            flight
         }
-    }
-    let env = make_env(state, &values, is_admin);
+        _ => None,
+    };
+    let env = cached_env(state, &values, is_admin).await;
     let tmpl = match env.get_template(template) {
         Ok(t) => t,
         Err(e) => {
@@ -703,12 +761,15 @@ pub async fn admin_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         let s = state.settings.read().await;
         (s.app_name(), s.current_theme_id())
     };
-    render(
+    render_inner(
         &state,
         &headers,
         "admin.html",
         json!({"app_name": app_name, "current_theme": theme_dict(&theme_id)}),
         StatusCode::OK,
+        None,
+        None,
+        Some(true),
     )
     .await
 }
@@ -881,6 +942,7 @@ pub async fn shared_page(
         StatusCode::OK,
         lang_override,
         None,
+        None,
     )
     .await
 }
@@ -1041,6 +1103,7 @@ pub async fn theme_preview_page(
         StatusCode::OK,
         None,
         Some(json!({"enabled": false})),
+        Some(true),
     )
     .await
 }

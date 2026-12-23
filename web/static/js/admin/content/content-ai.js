@@ -1197,23 +1197,31 @@
             this.aiTaggerJobsListenersBound = true;
             window.addEventListener('aiTaggerJobsUpdated', () => this.loadAITaggerJobs());
             document.addEventListener('visibilitychange', () => {
-                if (!document.hidden && this.aiTaggerJobsPollTimer) {
+                if (document.hidden) {
+                    if (this.aiTaggerJobsPollTimer) {
+                        clearInterval(this.aiTaggerJobsPollTimer);
+                        this.aiTaggerJobsPollTimer = null;
+                    }
+                } else {
                     this.loadAITaggerJobs();
                 }
             });
         },
 
         _updateAITaggerJobsPolling(activeCount) {
+            if (activeCount > 0 && !document.hidden) {
+                if (!this.aiTaggerJobsPollTimer) {
+                    this.aiTaggerJobsPollTimer = setInterval(() => {
+                        if (!document.hidden) {
+                            this.loadAITaggerJobs();
+                        }
+                    }, 2000);
+                }
+                return;
+            }
             if (this.aiTaggerJobsPollTimer) {
                 clearInterval(this.aiTaggerJobsPollTimer);
                 this.aiTaggerJobsPollTimer = null;
-            }
-            if (activeCount > 0) {
-                this.aiTaggerJobsPollTimer = setInterval(() => {
-                    if (!document.hidden) {
-                        this.loadAITaggerJobs();
-                    }
-                }, 2000);
             }
         },
 
@@ -1223,33 +1231,62 @@
 
             this._initAITaggerJobsListeners();
 
+            if (this._aiTaggerJobsFetching) {
+                this._aiTaggerJobsPending = true;
+                return;
+            }
+            this._aiTaggerJobsFetching = true;
+
             try {
                 const res = await fetch('/api/ai-tagger/jobs');
                 if (!res.ok) return;
                 const data = await res.json();
+                // Let the header banner share this response instead of polling again.
+                window.dispatchEvent(new CustomEvent('aiTaggerJobsFetched', { detail: data }));
                 const jobs = Array.isArray(data.jobs) ? data.jobs : [];
                 const activeCount = data.active_count || 0;
-
-                const hadActive = Boolean(this._aiTaggerJobsHadActive);
-                this._aiTaggerJobsHadActive = activeCount > 0;
-                if (hadActive && activeCount === 0 && window.aiTaggerBanner) {
-                    window.aiTaggerBanner.refresh();
-                }
 
                 this.renderAITaggerJobs(jobs);
                 this._updateAITaggerJobsPolling(activeCount);
             } catch (e) {
                 console.error('Error loading AI tagger background jobs:', e);
+            } finally {
+                this._aiTaggerJobsFetching = false;
+                if (this._aiTaggerJobsPending) {
+                    this._aiTaggerJobsPending = false;
+                    this.loadAITaggerJobs();
+                }
             }
+        },
+
+        _aiTaggerJobRowKey(job) {
+            const snap = job.settings_snapshot || {};
+            return [
+                job.id,
+                job.status || 'queued',
+                job.total || 0,
+                job.processed || 0,
+                job.tagged || 0,
+                job.skipped || 0,
+                job.failed || 0,
+                job.frames_done || 0,
+                job.frames_total || 0,
+                job.has_predictions ? 1 : 0,
+                job.error || '',
+                job.finished_at || job.created_at || '',
+                snap.model_display_name || snap.model_name || ''
+            ].join('|');
         },
 
         renderAITaggerJobs(jobs) {
             const listEl = document.getElementById('ai-tagger-jobs-list');
             if (!listEl) return;
 
-            listEl.innerHTML = '';
-
             if (!jobs || jobs.length === 0) {
+                if (this._aiTaggerJobsSignature === 'empty' && listEl.childElementCount === 1) return;
+                this._aiTaggerJobsSignature = 'empty';
+                this._aiTaggerJobRows = new Map();
+                listEl.innerHTML = '';
                 const empty = document.createElement('li');
                 empty.className = 'bg p-4 border text-xs text-secondary';
                 empty.textContent = window.i18n.t('admin.ai_tagger.no_background_jobs');
@@ -1257,6 +1294,42 @@
                 return;
             }
 
+            const previousRows = this._aiTaggerJobRows instanceof Map ? this._aiTaggerJobRows : new Map();
+            const nextRows = new Map();
+            const changed = [];
+            const signatureParts = [];
+            for (const job of jobs) {
+                const rowKey = String(job.id);
+                const key = this._aiTaggerJobRowKey(job);
+                signatureParts.push(key);
+                const prev = previousRows.get(rowKey);
+                if (!prev || prev.key !== key) changed.push(job);
+                nextRows.set(rowKey, { key, el: null });
+            }
+
+            if (changed.length > 0) {
+                const builtRows = this._buildAITaggerJobRows(changed);
+                for (const [rowKey, entry] of nextRows) {
+                    if (builtRows.has(rowKey)) entry.el = builtRows.get(rowKey);
+                }
+            }
+            const ordered = [];
+            for (const job of jobs) {
+                const rowKey = String(job.id);
+                const entry = nextRows.get(rowKey);
+                if (!entry.el) entry.el = previousRows.get(rowKey)?.el || null;
+                if (entry.el) ordered.push(entry.el);
+            }
+            this._aiTaggerJobRows = nextRows;
+
+            const signature = signatureParts.join(';');
+            if (signature === this._aiTaggerJobsSignature && listEl.childElementCount === ordered.length) return;
+            this._aiTaggerJobsSignature = signature;
+            listEl.replaceChildren(...ordered);
+        },
+
+        _buildAITaggerJobRows(jobs) {
+            const rows = new Map();
             const statusBadgeStyles = {
                 queued: 'surface text-secondary border',
                 running: 'bg-primary primary-text',
@@ -1407,8 +1480,9 @@
                 }
 
                 li.appendChild(actions);
-                listEl.appendChild(li);
+                rows.set(String(job.id), li);
             });
+            return rows;
         },
 
         async cancelAITaggerJob(jobId) {

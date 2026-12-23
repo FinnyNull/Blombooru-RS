@@ -2090,27 +2090,9 @@ pub(crate) async fn fetch_booru_post(
 }
 
 async fn enrich_booru_tags(pool: &PgPool, tags: &[(String, String)]) -> Vec<Value> {
-    let tag_rows: Vec<(i32, String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, name, category::text, rating::text FROM blombooru_tags")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-    let by_name: HashMap<String, (i32, String, Option<String>)> = tag_rows
-        .iter()
-        .map(|(id, name, cat, rating)| (name.clone(), (*id, cat.clone(), rating.clone())))
-        .collect();
-    let alias_map: HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
-        "SELECT alias_name, target_tag_id FROM blombooru_tag_aliases",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
-    let name_by_id: HashMap<i32, String> = tag_rows
-        .iter()
-        .map(|(id, name, _, _)| (*id, name.clone()))
-        .collect();
+    // Reuse the process-wide tag/alias/implication snapshot instead of
+    // reloading the full catalog (and two queries per implication) per import.
+    let catalog = crate::uploads::tag_catalog(pool).await;
 
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2120,20 +2102,26 @@ async fn enrich_booru_tags(pool: &PgPool, tags: &[(String, String)]) -> Vec<Valu
         if n.is_empty() {
             continue;
         }
-        let resolved = by_name
+        let resolved = catalog
+            .by_name_lower
             .get(&n)
-            .map(|(id, _, _)| *id)
-            .or_else(|| alias_map.get(&n).copied());
+            .map(|i| catalog.rows[*i].0)
+            .or_else(|| catalog.alias_map.get(&n).copied());
         match resolved {
             Some(tid) => {
-                let canon = name_by_id.get(&tid).cloned().unwrap_or_else(|| n.clone());
+                let canon = catalog
+                    .name_by_id
+                    .get(&tid)
+                    .cloned()
+                    .unwrap_or_else(|| n.clone());
                 if !seen.insert(canon.clone()) {
                     continue;
                 }
-                let (_, dbcat, dbrating) = by_name
-                    .iter()
-                    .find(|(_, (id, _, _))| *id == tid)
-                    .map(|(_, v)| v.clone())
+                let (_, dbcat, dbrating) = catalog
+                    .by_id
+                    .get(&tid)
+                    .map(|i| &catalog.rows[*i])
+                    .map(|(_, _, cat, rating)| (tid, cat.clone(), rating.clone()))
                     .unwrap_or((tid, "general".into(), None));
                 ids.insert(tid);
                 out.push(json!({
@@ -2158,47 +2146,31 @@ async fn enrich_booru_tags(pool: &PgPool, tags: &[(String, String)]) -> Vec<Valu
             }
         }
     }
-    // Implication expansion (existing tags only).
-    let imp_ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM blombooru_tag_implications")
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-    for imp_id in imp_ids {
-        let targets: Vec<i32> = sqlx::query_scalar(
-            "SELECT tag_id FROM blombooru_implication_targets WHERE implication_id = $1",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        if targets.is_empty() || !targets.iter().all(|t| ids.contains(t)) {
+    // Implication expansion (existing tags only), with the same rule
+    // semantics as the old per-rule queries: target-tag rules only, pattern
+    // constraints are not evaluated here.
+    for rule in &catalog.rules {
+        if rule.target_ids.is_empty() || !rule.target_ids.iter().all(|t| ids.contains(t)) {
             continue;
         }
-        let implied: Vec<i32> = sqlx::query_scalar(
-            "SELECT tag_id FROM blombooru_implication_implied WHERE implication_id = $1",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        for iid in implied {
-            if ids.insert(iid) {
-                if let Some((_, _, dbcat, dbrating)) =
-                    tag_rows.iter().find(|(id, _, _, _)| *id == iid)
-                {
-                    out.push(json!({
-                        "id": iid,
-                        "name": name_by_id.get(&iid).cloned().unwrap_or_default(),
-                        "category": dbcat,
-                        "is_new": false,
-                        "rating": match dbrating.as_deref() {
-                            Some("safe") => "safe",
-                            Some("questionable") => "questionable",
-                            Some("explicit") => "explicit",
-                            _ => "none",
-                        },
-                    }));
-                }
+        for iid in &rule.implied_ids {
+            if !ids.insert(*iid) {
+                continue;
+            }
+            if let Some(i) = catalog.by_id.get(iid) {
+                let (_, _, dbcat, dbrating) = &catalog.rows[*i];
+                out.push(json!({
+                    "id": iid,
+                    "name": catalog.name_by_id.get(iid).cloned().unwrap_or_default(),
+                    "category": dbcat,
+                    "is_new": false,
+                    "rating": match dbrating.as_deref() {
+                        Some("safe") => "safe",
+                        Some("questionable") => "questionable",
+                        Some("explicit") => "explicit",
+                        _ => "none",
+                    },
+                }));
             }
         }
     }

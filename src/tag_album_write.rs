@@ -1427,6 +1427,72 @@ fn rating_priority(r: &str) -> i32 {
     }
 }
 
+fn compute_album_metric(
+    aid: i32,
+    direct_map: &HashMap<i32, (i64, i32)>,
+    children: &HashMap<i32, Vec<i32>>,
+    memo: &mut HashMap<i32, (i64, &'static str)>,
+    visited: &mut HashSet<i32>,
+) -> (i64, &'static str) {
+    if let Some(v) = memo.get(&aid) {
+        return *v;
+    }
+    if !visited.insert(aid) {
+        return (0, "safe");
+    }
+    let (mut count, mut prio) = direct_map.get(&aid).copied().unwrap_or((0, 0));
+    if let Some(kids) = children.get(&aid) {
+        for kid in kids.clone() {
+            let (cc, cr) = compute_album_metric(kid, direct_map, children, memo, visited);
+            count += cc;
+            prio = prio.max(rating_priority(cr));
+        }
+    }
+    visited.remove(&aid);
+    let rating = match prio {
+        2 => "explicit",
+        1 => "questionable",
+        _ => "safe",
+    };
+    memo.insert(aid, (count, rating));
+    (count, rating)
+}
+
+async fn write_album_metrics(
+    pool: &PgPool,
+    album_ids: &[i32],
+    direct_map: &HashMap<i32, (i64, i32)>,
+    memo: &HashMap<i32, (i64, &'static str)>,
+) {
+    if album_ids.is_empty() {
+        return;
+    }
+    let mut ids: Vec<i32> = Vec::with_capacity(album_ids.len());
+    let mut counts: Vec<i32> = Vec::with_capacity(album_ids.len());
+    let mut direct_counts: Vec<i32> = Vec::with_capacity(album_ids.len());
+    let mut ratings: Vec<String> = Vec::with_capacity(album_ids.len());
+    for aid in album_ids {
+        let (count, rating) = memo.get(aid).copied().unwrap_or((0, "safe"));
+        let direct_count = direct_map.get(aid).map(|(c, _)| *c).unwrap_or(0);
+        ids.push(*aid);
+        counts.push(count as i32);
+        direct_counts.push(direct_count as i32);
+        ratings.push(rating.to_string());
+    }
+    let _ = sqlx::query(
+        "UPDATE blombooru_albums a SET cached_media_count = v.cnt, \
+         cached_direct_media_count = v.direct_cnt, cached_rating = v.rating::ratingenum \
+         FROM UNNEST($1::int[], $2::int[], $3::int[], $4::text[]) AS v(id, cnt, direct_cnt, rating) \
+         WHERE a.id = v.id",
+    )
+    .bind(&ids)
+    .bind(&counts)
+    .bind(&direct_counts)
+    .bind(&ratings)
+    .execute(pool)
+    .await;
+}
+
 pub(crate) async fn recalculate_all_album_metrics(pool: &PgPool) {
     let direct: Vec<(i32, String, i64)> = sqlx::query_as(
         "SELECT am.album_id, m.rating::text, COUNT(*) FROM blombooru_album_media am \
@@ -1456,68 +1522,94 @@ pub(crate) async fn recalculate_all_album_metrics(pool: &PgPool) {
         .await
         .unwrap_or_default();
 
-    fn compute(
-        aid: i32,
-        direct_map: &HashMap<i32, (i64, i32)>,
-        children: &HashMap<i32, Vec<i32>>,
-        memo: &mut HashMap<i32, (i64, &'static str)>,
-        visited: &mut HashSet<i32>,
-    ) -> (i64, &'static str) {
-        if let Some(v) = memo.get(&aid) {
-            return *v;
-        }
-        if !visited.insert(aid) {
-            return (0, "safe");
-        }
-        let (mut count, mut prio) = direct_map.get(&aid).copied().unwrap_or((0, 0));
-        if let Some(kids) = children.get(&aid) {
-            for kid in kids.clone() {
-                let (cc, cr) = compute(kid, direct_map, children, memo, visited);
-                count += cc;
-                prio = prio.max(rating_priority(cr));
-            }
-        }
-        visited.remove(&aid);
-        let rating = match prio {
-            2 => "explicit",
-            1 => "questionable",
-            _ => "safe",
-        };
-        memo.insert(aid, (count, rating));
-        (count, rating)
-    }
-
     let mut memo: HashMap<i32, (i64, &'static str)> = HashMap::new();
     for aid in &album_ids {
         let mut visited = HashSet::new();
-        compute(*aid, &direct_map, &children, &mut memo, &mut visited);
+        compute_album_metric(
+            *aid,
+            &direct_map,
+            &children,
+            &mut memo,
+            &mut visited,
+        );
     }
-    if !album_ids.is_empty() {
-        let mut ids: Vec<i32> = Vec::with_capacity(album_ids.len());
-        let mut counts: Vec<i32> = Vec::with_capacity(album_ids.len());
-        let mut direct_counts: Vec<i32> = Vec::with_capacity(album_ids.len());
-        let mut ratings: Vec<String> = Vec::with_capacity(album_ids.len());
-        for aid in album_ids {
-            let (count, rating) = memo.get(&aid).copied().unwrap_or((0, "safe"));
-            let direct_count = direct_map.get(&aid).map(|(c, _)| *c).unwrap_or(0);
-            ids.push(aid);
-            counts.push(count as i32);
-            direct_counts.push(direct_count as i32);
-            ratings.push(rating.to_string());
+    write_album_metrics(pool, &album_ids, &direct_map, &memo).await;
+}
+
+/// Scoped variant of `recalculate_all_album_metrics`: refresh only the given
+/// albums and their ancestors (a parent aggregates its descendants, so every
+/// ancestor of a changed album can change too). Metrics of albums outside
+/// that set are unaffected and keep their cached values.
+pub(crate) async fn recalculate_album_metrics_for(pool: &PgPool, touched: &[i32]) {
+    if touched.is_empty() {
+        return;
+    }
+    let links: Vec<(i32, i32)> =
+        sqlx::query_as("SELECT parent_album_id, child_album_id FROM blombooru_album_hierarchy")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut parents: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (p, c) in links {
+        children.entry(p).or_default().push(c);
+        parents.entry(c).or_default().push(p);
+    }
+    // Albums whose cached values can change: touched + ancestors.
+    let mut scope: HashSet<i32> = touched.iter().copied().collect();
+    let mut frontier: Vec<i32> = touched.to_vec();
+    while let Some(cur) = frontier.pop() {
+        if let Some(ps) = parents.get(&cur) {
+            for p in ps {
+                if scope.insert(*p) {
+                    frontier.push(*p);
+                }
+            }
         }
-        let _ = sqlx::query(
-            "UPDATE blombooru_albums a SET cached_media_count = v.cnt, \
-             cached_direct_media_count = v.direct_cnt, cached_rating = v.rating::ratingenum \
-             FROM UNNEST($1::int[], $2::int[], $3::int[], $4::text[]) AS v(id, cnt, direct_cnt, rating) \
-             WHERE a.id = v.id",
-        )
-        .bind(&ids)
-        .bind(&counts)
-        .bind(&direct_counts)
-        .bind(&ratings)
-        .execute(pool)
-        .await;
     }
+    // Descendants are needed to compute the aggregates of the scope albums.
+    let mut closure: HashSet<i32> = scope.clone();
+    let mut frontier: Vec<i32> = scope.iter().copied().collect();
+    while let Some(cur) = frontier.pop() {
+        if let Some(cs) = children.get(&cur) {
+            for c in cs {
+                if closure.insert(*c) {
+                    frontier.push(*c);
+                }
+            }
+        }
+    }
+    let closure_ids: Vec<i32> = closure.iter().copied().collect();
+    let direct: Vec<(i32, String, i64)> = sqlx::query_as(
+        "SELECT am.album_id, m.rating::text, COUNT(*) FROM blombooru_album_media am \
+         JOIN blombooru_media m ON m.id = am.media_id \
+         WHERE am.album_id = ANY($1) \
+         GROUP BY am.album_id, m.rating::text",
+    )
+    .bind(&closure_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut direct_map: HashMap<i32, (i64, i32)> = HashMap::new();
+    for (aid, rating, count) in direct {
+        let e = direct_map.entry(aid).or_insert((0, 0));
+        e.0 += count;
+        e.1 = e.1.max(rating_priority(&rating));
+    }
+    let mut memo: HashMap<i32, (i64, &'static str)> = HashMap::new();
+    for aid in &closure_ids {
+        let mut visited = HashSet::new();
+        compute_album_metric(
+            *aid,
+            &direct_map,
+            &children,
+            &mut memo,
+            &mut visited,
+        );
+    }
+    let mut scope_ids: Vec<i32> = scope.into_iter().collect();
+    scope_ids.sort_unstable();
+    write_album_metrics(pool, &scope_ids, &direct_map, &memo).await;
 }
 
 async fn recount_album_metrics_for_media(

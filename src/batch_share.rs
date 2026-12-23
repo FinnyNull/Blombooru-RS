@@ -8,9 +8,8 @@
 
 use crate::api::{check_read_access, fetch_media_by_id, fetch_media_tags, media_to_json, pool};
 use crate::backup::serve_path_stream;
-use crate::interface_api::parse_png_text_ordered;
 use crate::models::MediaRow;
-use crate::update_source::{extract_embedded_date, parse_explicit_date};
+use crate::update_source::{extract_embedded_date_with, parse_explicit_date};
 use crate::uploads::new_session_id;
 use crate::url_import::{detect_booru, fetch_booru_post};
 use crate::write::{escalate, invalidate_all, recount_tags, sniff_type};
@@ -499,7 +498,7 @@ fn bmff_boxes(data: &[u8], mut pos: usize, end: usize) -> Vec<BoxSpan> {
             }
             n => (n as usize, 8usize),
         };
-        if size < header || pos + size > end {
+        if size < header || pos.checked_add(size).map_or(true, |e| e > end) {
             break;
         }
         out.push(BoxSpan {
@@ -901,6 +900,7 @@ fn gif_xmp_packets(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// EXIF slot (see `gif_xmp_packets`); codestream-only JXL EXIF lives
 /// behind frame data and is not located without new dependencies.
 /// Mirrors what upstream gets from Pillow's `getexif()` across formats.
+#[allow(dead_code)]
 pub(crate) fn embedded_exif_tags(path: &Path) -> HashMap<u16, String> {
     let out = HashMap::new();
     let Ok(bytes) = std::fs::read(path) else {
@@ -962,49 +962,1184 @@ pub(crate) fn embedded_exif_tags_bytes(bytes: &[u8]) -> HashMap<u16, String> {
 /// `XMP ` chunk, AVIF/HEIF `mime` metadata items (with a complete-packet
 /// scan fallback), JPEG XL `xml ` boxes (same fallback for
 /// codestream-only files), and GIF `XMP Data` application extensions.
+#[allow(dead_code)]
 pub(crate) fn embedded_xmp_packets(path: &Path) -> Vec<Vec<u8>> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    let png_texts = png_text_chunks(&bytes);
+    embedded_xmp_packets_bytes(&bytes, &png_texts)
+}
+
+/// Embedded XMP packets from already-read bytes. `png_texts` must be the
+/// result of `png_text_chunks` for the same bytes (PNG XMP lives in text
+/// chunks, which are parsed once and shared with the sidecar parser).
+fn embedded_xmp_packets_bytes(bytes: &[u8], png_texts: &[(String, String)]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        out.extend(jpeg_xmp_packets(&bytes));
+        out.extend(jpeg_xmp_packets(bytes));
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        for (fourcc, data) in webp_chunks(&bytes) {
+        for (fourcc, data) in webp_chunks(bytes) {
             if &fourcc == b"XMP " && !data.is_empty() {
                 out.push(data);
             }
         }
-    } else if is_bmff_image(&bytes) {
-        let (_, packets) = bmff_metadata_items(&bytes);
+    } else if is_bmff_image(bytes) {
+        let (_, packets) = bmff_metadata_items(bytes);
         out.extend(packets);
         if out.is_empty() {
-            out.extend(scan_xmp_packets(&bytes));
+            out.extend(scan_xmp_packets(bytes));
         }
-    } else if is_jxl(&bytes) {
-        let (_, packets) = jxl_metadata_items(&bytes);
+    } else if is_jxl(bytes) {
+        let (_, packets) = jxl_metadata_items(bytes);
         out.extend(packets);
         if out.is_empty() {
-            out.extend(scan_xmp_packets(&bytes));
+            out.extend(scan_xmp_packets(bytes));
         }
     } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
-        out.extend(gif_xmp_packets(&bytes));
+        out.extend(gif_xmp_packets(bytes));
     }
-    // PNG text chunks are also read through parse_png_text_ordered below by
-    // callers that already have them; include them here for completeness
-    // when the file is a PNG.
-    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        for (k, v) in parse_png_text_ordered(path) {
-            let kl = k.to_lowercase();
-            if (kl == "xmp" || kl == "xml:com.adobe.xmp") && !v.is_empty() {
-                out.push(v.into_bytes());
+    // PNG XMP is carried in text chunks; reuse the caller's parsed chunks
+    // instead of reading the file again.
+    out.extend(png_xmp_from_texts(png_texts));
+    out
+}
+
+/// XMP packets carried by PNG text chunks, in chunk order.
+fn png_xmp_from_texts(png_texts: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (k, v) in png_texts {
+        let kl = k.to_lowercase();
+        if (kl == "xmp" || kl == "xml:com.adobe.xmp") && !v.is_empty() {
+            out.push(v.as_bytes().to_vec());
+        }
+    }
+    out
+}
+
+/// Cap inflated PNG text (1 MiB); oversized chunks are dropped, matching
+/// this parser's fail-open per-chunk behaviour.
+fn png_inflate_text(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let decoder = flate2::read::ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    match decoder.take(1_048_577).read_to_end(&mut out) {
+        Ok(_) if out.len() <= 1_048_576 => Some(out),
+        _ => None,
+    }
+}
+
+/// Parse one PNG text chunk (tEXt/zTXt/iTXt), shared by the in-memory and
+/// bounded file readers.
+fn png_text_chunk_value(ctype: &[u8], chunk: &[u8], out: &mut Vec<(String, String)>) {
+    if ctype == b"tEXt" {
+        if let Some(zero) = chunk.iter().position(|b| *b == 0) {
+            let k = String::from_utf8_lossy(&chunk[..zero]).into_owned();
+            let v = String::from_utf8_lossy(&chunk[zero + 1..]).into_owned();
+            out.push((k, v));
+        }
+    } else if ctype == b"zTXt" {
+        // keyword\0 compression_method compressed_text
+        if let Some(zero) = chunk.iter().position(|b| *b == 0) {
+            if chunk.len() > zero + 2 && chunk[zero + 1] == 0 {
+                if let Some(inflated) = png_inflate_text(&chunk[zero + 2..]) {
+                    let k = String::from_utf8_lossy(&chunk[..zero]).into_owned();
+                    let v = String::from_utf8_lossy(&inflated).into_owned();
+                    out.push((k, v));
+                }
+            }
+        }
+    } else if ctype == b"iTXt" && chunk.len() > 2 {
+        // keyword\0 compression_flag compression_method lang\0 translated\0 text
+        if let Some(zero) = chunk.iter().position(|b| *b == 0) {
+            let k = String::from_utf8_lossy(&chunk[..zero]).into_owned();
+            let rest = &chunk[zero + 1..];
+            if rest.len() >= 2 {
+                let compressed = rest[0] == 1;
+                let mut p = 2usize;
+                let mut nulls = 0;
+                while p < rest.len() && nulls < 2 {
+                    if rest[p] == 0 {
+                        nulls += 1;
+                    }
+                    p += 1;
+                }
+                if nulls == 2 && p <= rest.len() {
+                    let text = if compressed {
+                        png_inflate_text(&rest[p..])
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    } else {
+                        Some(String::from_utf8_lossy(&rest[p..]).into_owned())
+                    };
+                    if let Some(v) = text {
+                        out.push((k, v));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// PNG tEXt/zTXt/iTXt chunks from in-memory bytes. Mirrors the shared
+/// `parse_png_text_ordered` (interface_api) exactly, but works on bytes the
+/// caller already read.
+fn png_text_chunks(data: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return out;
+    }
+    let mut pos = 8usize;
+    while pos + 8 <= data.len() {
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let ctype = &data[pos + 4..pos + 8];
+        let start = pos + 8;
+        let end = start.saturating_add(len).min(data.len());
+        png_text_chunk_value(ctype, &data[start..end], &mut out);
+        pos = end + 4; // skip CRC
+        if ctype == b"IEND" {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct EmbeddedMetadataInner {
+    png_texts: Vec<(String, String)>,
+    exif_tags: HashMap<u16, String>,
+    xmp_packets: Vec<Vec<u8>>,
+}
+
+/// Embedded EXIF/XMP/PNG-text metadata parsed from bounded ranges of a media
+/// file, shared by the sidecar parser, embedded-date extraction and AI
+/// metadata extraction instead of each helper re-reading the whole file.
+/// Cloning is cheap (shared inner).
+#[derive(Clone, Default)]
+pub(crate) struct EmbeddedMetadata(Arc<EmbeddedMetadataInner>);
+
+impl EmbeddedMetadata {
+    pub(crate) fn read(path: &Path) -> Self {
+        let Some(mut reader) = RangeReader::open(path) else {
+            return Self::default();
+        };
+        read_embedded(&mut reader)
+    }
+
+    fn from_parts(
+        png_texts: Vec<(String, String)>,
+        exif_tags: HashMap<u16, String>,
+        xmp_packets: Vec<Vec<u8>>,
+    ) -> Self {
+        Self(Arc::new(EmbeddedMetadataInner {
+            png_texts,
+            exif_tags,
+            xmp_packets,
+        }))
+    }
+
+    pub(crate) fn png_texts(&self) -> &[(String, String)] {
+        &self.0.png_texts
+    }
+
+    pub(crate) fn exif_tags(&self) -> &HashMap<u16, String> {
+        &self.0.exif_tags
+    }
+
+    pub(crate) fn xmp_packets(&self) -> &[Vec<u8>] {
+        &self.0.xmp_packets
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded embedded-metadata reads (file ranges instead of the whole file)
+// ---------------------------------------------------------------------------
+
+/// Per-segment cap for metadata payloads read from disk.
+const MAX_METADATA_SEGMENT: usize = 64 * 1024 * 1024;
+/// Per-value cap when parsing TIFF/EXIF entries.
+const MAX_TIFF_VALUE: usize = 16 * 1024 * 1024;
+/// Max components for one TIFF value (bounds per-element read loops).
+const MAX_TIFF_COMPONENTS: usize = 1_000_000;
+/// Cap on one recovered XMP packet during the fallback scan.
+const MAX_XMP_PACKET: usize = 16 * 1024 * 1024;
+/// Streaming scan window.
+const SCAN_CHUNK: usize = 1024 * 1024;
+/// Bytes a single snapshot may buffer from metadata ranges.
+const MAX_TOTAL_METADATA_READ: usize = 256 * 1024 * 1024;
+/// Iteration guard for chunk/marker/box walks on malformed files.
+const MAX_WALK_STEPS: usize = 1_000_000;
+
+/// Bounded, validated random access to a file: every read is checked against
+/// the file length and capped.
+struct RangeReader {
+    file: std::fs::File,
+    len: u64,
+    read_total: usize,
+}
+
+impl RangeReader {
+    fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some(Self {
+            file,
+            len,
+            read_total: 0,
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Read `len` bytes at `off` (validated + capped) without charging the
+    /// snapshot's buffering budget. Used for transient headers/windows.
+    fn read_raw(&mut self, off: u64, len: u64, cap: usize) -> Option<Vec<u8>> {
+        if len > cap as u64 || off > self.len || len > self.len - off {
+            return None;
+        }
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        self.file.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = vec![0u8; len as usize];
+        self.file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    /// Like `read_raw`, also charging the snapshot's total metadata budget.
+    fn read(&mut self, off: u64, len: u64, cap: usize) -> Option<Vec<u8>> {
+        if len > cap as u64
+            || self.read_total.saturating_add(len as usize) > MAX_TOTAL_METADATA_READ
+        {
+            return None;
+        }
+        let out = self.read_raw(off, len, cap)?;
+        self.read_total = self.read_total.saturating_add(out.len());
+        Some(out)
+    }
+
+    fn read_array<const N: usize>(&mut self, off: u64) -> Option<[u8; N]> {
+        let v = self.read_raw(off, N as u64, N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(&v);
+        Some(out)
+    }
+
+    fn read_byte(&mut self, off: u64) -> Option<u8> {
+        Some(self.read_array::<1>(off)?[0])
+    }
+
+    fn head(&mut self, n: usize) -> Vec<u8> {
+        let want = self.len.min(n as u64);
+        self.read_raw(0, want, n).unwrap_or_default()
+    }
+}
+
+/// First bytes of a file, reused for the magic-byte dispatch.
+#[derive(Clone, Copy)]
+struct FileMagic {
+    head: [u8; 12],
+    n: usize,
+}
+
+impl FileMagic {
+    fn probe(r: &mut RangeReader) -> Self {
+        let head = r.head(12);
+        let mut buf = [0u8; 12];
+        let n = head.len();
+        buf[..n].copy_from_slice(&head);
+        Self { head: buf, n }
+    }
+
+    fn is_jpeg(&self) -> bool {
+        self.n >= 2 && self.head[0] == 0xFF && self.head[1] == 0xD8
+    }
+
+    fn is_png(&self) -> bool {
+        self.n >= 8 && &self.head[..8] == b"\x89PNG\r\n\x1a\n"
+    }
+
+    fn is_webp(&self) -> bool {
+        self.n >= 12 && &self.head[..4] == b"RIFF" && &self.head[8..12] == b"WEBP"
+    }
+
+    fn is_tiff(&self) -> bool {
+        self.n >= 4 && (&self.head[..4] == b"II*\0" || &self.head[..4] == b"MM\0*")
+    }
+
+    fn is_gif(&self) -> bool {
+        self.n >= 6 && (&self.head[..6] == b"GIF87a" || &self.head[..6] == b"GIF89a")
+    }
+
+    fn is_jxl(&self) -> bool {
+        (self.n >= 12 && &self.head[..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+            || (self.n >= 2 && self.head[0] == 0xFF && self.head[1] == 0x0A)
+    }
+}
+
+/// Bounded counterpart of the `embedded_exif_tags` / `embedded_xmp_packets` /
+/// PNG-text extraction: mirrors their container branch order but reads only
+/// the ranges each parser needs.
+fn read_embedded(r: &mut RangeReader) -> EmbeddedMetadata {
+    let magic = FileMagic::probe(r);
+    if magic.is_png() {
+        return read_png(r);
+    }
+    if magic.is_jpeg() {
+        let (exif, xmp) = read_jpeg(r);
+        return EmbeddedMetadata::from_parts(Vec::new(), exif, xmp);
+    }
+    if magic.is_webp() {
+        let (exif, xmp) = read_webp(r);
+        return EmbeddedMetadata::from_parts(Vec::new(), exif, xmp);
+    }
+    if magic.is_tiff() {
+        let exif = parse_tiff_tags_file(r);
+        // The XMP extractor has no TIFF branch: a TIFF that also looks like
+        // BMFF/JXL/GIF falls through to those (or their scan) there.
+        let xmp = if is_bmff_image_file(r) {
+            read_bmff(r).1
+        } else if magic.is_jxl() {
+            read_jxl(r).1
+        } else if magic.is_gif() {
+            read_gif_xmp(r)
+        } else {
+            Vec::new()
+        };
+        return EmbeddedMetadata::from_parts(Vec::new(), exif, xmp);
+    }
+    if is_bmff_image_file(r) {
+        let (exif_payloads, xmp) = read_bmff(r);
+        return EmbeddedMetadata::from_parts(Vec::new(), first_exif_tags(exif_payloads), xmp);
+    }
+    if magic.is_jxl() {
+        let (exif_payloads, xmp) = read_jxl(r);
+        return EmbeddedMetadata::from_parts(Vec::new(), first_exif_tags(exif_payloads), xmp);
+    }
+    if magic.is_gif() {
+        return EmbeddedMetadata::from_parts(Vec::new(), HashMap::new(), read_gif_xmp(r));
+    }
+    // No supported container: every extractor returns nothing for these.
+    EmbeddedMetadata::default()
+}
+
+fn first_exif_tags(payloads: Vec<Vec<u8>>) -> HashMap<u16, String> {
+    for payload in &payloads {
+        let tags = parse_exif_item_payload(payload);
+        if !tags.is_empty() {
+            return tags;
+        }
+    }
+    HashMap::new()
+}
+
+/// PNG: walk chunk headers, reading only text and eXIf payloads.
+fn read_png(r: &mut RangeReader) -> EmbeddedMetadata {
+    let mut png_texts: Vec<(String, String)> = Vec::new();
+    let mut exif: Option<HashMap<u16, String>> = None;
+    let len = r.len();
+    let mut pos: u64 = 8;
+    let mut steps = 0usize;
+    while pos + 8 <= len {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            break;
+        }
+        let Some(hdr) = r.read_array::<8>(pos) else { break };
+        let chunk_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let ctype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let start = pos + 8;
+        let end = start.saturating_add(chunk_len).min(len);
+        let available = end - start;
+        let is_text = &ctype == b"tEXt" || &ctype == b"zTXt" || &ctype == b"iTXt";
+        if is_text {
+            if let Some(data) = r.read(start, available, MAX_METADATA_SEGMENT) {
+                png_text_chunk_value(&ctype, &data, &mut png_texts);
+            }
+        } else if &ctype == b"eXIf" && exif.is_none() {
+            if let Some(data) = r.read(start, available, MAX_METADATA_SEGMENT) {
+                if !data.is_empty() {
+                    exif = Some(parse_tiff_tags(&data));
+                }
+            }
+        }
+        pos = end + 4; // skip CRC
+        if &ctype == b"IEND" {
+            break;
+        }
+    }
+    let xmp_packets = png_xmp_from_texts(&png_texts);
+    EmbeddedMetadata::from_parts(png_texts, exif.unwrap_or_default(), xmp_packets)
+}
+
+/// JPEG: marker walk, reading only APP1 payloads (EXIF + XMP).
+fn read_jpeg(r: &mut RangeReader) -> (HashMap<u16, String>, Vec<Vec<u8>>) {
+    const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_NS: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    let mut exif: Option<HashMap<u16, String>> = None;
+    let mut main: Option<Vec<u8>> = None;
+    let mut ext_segments: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
+    let len = r.len();
+    let mut i: u64 = 2;
+    let mut steps = 0usize;
+    while i + 4 <= len {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            break;
+        }
+        let Some(hdr) = r.read_array::<4>(i) else { break };
+        if hdr[0] != 0xFF {
+            break;
+        }
+        let marker = hdr[1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([hdr[2], hdr[3]]) as u64;
+        if seg_len < 2 || i + 2 + seg_len > len {
+            break;
+        }
+        if marker == 0xE1 {
+            let payload_len = seg_len - 2;
+            if let Some(payload) = r.read(i + 4, payload_len, MAX_METADATA_SEGMENT) {
+                if exif.is_none() && payload.len() >= 6 && &payload[..6] == b"Exif\0\0" {
+                    exif = Some(parse_tiff_tags(&payload[6..]));
+                }
+                if payload.len() >= XMP_NS.len() && &payload[..XMP_NS.len()] == XMP_NS {
+                    if main.is_none() {
+                        main = Some(payload[XMP_NS.len()..].to_vec());
+                    }
+                } else if payload.len() >= EXT_NS.len() + 40
+                    && &payload[..EXT_NS.len()] == EXT_NS
+                {
+                    let rest = &payload[EXT_NS.len()..];
+                    let guid = String::from_utf8_lossy(&rest[0..32]).to_lowercase();
+                    let total = u32::from_be_bytes([rest[32], rest[33], rest[34], rest[35]]);
+                    let offset = u32::from_be_bytes([rest[36], rest[37], rest[38], rest[39]]);
+                    if guid.len() == 32 && total > 0 {
+                        ext_segments.push((guid, total, offset, rest[40..].to_vec()));
+                    }
+                }
+            }
+        }
+        i += 2 + seg_len;
+    }
+    let mut xmp: Vec<Vec<u8>> = Vec::new();
+    if let Some(main_packet) = main {
+        xmp.push(main_packet.clone());
+        if !ext_segments.is_empty() {
+            if let Some(want) = extended_xmp_guid(&main_packet) {
+                let segs: Vec<&(String, u32, u32, Vec<u8>)> = ext_segments
+                    .iter()
+                    .filter(|(g, _, _, _)| g == &want)
+                    .collect();
+                if let Some(assembled) = assemble_extended_xmp(&segs) {
+                    xmp.push(assembled);
+                }
+            }
+        }
+    }
+    (exif.unwrap_or_default(), xmp)
+}
+
+/// WebP: RIFF chunk walk, reading only EXIF/XMP payloads.
+fn read_webp(r: &mut RangeReader) -> (HashMap<u16, String>, Vec<Vec<u8>>) {
+    let len = r.len();
+    let mut pos: u64 = 12;
+    let mut exif: Option<HashMap<u16, String>> = None;
+    let mut xmp: Vec<Vec<u8>> = Vec::new();
+    let mut steps = 0usize;
+    while pos + 8 <= len {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            break;
+        }
+        let Some(hdr) = r.read_array::<8>(pos) else { break };
+        let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
+        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        let start = pos + 8;
+        let end = start.saturating_add(size).min(len);
+        let available = end - start;
+        if &fourcc == b"EXIF" {
+            if exif.is_none() && available > 0 {
+                if let Some(data) = r.read(start, available, MAX_METADATA_SEGMENT) {
+                    exif = Some(parse_tiff_tags(&data));
+                }
+            }
+        } else if &fourcc == b"XMP " && available > 0 {
+            if let Some(data) = r.read(start, available, MAX_METADATA_SEGMENT) {
+                xmp.push(data);
+            }
+        }
+        pos = end + (size % 2);
+    }
+    (exif.unwrap_or_default(), xmp)
+}
+
+/// GIF: walk blocks, reading only the XMP application extension payload.
+fn read_gif_xmp(r: &mut RangeReader) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let len = r.len();
+    if len < 13 {
+        return out;
+    }
+    let Some(head) = r.read_raw(0, 13, 13) else { return out };
+    if &head[0..6] != b"GIF87a" && &head[0..6] != b"GIF89a" {
+        return out;
+    }
+    let mut pos: u64 = 13; // header (6) + logical screen descriptor (7)
+    let packed = head[10];
+    if packed & 0x80 != 0 {
+        let gct_size = 3u64 * (1u64 << ((packed & 0x07) + 1));
+        pos = pos.saturating_add(gct_size);
+    }
+    let mut steps = 0usize;
+    while pos < len {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            break;
+        }
+        let Some(block) = r.read_byte(pos) else { break };
+        match block {
+            0x3B => break, // trailer
+            0x21 => {
+                let Some(label) = r.read_byte(pos + 1) else { break };
+                pos += 2;
+                if label == 0xFF {
+                    let Some(bs) = r.read_byte(pos) else { break };
+                    pos += 1;
+                    let Some(app) = r.read_raw(pos, bs as u64, 255) else { break };
+                    let is_xmp =
+                        app.len() >= 11 && &app[0..8] == b"XMP Data" && &app[8..11] == b"XMP";
+                    pos += bs as u64;
+                    let data = read_gif_subblocks(r, &mut pos, is_xmp);
+                    if is_xmp && !data.is_empty() {
+                        out.push(data);
+                    }
+                } else if label == 0xF9 {
+                    // Graphic Control: one sized block + terminator.
+                    let Some(bs) = r.read_byte(pos) else { break };
+                    pos += 1 + bs as u64;
+                    if r.read_byte(pos) == Some(0) {
+                        pos += 1;
+                    }
+                } else {
+                    let _ = read_gif_subblocks(r, &mut pos, false);
+                }
+            }
+            0x2C => {
+                // Image separator + 9-byte descriptor.
+                pos += 1;
+                let Some(desc) = r.read_raw(pos, 9, 9) else { break };
+                let local = desc[8];
+                pos += 9;
+                if local & 0x80 != 0 {
+                    pos = pos.saturating_add(3 * (1u64 << ((local & 0x07) + 1)));
+                }
+                if pos >= len {
+                    break;
+                }
+                pos += 1; // LZW minimum code size
+                let _ = read_gif_subblocks(r, &mut pos, false);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Walk GIF sub-blocks from `pos`, optionally collecting their bytes
+/// (capped at `MAX_METADATA_SEGMENT`).
+fn read_gif_subblocks(r: &mut RangeReader, pos: &mut u64, collect: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let len = r.len();
+    while *pos < len {
+        let Some(size) = r.read_byte(*pos) else { break };
+        *pos += 1;
+        if size == 0 {
+            break;
+        }
+        let size = size as u64;
+        if *pos + size > len {
+            break;
+        }
+        if collect {
+            let room = MAX_METADATA_SEGMENT.saturating_sub(out.len());
+            let want = size.min(room as u64);
+            if want > 0 {
+                if let Some(chunk) = r.read(*pos, want, MAX_METADATA_SEGMENT) {
+                    out.extend_from_slice(&chunk);
+                }
+            }
+        }
+        *pos += size;
+    }
+    out
+}
+
+fn u16_at_file(r: &mut RangeReader, off: u64, le: bool) -> Option<u16> {
+    let b = r.read_array::<2>(off)?;
+    Some(if le {
+        u16::from_le_bytes(b)
+    } else {
+        u16::from_be_bytes(b)
+    })
+}
+
+fn u32_at_file(r: &mut RangeReader, off: u64, le: bool) -> Option<u32> {
+    let b = r.read_array::<4>(off)?;
+    Some(if le {
+        u32::from_le_bytes(b)
+    } else {
+        u32::from_be_bytes(b)
+    })
+}
+
+/// File-backed mirror of `parse_tiff_tags`'s `read_entry`: reads only the
+/// value bytes the entry references.
+fn read_tiff_entry_file(r: &mut RangeReader, e: u64, le: bool) -> Option<String> {
+    let typ = u16_at_file(r, e + 2, le)?;
+    let count = u32_at_file(r, e + 4, le)? as usize;
+    let data_off = if count.checked_mul(2)? <= 8 && typ == 2 {
+        e + 8
+    } else {
+        u32_at_file(r, e + 8, le)? as u64
+    };
+    match typ {
+        2 | 1 | 7 => {
+            let raw = r.read(data_off, count as u64, MAX_TIFF_VALUE)?;
+            if typ == 2 {
+                Some(
+                    String::from_utf8_lossy(&raw)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string(),
+                )
+            } else {
+                Some(format!("bytes:{}", hex::encode(raw)))
+            }
+        }
+        5 => {
+            if count > MAX_TIFF_COMPONENTS {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for i in 0..count {
+                let no = data_off + (i as u64) * 8;
+                let num = u32_at_file(r, no, le)?;
+                let den = u32_at_file(r, no + 4, le)?;
+                parts.push(if den == 0 {
+                    num as f64
+                } else {
+                    num as f64 / den as f64
+                });
+            }
+            Some(
+                parts
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }
+        3 => {
+            if count > MAX_TIFF_COMPONENTS {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for i in 0..count {
+                parts.push(u16_at_file(r, data_off + (i as u64) * 2, le)?.to_string());
+            }
+            Some(parts.join(","))
+        }
+        4 => {
+            if count > MAX_TIFF_COMPONENTS {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for i in 0..count {
+                parts.push(u32_at_file(r, data_off + (i as u64) * 4, le)?.to_string());
+            }
+            Some(parts.join(","))
+        }
+        _ => None,
+    }
+}
+
+/// File-backed mirror of `parse_tiff_tags`: IFD headers and referenced
+/// values only.
+fn parse_tiff_tags_file(r: &mut RangeReader) -> HashMap<u16, String> {
+    let mut out = HashMap::new();
+    if r.len() < 8 {
+        return out;
+    }
+    let Some(head) = r.read_array::<8>(0) else {
+        return out;
+    };
+    let le = &head[0..2] == b"II";
+    let Some(ifd0) = u32_at_file(r, 4, le).map(|v| v as u64) else {
+        return out;
+    };
+    let mut ifds = vec![ifd0];
+    let mut idx = 0;
+    let mut visited: HashSet<u64> = HashSet::new();
+    while idx < ifds.len() {
+        let ifd_off = ifds[idx];
+        idx += 1;
+        // Cap total IFDs visited and break offset cycles (crafted EXIF
+        // offsets can otherwise loop forever).
+        if !visited.insert(ifd_off) {
+            continue;
+        }
+        if visited.len() > 4 {
+            break;
+        }
+        let Some(count) = u16_at_file(r, ifd_off, le).map(|v| v as usize) else {
+            continue;
+        };
+        for n in 0..count {
+            let e = ifd_off + 2 + (n as u64) * 12;
+            let Some(tag) = u16_at_file(r, e, le) else { continue };
+            if tag == 0x8769 {
+                if let Some(exif_off) = u32_at_file(r, e + 8, le).map(|v| v as u64) {
+                    ifds.push(exif_off);
+                }
+                continue;
+            }
+            if let Some(v) = read_tiff_entry_file(r, e, le) {
+                out.entry(tag).or_insert(v);
             }
         }
     }
     out
 }
 
+#[derive(Clone, Copy)]
+struct FileBox {
+    typ: [u8; 4],
+    start: u64,
+    end: u64,
+}
+
+/// File-backed mirror of `bmff_boxes`: walks box headers, yielding payload
+/// spans without reading the payloads.
+fn walk_file_boxes(r: &mut RangeReader, mut pos: u64, end: u64) -> Vec<FileBox> {
+    let mut out = Vec::new();
+    let end = end.min(r.len());
+    let mut steps = 0usize;
+    while pos + 8 <= end {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            break;
+        }
+        let Some(hdr) = r.read_array::<8>(pos) else { break };
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (size, header) = match size32 {
+            0 => (end - pos, 8u64),
+            1 => {
+                if pos.checked_add(16).map_or(true, |v| v > end) {
+                    break;
+                }
+                let Some(b) = r.read_array::<8>(pos + 8) else { break };
+                (u64::from_be_bytes(b), 16u64)
+            }
+            n => (n as u64, 8u64),
+        };
+        if size < header {
+            break;
+        }
+        let Some(box_end) = pos.checked_add(size) else { break };
+        if box_end > end {
+            break;
+        }
+        out.push(FileBox {
+            typ,
+            start: pos + header,
+            end: box_end,
+        });
+        pos = box_end;
+    }
+    out
+}
+
+/// End of the first box, mirroring `bmff_boxes`' validity rules.
+fn first_box_end(r: &mut RangeReader) -> Option<u64> {
+    let len = r.len();
+    if len < 8 {
+        return None;
+    }
+    let hdr = r.read_array::<8>(0)?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let (size, header) = match size32 {
+        0 => (len, 8u64),
+        1 => {
+            if len < 16 {
+                return None;
+            }
+            let b = r.read_array::<8>(8)?;
+            (u64::from_be_bytes(b), 16u64)
+        }
+        n => (n as u64, 8u64),
+    };
+    if size < header || size > len {
+        return None;
+    }
+    Some(size)
+}
+
+/// File-backed mirror of `is_bmff_image` (ftyp brands only; the brand list is
+/// unchanged, so MP4 brands are still not treated as images).
+fn is_bmff_image_file(r: &mut RangeReader) -> bool {
+    let file_len = r.len();
+    if file_len < 12 {
+        return false;
+    }
+    let Some(hdr) = r.read_array::<8>(0) else {
+        return false;
+    };
+    if &hdr[4..8] != b"ftyp" {
+        return false;
+    }
+    const BRANDS: &[&[u8; 4]] = &[
+        b"avif", b"avis", b"heic", b"heif", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"mif1",
+        b"mif2", b"msf1",
+    ];
+    // ftyp is tiny in practice; cap the brand scan so a crafted first box
+    // cannot turn this into a multi-million-read loop.
+    const MAX_FTYP_BRANDS: u64 = 1 << 20;
+    let ftyp_end = first_box_end(r)
+        .unwrap_or(file_len)
+        .min(file_len)
+        .min(8 + MAX_FTYP_BRANDS);
+    let mut pos = 8u64;
+    while pos + 4 <= ftyp_end {
+        let Some(brand) = r.read_array::<4>(pos) else { break };
+        if BRANDS.iter().any(|b| b.as_slice() == brand.as_slice()) {
+            return true;
+        }
+        pos += 4;
+    }
+    false
+}
+
+/// File-backed mirror of `bmff_metadata_items`: descends into `meta`, reads
+/// `iinf`/`iloc` tables, and reads only the item extents.
+fn read_bmff(r: &mut RangeReader) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut exif_payloads: Vec<Vec<u8>> = Vec::new();
+    let mut xmp_packets: Vec<Vec<u8>> = Vec::new();
+    let file_len = r.len();
+    let top = walk_file_boxes(r, 0, file_len);
+    let Some(meta) = top.iter().find(|b| &b.typ == b"meta") else {
+        return (exif_payloads, xmp_packets);
+    };
+    if meta.start + 4 > meta.end {
+        return (exif_payloads, xmp_packets);
+    }
+    let children = walk_file_boxes(r, meta.start + 4, meta.end);
+    for child in &children {
+        let size = child.end - child.start;
+        if &child.typ == b"xml " || &child.typ == b"XMP " {
+            if let Some(payload) = r.read(child.start, size, MAX_METADATA_SEGMENT) {
+                if !payload.is_empty() {
+                    xmp_packets.push(payload);
+                }
+            }
+        } else if &child.typ == b"Exif" {
+            if let Some(payload) = r.read(child.start, size, MAX_METADATA_SEGMENT) {
+                exif_payloads.push(payload);
+            }
+        }
+    }
+    if !exif_payloads.is_empty() && !xmp_packets.is_empty() {
+        return (exif_payloads, xmp_packets);
+    }
+    // iinf: item_id -> (item_type, content_type)
+    let item_info = match children.iter().find(|b| &b.typ == b"iinf") {
+        Some(iinf) => match r.read(iinf.start, iinf.end - iinf.start, MAX_METADATA_SEGMENT) {
+            Some(payload) => parse_iinf_payload(&payload),
+            None => HashMap::new(),
+        },
+        None => HashMap::new(),
+    };
+    // iloc: item_id -> extents (construction_method 0 = file offsets)
+    if let Some(iloc) = children.iter().find(|b| &b.typ == b"iloc") {
+        if let Some(payload) = r.read(iloc.start, iloc.end - iloc.start, MAX_METADATA_SEGMENT) {
+            parse_iloc_payload(r, &payload, &item_info, &mut exif_payloads, &mut xmp_packets);
+        }
+    }
+    // Old behaviour: no XMP from the box tables -> scan for it.
+    if xmp_packets.is_empty() {
+        xmp_packets = scan_xmp_packets_file(r);
+    }
+    (exif_payloads, xmp_packets)
+}
+
+/// Mirror of the `iinf`/`infe` parsing in `bmff_metadata_items`.
+fn parse_iinf_payload(payload: &[u8]) -> HashMap<u32, (String, String)> {
+    let mut item_info: HashMap<u32, (String, String)> = HashMap::new();
+    let mut pos = 4usize; // version/flags
+    let version = payload.first().copied().unwrap_or(0);
+    if version == 0 {
+        pos += 2;
+    } else {
+        pos += 4;
+    }
+    if pos <= payload.len() {
+        for infe in bmff_boxes(payload, pos, payload.len()) {
+            let p = &payload[infe.start..infe.end];
+            if p.is_empty() {
+                continue;
+            }
+            let iver = p[0];
+            let mut cur = 4usize; // version/flags
+            let item_id = if iver >= 3 {
+                let Some(id) = read_be_uint(p, &mut cur, 4) else {
+                    continue;
+                };
+                id as u32
+            } else {
+                let Some(id) = read_be_uint(p, &mut cur, 2) else {
+                    continue;
+                };
+                id as u32
+            };
+            let Some(_) = read_be_uint(p, &mut cur, 2) else {
+                continue;
+            }; // protection index
+            if cur + 4 > p.len() {
+                continue;
+            }
+            let item_type = String::from_utf8_lossy(&p[cur..cur + 4]).into_owned();
+            cur += 4;
+            let _item_name = read_cstring(p, &mut cur);
+            let mut content_type = String::new();
+            if item_type == "mime" && cur < p.len() {
+                content_type = read_cstring(p, &mut cur);
+            }
+            item_info.insert(item_id, (item_type, content_type));
+        }
+    }
+    item_info
+}
+
+/// Mirror of the `iloc` parsing in `bmff_metadata_items`, reading item
+/// extents from the file instead of a whole-file buffer.
+fn parse_iloc_payload(
+    r: &mut RangeReader,
+    p: &[u8],
+    item_info: &HashMap<u32, (String, String)>,
+    exif_payloads: &mut Vec<Vec<u8>>,
+    xmp_packets: &mut Vec<Vec<u8>>,
+) {
+    if p.len() < 6 {
+        return;
+    }
+    let version = p[0];
+    let offset_size = (p[4] >> 4) as usize;
+    let length_size = (p[4] & 0x0F) as usize;
+    let base_offset_size = (p[5] >> 4) as usize;
+    let index_size = if version == 1 || version == 2 {
+        (p[5] & 0x0F) as usize
+    } else {
+        0
+    };
+    let mut cur = 6usize;
+    let item_count = if version < 2 {
+        read_be_uint(p, &mut cur, 2)
+    } else {
+        read_be_uint(p, &mut cur, 4)
+    };
+    let Some(count) = item_count else { return };
+    for _ in 0..count.min(10_000) {
+        let item_id = if version < 2 {
+            read_be_uint(p, &mut cur, 2)
+        } else {
+            read_be_uint(p, &mut cur, 4)
+        };
+        let Some(item_id) = item_id else { break };
+        let construction_method = if version == 1 || version == 2 {
+            match read_be_uint(p, &mut cur, 2) {
+                Some(v) => v,
+                None => break,
+            }
+        } else {
+            0
+        };
+        if read_be_uint(p, &mut cur, 2).is_none() {
+            break;
+        } // data_reference_index
+        let base_offset = match read_be_uint(p, &mut cur, base_offset_size) {
+            Some(v) => v,
+            None => break,
+        };
+        let extent_count = match read_be_uint(p, &mut cur, 2) {
+            Some(v) => v,
+            None => break,
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        let mut ok = true;
+        for _ in 0..extent_count.min(10_000) {
+            if index_size > 0 && read_be_uint(p, &mut cur, index_size).is_none() {
+                ok = false;
+                break;
+            }
+            let off = match read_be_uint(p, &mut cur, offset_size) {
+                Some(v) => v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            let len = match read_be_uint(p, &mut cur, length_size) {
+                Some(v) => v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            if construction_method == 0 {
+                let start = base_offset.saturating_add(off);
+                let end = start.saturating_add(len);
+                if end > r.len() {
+                    ok = false;
+                    break;
+                }
+                let room = MAX_METADATA_SEGMENT.saturating_sub(payload.len()) as u64;
+                if len > room {
+                    ok = false;
+                    break;
+                }
+                match r.read(start, len, MAX_METADATA_SEGMENT) {
+                    Some(chunk) => payload.extend_from_slice(&chunk),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok || payload.is_empty() || construction_method != 0 {
+            continue;
+        }
+        if let Some((item_type, content_type)) = item_info.get(&(item_id as u32)) {
+            if item_type == "Exif" {
+                exif_payloads.push(payload);
+            } else if item_type == "mime"
+                && (content_type.contains("rdf")
+                    || content_type.contains("xml")
+                    || content_type.contains("xmp"))
+            {
+                xmp_packets.push(payload);
+            }
+        }
+    }
+}
+
+/// File-backed mirror of `jxl_metadata_items`: top-level box walk only.
+fn read_jxl(r: &mut RangeReader) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut exif_payloads: Vec<Vec<u8>> = Vec::new();
+    let mut xmp_packets: Vec<Vec<u8>> = Vec::new();
+    let file_len = r.len();
+    for b in walk_file_boxes(r, 0, file_len) {
+        let size = b.end - b.start;
+        if &b.typ == b"xml " {
+            if let Some(payload) = r.read(b.start, size, MAX_METADATA_SEGMENT) {
+                if !payload.is_empty() {
+                    xmp_packets.push(payload);
+                }
+            }
+        } else if &b.typ == b"Exif" {
+            if let Some(payload) = r.read(b.start, size, MAX_METADATA_SEGMENT) {
+                exif_payloads.push(payload);
+            }
+        }
+    }
+    if xmp_packets.is_empty() {
+        xmp_packets = scan_xmp_packets_file(r);
+    }
+    (exif_payloads, xmp_packets)
+}
+
+/// Streaming `find_subslice` over the file, with a bounded window.
+fn find_in_file(r: &mut RangeReader, needle: &[u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from > r.len() {
+        return None;
+    }
+    let len = r.len();
+    let keep = needle.len().saturating_sub(1);
+    let mut window: Vec<u8> = Vec::new();
+    let mut base = from;
+    let mut pos = from;
+    loop {
+        while window.len() < needle.len() && pos < len {
+            let want = ((len - pos).min(SCAN_CHUNK as u64)) as usize;
+            let Some(chunk) = r.read_raw(pos, want as u64, SCAN_CHUNK) else {
+                return None;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            pos += want as u64;
+            window.extend_from_slice(&chunk);
+        }
+        if window.len() >= needle.len() {
+            if let Some(i) = find_subslice(&window, needle, 0) {
+                return Some(base + i as u64);
+            }
+            if pos >= len {
+                return None;
+            }
+            let drop = window.len() - keep;
+            window.drain(..drop);
+            base += drop as u64;
+        } else if pos >= len {
+            return None;
+        }
+    }
+}
+
+/// Streaming `scan_xmp_packets`: same marker order and dedupe, bounded
+/// memory (packets above `MAX_XMP_PACKET` are skipped).
+fn scan_xmp_packets_file(r: &mut RangeReader) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (open, close) in [
+        (&b"<x:xmpmeta"[..], &b"</x:xmpmeta>"[..]),
+        (&b"<rdf:RDF"[..], &b"</rdf:RDF>"[..]),
+    ] {
+        let mut from: u64 = 0;
+        while out.len() < 4 {
+            let Some(start) = find_in_file(r, open, from) else { break };
+            let Some(close_at) = find_in_file(r, close, start) else { break };
+            let end = close_at + close.len() as u64;
+            let plen = end.saturating_sub(start);
+            if plen <= MAX_XMP_PACKET as u64 {
+                if let Some(packet) = r.read_raw(start, plen, MAX_XMP_PACKET) {
+                    if !packet.is_empty() && !out.contains(&packet) {
+                        out.push(packet);
+                    }
+                }
+            }
+            from = end;
+        }
+    }
+    out
+}
+
 pub(crate) async fn extract_media_metadata(path: &Path) -> Value {
+    extract_media_metadata_with(path, None).await
+}
+
+/// `extract_media_metadata` with an optional already-parsed embedded-metadata
+/// snapshot, so a caller that also parses sidecars/dates does not re-read the
+/// file.
+pub(crate) async fn extract_media_metadata_with(
+    path: &Path,
+    embedded: Option<EmbeddedMetadata>,
+) -> Value {
     let (file_type, mime_type) = sniff_type(path);
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut meta = serde_json::Map::new();
@@ -1100,16 +2235,21 @@ pub(crate) async fn extract_media_metadata(path: &Path) -> Value {
         meta.insert("width".into(), json!(w));
         meta.insert("height".into(), json!(h));
     }
-    let texts = tokio::task::spawn_blocking({
-        let p = path.to_path_buf();
-        move || parse_png_text_ordered(&p)
-    })
-    .await
-    .unwrap_or_default();
+    // One read of the file covers PNG text chunks, EXIF tags and embedded XMP
+    // for the rest of this function (and can be shared by the caller).
+    let embedded = match embedded {
+        Some(e) => e,
+        None => {
+            let p = path.to_path_buf();
+            tokio::task::spawn_blocking(move || EmbeddedMetadata::read(&p))
+                .await
+                .unwrap_or_default()
+        }
+    };
     let mut container_parameters: Option<Value> = None;
     let mut raw_prompt_graph: Option<Value> = None;
     let mut raw_text_prompt: Option<String> = None;
-    for (k, v) in &texts {
+    for (k, v) in embedded.png_texts() {
         let k_low = k.to_lowercase();
         let ignored = [
             "icc_profile",
@@ -1151,12 +2291,7 @@ pub(crate) async fn extract_media_metadata(path: &Path) -> Value {
         }
         meta.insert(k.clone(), parsed);
     }
-    let exif = tokio::task::spawn_blocking({
-        let p = path.to_path_buf();
-        move || embedded_exif_tags(&p)
-    })
-    .await
-    .unwrap_or_default();
+    let exif = embedded.exif_tags();
     let mut user_comment_ifd0: Option<Value> = None;
     let mut image_description: Option<Value> = None;
     let mut xp_comment: Option<Value> = None;
@@ -1213,7 +2348,7 @@ pub(crate) async fn extract_media_metadata(path: &Path) -> Value {
     }
     // Embedded XMP packets beyond PNG text chunks (JPEG APP1, WebP `XMP `):
     // merge any keys not already supplied by a PNG text chunk.
-    for packet in embedded_xmp_packets(path) {
+    for packet in embedded.xmp_packets() {
         let parsed_xmp = crate::ai_metadata::parse_xmp_packet(&packet);
         if parsed_xmp.is_empty() {
             continue;
@@ -2294,6 +3429,46 @@ pub async fn media_batch_metadata(
     Json(json!({"items": Value::Object(items)})).into_response()
 }
 
+/// Sibling `.json`/`.xmp` files the metadata parsers can actually match
+/// (exact `<name>.<ext>` and stem `<stem>.<ext>` forms), read once. Names are
+/// compared lowercased like the previous full-directory scan.
+fn read_candidate_sidecars(media_path: &Path) -> Vec<(String, Vec<u8>)> {
+    let (Some(name), Some(stem)) = (media_path.file_name(), media_path.file_stem()) else {
+        return Vec::new();
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    let stem = stem.to_string_lossy().to_lowercase();
+    let mut wanted: HashSet<String> = HashSet::new();
+    for ext in ["json", "xmp"] {
+        wanted.insert(format!("{}.{}", name, ext));
+        wanted.insert(format!("{}.{}", stem, ext));
+    }
+    let Some(parent) = media_path.parent() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if wanted.contains(&fname.to_lowercase()) {
+                found.push((fname, p));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+        .into_iter()
+        .filter_map(|(name, p)| std::fs::read(&p).ok().map(|b| (name, b)))
+        .collect()
+}
+
 async fn scan_date_one(
     state: Arc<AppState>,
     pool: PgPool,
@@ -2314,68 +3489,58 @@ async fn scan_date_one(
     if let Some(src) = &source {
         if let Ok(url) = reqwest::Url::parse(src) {
             if let Some(kind) = detect_booru(&url) {
-                if let Ok(post) =
-                    fetch_booru_post(&pool, proxy_url.as_deref(), &url, kind).await
-                {
+                if let Ok(post) = fetch_booru_post(&pool, proxy_url.as_deref(), &url, kind).await {
                     booru_date = post.uploaded_at;
                 }
             }
         }
     }
-    // Sidecar date via the configured metadata parser suite (sibling .json/.xmp files).
-    let mut sidecar_date: Option<String> = None;
-    if let Some(vp) = &valid_path {
-        if let Some(parent) = vp.parent() {
-            let mut found: Vec<(String, PathBuf)> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let name = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let lower = name.to_lowercase();
-                    if lower.ends_with(".json") || lower.ends_with(".xmp") {
-                        found.push((name, p));
-                    }
-                }
-            }
-            found.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut siblings: Vec<(String, Vec<u8>)> = Vec::new();
-            for (name, p) in found {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    siblings.push((name, bytes));
-                }
-            }
-            let parsed = {
-                let s = state.settings.read().await;
-                crate::sidecar_parsers::parse_sidecars(vp, &siblings, &s)
-            };
-            sidecar_date = parsed.date;
-        }
-    }
-    let embedded = match &valid_path {
-        Some(vp) => extract_embedded_date(vp).await,
-        None => None,
-    };
     // Automatic picks (upstream `resolve_custom_date` booru/sidecar
     // steps) use bounded candidate parsing, not the explicit parser.
-    let resolved: Option<(String, &'static str)> = booru_date
+    // Booru has the highest precedence: stop before touching the file.
+    if let Some(dt) = booru_date
         .as_deref()
         .and_then(crate::uploads::parse_candidate_ts)
-        .map(|dt| (iso_of(&dt), "booru"))
-        .or_else(|| {
-            sidecar_date
-                .as_deref()
-                .and_then(crate::uploads::parse_candidate_ts)
-                .map(|dt| (iso_of(&dt), "sidecar"))
-        })
-        .or_else(|| embedded.map(|dt| (iso_of(&dt), "exif")));
-    let value = match resolved {
-        Some((dt, origin)) => json!({"custom_date": dt, "origin": origin}),
+    {
+        return (mid, json!({"custom_date": iso_of(&dt), "origin": "booru"}));
+    }
+    let Some(vp) = valid_path else {
+        return (mid, json!({"custom_date": Value::Null, "origin": Value::Null}));
+    };
+    // Sidecar date via the configured metadata parser suite. Directory
+    // enumeration + reads + parsing are blocking work.
+    let (enabled, priority, field_map) = {
+        let s = state.settings.read().await;
+        s.metadata_parser_settings()
+    };
+    let (parsed, embedded_cell) = tokio::task::spawn_blocking({
+        let vp = vp.clone();
+        move || {
+            let siblings = read_candidate_sidecars(&vp);
+            let embedded_cell = std::cell::OnceCell::new();
+            let parsed = crate::sidecar_parsers::parse_sidecars_with_config_cell(
+                &vp,
+                &siblings,
+                &enabled,
+                &priority,
+                &field_map,
+                &embedded_cell,
+            );
+            (parsed, embedded_cell)
+        }
+    })
+    .await
+    .unwrap_or_default();
+    if let Some(dt) = parsed
+        .date
+        .as_deref()
+        .and_then(crate::uploads::parse_candidate_ts)
+    {
+        return (mid, json!({"custom_date": iso_of(&dt), "origin": "sidecar"}));
+    }
+    let embedded = extract_embedded_date_with(&vp, embedded_cell.into_inner()).await;
+    let value = match embedded {
+        Some(dt) => json!({"custom_date": iso_of(&dt), "origin": "exif"}),
         None => json!({"custom_date": Value::Null, "origin": Value::Null}),
     };
     (mid, value)
@@ -2471,47 +3636,6 @@ fn missing_detail(missing: &HashSet<i32>) -> String {
     v.sort_unstable();
     v.truncate(10);
     format!("Media items not found: {:?}", v)
-}
-
-/// All implication rules with target patterns:
-/// (target_tag_ids, target_tag_patterns, implied_tag_ids).
-async fn fetch_implications_full(pool: &PgPool) -> Vec<(Vec<i32>, Vec<String>, Vec<i32>)> {
-    let rows: Vec<(i32, Option<Value>)> = sqlx::query_as(
-        "SELECT id, target_tag_patterns FROM blombooru_tag_implications ORDER BY id",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    let mut out = Vec::new();
-    for (imp_id, patterns) in rows {
-        let targets: Vec<i32> = sqlx::query_scalar(
-            "SELECT tag_id FROM blombooru_implication_targets WHERE implication_id = $1",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        let implied: Vec<i32> = sqlx::query_scalar(
-            "SELECT tag_id FROM blombooru_implication_implied WHERE implication_id = $1",
-        )
-        .bind(imp_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        let patterns: Vec<String> = patterns
-            .and_then(|v| v.as_array().cloned())
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.to_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if (!targets.is_empty() || !patterns.is_empty()) && !implied.is_empty() {
-            out.push((targets, patterns, implied));
-        }
-    }
-    out
 }
 
 /// Glob match with `*` wildcard (iterative, backtracking).

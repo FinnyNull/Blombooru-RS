@@ -130,12 +130,19 @@ async fn require_admin_inner(
         .flatten();
         return match row {
             Some((username, perm)) if perm == "admin" || (!strict && perm == "write") => {
-                let _ = sqlx::query(
-                    "UPDATE blombooru_api_keys SET last_used_at = now() WHERE key_hash = $1",
-                )
-                .bind(&hash)
-                .execute(&pool)
-                .await;
+                // Best-effort bookkeeping: don't hold the request on this
+                // write. A dropped update only affects the displayed
+                // last-used time.
+                let pool = pool.clone();
+                let hash = hash.clone();
+                tokio::spawn(async move {
+                    let _ = sqlx::query(
+                        "UPDATE blombooru_api_keys SET last_used_at = now() WHERE key_hash = $1",
+                    )
+                    .bind(&hash)
+                    .execute(&pool)
+                    .await;
+                });
                 Ok(username)
             }
             Some(_) if strict => Err(err(
@@ -695,12 +702,56 @@ pub(crate) async fn process_and_insert(
     description: Option<&str>,
     album_ids: &[i32],
 ) -> Result<i32, (StatusCode, String)> {
-    let hash = media_helpers::hash_file_md5(file_path).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("hash failed: {}", e),
-        )
-    })?;
+    process_and_insert_with_hash(
+        pool,
+        base_dir,
+        file_path,
+        unique_filename,
+        rating_input,
+        tags_str,
+        source,
+        description,
+        album_ids,
+        None,
+    )
+    .await
+}
+
+/// `process_and_insert` with an optional hash the caller already computed
+/// while streaming/assembling the file, avoiding a second full-file read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_and_insert_with_hash(
+    pool: &PgPool,
+    base_dir: &std::path::Path,
+    file_path: &std::path::Path,
+    unique_filename: &str,
+    rating_input: &str,
+    tags_str: &str,
+    source: Option<&str>,
+    description: Option<&str>,
+    album_ids: &[i32],
+    precomputed_hash: Option<&str>,
+) -> Result<i32, (StatusCode, String)> {
+    let hash = match precomputed_hash {
+        Some(h) => h.to_string(),
+        None => {
+            let p = file_path.to_path_buf();
+            tokio::task::spawn_blocking(move || media_helpers::hash_file_md5(&p))
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "hash task failed".to_string(),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("hash failed: {}", e),
+                    )
+                })?
+        }
+    };
     if let Ok(Some((existing_name,))) =
         sqlx::query_as::<_, (String,)>("SELECT filename FROM blombooru_media WHERE hash = $1")
             .bind(&hash)
@@ -833,6 +884,10 @@ pub(crate) async fn process_and_insert(
     Ok(media_id)
 }
 
+/// Legacy single-request uploads are streamed to disk with the same generous
+/// cap as session uploads (10GB).
+const MAX_LEGACY_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 pub async fn upload_media(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -850,8 +905,7 @@ pub async fn upload_media(
     let original_dir = base_dir.join("media").join("original");
     let _ = tokio::fs::create_dir_all(&original_dir).await;
 
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut file_name: Option<String> = None;
+    let mut staged_file: Option<(std::path::PathBuf, String)> = None;
     let mut rating = "safe".to_string();
     let mut tags = String::new();
     let mut source: Option<String> = None;
@@ -862,10 +916,48 @@ pub async fn upload_media(
     while let Ok(Some(field)) = multipart.next_field().await {
         match field.name() {
             Some("file") | Some("upload") => {
-                file_name = field.file_name().map(str::to_string);
-                match field.bytes().await {
-                    Ok(b) => file_bytes = Some(b.to_vec()),
-                    Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
+                let file_name = field.file_name().map(str::to_string);
+                if let Some((old, _)) = staged_file.take() {
+                    let _ = tokio::fs::remove_file(&old).await;
+                }
+                // Stream to a temp file next to the final destination instead
+                // of buffering the whole multipart field in RAM.
+                let tmp = original_dir.join(format!(".upload-{}", crate::uploads::new_session_id()));
+                let mut out = match tokio::fs::File::create(&tmp).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("write failed: {}", e),
+                        )
+                    }
+                };
+                match crate::uploads::stream_field_to_file(
+                    field,
+                    &mut out,
+                    MAX_LEGACY_UPLOAD_BYTES,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        staged_file = Some((tmp, file_name.unwrap_or_else(|| "file".into())));
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return match e {
+                            crate::uploads::PartStreamError::TooLarge => err(
+                                StatusCode::BAD_REQUEST,
+                                "File exceeds maximum upload size (10GB)",
+                            ),
+                            crate::uploads::PartStreamError::Read(e) => {
+                                err(StatusCode::BAD_REQUEST, &e)
+                            }
+                            crate::uploads::PartStreamError::Write(e) => err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("write failed: {}", e),
+                            ),
+                        };
+                    }
                 }
             }
             Some("rating") => {
@@ -901,6 +993,11 @@ pub async fn upload_media(
             _ => {}
         }
     }
+    if scanned_path.is_some() {
+        if let Some((tmp, _)) = staged_file.take() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
 
     let (file_path, unique_filename, was_scanned) = if let Some(sp) = &scanned_path {
         let p = std::path::PathBuf::from(sp);
@@ -923,16 +1020,16 @@ pub async fn upload_media(
             .unwrap_or_default();
         (canon, name, true)
     } else {
-        let Some(bytes) = file_bytes else {
+        let Some((tmp, fname)) = staged_file else {
             return err(
                 StatusCode::BAD_REQUEST,
                 "Either file or scanned_path is required",
             );
         };
-        let fname = file_name.unwrap_or_else(|| "file".into());
         let unique = media_helpers::get_unique_filename(&original_dir, &fname);
         let dest = original_dir.join(&unique);
-        if let Err(e) = tokio::fs::write(&dest, &bytes).await {
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("write failed: {}", e),
