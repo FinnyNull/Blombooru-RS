@@ -1050,20 +1050,38 @@
       return;
     }
 
-    // Kick off the full-file download immediately: it does not depend on
-    // the metadata (only the decode step does), so both requests run in
-    // parallel and the tile is ready one round-trip sooner. Abortable, so
-    // a bail-out below never leaves a big download running.
-    const abort = new AbortController();
-    const filePromise = fetch('/api/media/' + id + '/file', { credentials: 'include', signal: abort.signal });
-    filePromise.catch(() => { /* surfaced where it is awaited */ });
-
     let meta = metaGet(id);
     if (!meta || !meta.width || !meta.height) meta = await fetchMeta(id, true);
     if (!meta || !meta.width || !meta.height) {
-      abort.abort();
       throw new Error('no media metadata');
     }
+
+    // JXL / HEIC / HEIF originals are slow (or impossible) to decode in
+    // most browsers: JXL falls back to a ~1.4MB WASM decoder from a CDN and
+    // decodes full-res images one at a time, HEIC/HEIF barely decode at all.
+    // - JXL: use the original directly when the browser has a native JXL
+    //   decoder (fast path); otherwise use the server-rendered <=2048px
+    //   WebP preview.
+    // - HEIC/HEIF: always use the server WebP preview.
+    // - Other formats keep the full-file fetch.
+    const previewFilename = /\.(jxl|heic|heif)$/i.test(meta.filename || '');
+    const previewMime = /^image\/(jxl|hei[cf])$/i.test((meta.mime_type || '').split(';')[0].trim());
+    const isJxl = /\.jxl$/i.test(meta.filename || '') || /^image\/jxl$/i.test((meta.mime_type || '').split(';')[0].trim());
+    let usePreview = previewFilename || previewMime;
+    if (isJxl) {
+      const nativeJxl = typeof window.detectNativeJxlSupport === 'function'
+        ? await window.detectNativeJxlSupport()
+        : false;
+      usePreview = !nativeJxl;
+    }
+    const sourceKind = usePreview ? 'preview' : 'file';
+    const sourceQuery = usePreview && meta.hash ? '?v=' + encodeURIComponent(meta.hash) : '';
+
+    // Kick off the download immediately. Abortable, so a bail-out below
+    // never leaves a big download running.
+    const abort = new AbortController();
+    const filePromise = fetch('/api/media/' + id + '/' + sourceKind + sourceQuery, { credentials: 'include', signal: abort.signal });
+    filePromise.catch(() => { /* surfaced where it is awaited */ });
 
     // Render slightly above the display size so browser smoothing has
     // real pixels to work with; capped by the quality setting.

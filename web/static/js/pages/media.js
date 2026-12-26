@@ -119,7 +119,7 @@ class MediaViewer extends MediaViewerBase {
                 this.hiddenImpliedTags = new Set();
                 this.expandedTriggerTags = new Set();
             }
-            this.renderMedia(this.currentMedia);
+            await this.renderMedia(this.currentMedia);
             this.renderInfo(this.currentMedia, { isAdmin: app.isAdminMode });
             this.renderTags(this.currentMedia, { clickable: true });
 
@@ -427,7 +427,7 @@ class MediaViewer extends MediaViewerBase {
         }
     }
 
-    renderMedia(media) {
+    async renderMedia(media) {
         const container = this.el('media-container');
         if (media.file_type === 'video') {
             const video = document.createElement('video');
@@ -463,10 +463,25 @@ class MediaViewer extends MediaViewerBase {
             container.appendChild(video);
         } else {
             const img = document.createElement('img');
-            const previewEligible = /\.(png|jpe?g|avif|jxl|heic|heif)$/i.test(media.filename || '');
-            img.src = previewEligible
-                ? `/api/media/${media.id}/preview${media.hash ? '?v=' + media.hash : ''}`
-                : `/api/media/${media.id}/file${media.hash ? '?v=' + media.hash : ''}`;
+            const filename = media.filename || '';
+            const previewEligible = /\.(png|jpe?g|avif|jxl|heic|heif)$/i.test(filename);
+            const previewUrl = `/api/media/${media.id}/preview${media.hash ? '?v=' + media.hash : ''}`;
+            const fileUrl = `/api/media/${media.id}/file${media.hash ? '?v=' + media.hash : ''}`;
+            const isJxl = /\.jxl$/i.test(filename);
+            const isHeic = /\.(heic|heif)$/i.test(filename);
+            let nativeJxl = false;
+            if (isJxl && typeof window.detectNativeJxlSupport === 'function') {
+                nativeJxl = await window.detectNativeJxlSupport();
+            }
+            // Native JXL decoders are fast and render the original directly;
+            // browsers without one (and HEIC/HEIF everywhere) use the
+            // server-rendered WebP preview instead of raw originals that
+            // fail to display or decode in slow WASM. Other formats keep
+            // the server preview for the page and full originals fullscreen.
+            const useOriginal = isJxl && nativeJxl;
+            img.src = useOriginal ? fileUrl : (previewEligible ? previewUrl : fileUrl);
+            const previewOnly = (isJxl && !nativeJxl) || isHeic;
+            const fullscreenUrl = previewOnly ? previewUrl : fileUrl;
             img.alt = media.filename;
             img.id = 'main-media-image';
             img.style.cursor = 'pointer';
@@ -481,7 +496,7 @@ class MediaViewer extends MediaViewerBase {
             img.onload = () => {
                 if (!img.src.includes('no-thumbnail.png')) {
                     img.addEventListener('click', () => {
-                        this.fullscreenViewer.open(`/api/media/${media.id}/file${media.hash ? '?v=' + media.hash : ''}`, false);
+                        this.fullscreenViewer.open(fullscreenUrl, false);
                     });
                 }
             };

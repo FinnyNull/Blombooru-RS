@@ -285,3 +285,31 @@ window.unloadAllGifs = function (trackerSet = null, container = null) {
         }
     });
 };
+
+// Native JPEG XL support probe (cached once per page). Some browsers
+// (Chrome with JXL enabled, Safari) decode JXL natively; others need the
+// server-rendered WebP preview or the WASM fallback. A 60-byte 2x2 JXL is
+// decoded through createImageBitmap to detect real decoder support.
+(function () {
+    const JXL_PROBE_B64 = '/woIkAEAE4gCAMAAtZ8gAAAVKqOMG7yc6/nyQ4fFtI3rDG21bWEJY7O9MEhIOIONiwTfHKRx6QYkopIE';
+    let nativeJxlPromise = null;
+
+    window.detectNativeJxlSupport = function () {
+        if (!nativeJxlPromise) {
+            nativeJxlPromise = (async () => {
+                try {
+                    if (typeof createImageBitmap !== 'function') return false;
+                    const bin = atob(JXL_PROBE_B64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jxl' }));
+                    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+                    return true;
+                } catch (err) {
+                    return false;
+                }
+            })();
+        }
+        return nativeJxlPromise;
+    };
+})();

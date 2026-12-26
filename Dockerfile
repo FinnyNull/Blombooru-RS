@@ -29,7 +29,10 @@ COPY --from=builder /blombooru-rs /blombooru-rs
 # needed. LD_LIBRARY_PATH is declared here so the search path exists from
 # process start, before the libraries arrive; the app re-execs itself after
 # the first download so the loader picks the directories up.
-FROM debian:bookworm-slim AS runtime-base
+# Debian 13 (trixie) ships ffmpeg 7.1 built against libjxl 0.11, whose
+# JPEG XL decoder is markedly faster (and warning-free) compared with
+# bookworm's ffmpeg 5.1 / libjxl 0.7 on modern JXL codestreams.
+FROM debian:trixie-slim AS runtime-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 \
  && rm -rf /var/lib/apt/lists/*

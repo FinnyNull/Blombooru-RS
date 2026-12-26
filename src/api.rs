@@ -990,8 +990,10 @@ async fn generate_preview(src: &std::path::Path, dst: &std::path::Path) -> bool 
             "scale=w='min(2048,iw)':h='min(2048,ih)':force_original_aspect_ratio=decrease",
             "-c:v",
             "libwebp",
+            "-preset",
+            "drawing",
             "-quality",
-            "82",
+            "95",
         ])
         .arg(&tmp)
         .stdout(std::process::Stdio::null())
@@ -1020,7 +1022,7 @@ async fn generate_preview(src: &std::path::Path, dst: &std::path::Path) -> bool 
 
 /// GET /api/media/{id}/preview — mid-size WebP derivative for still images
 /// whose originals are slow to download/decode in the browser. Generated
-/// lazily into media/previews-v2/ on first request (with the source ICC
+/// lazily into media/previews-v3/ on first request at quality 95 (with
 /// profile embedded when present); all other media (and any generation
 /// failure) fall back to the original file.
 pub async fn media_preview(
@@ -1073,10 +1075,9 @@ pub async fn media_preview(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // previews-v2: v1 previews were generated without the source ICC
-    // profile (wrong colors for Adobe RGB / P3 sources); the new dir
-    // forces regeneration with the profile embedded.
-    let preview_path = base.join("media/previews-v2").join(format!("{stem}.webp"));
+    // previews-v3: quality 95 WebP previews (v2 previews were quality
+    // 82); the new dir forces regeneration.
+    let preview_path = base.join("media/previews-v3").join(format!("{stem}.webp"));
     if !preview_path.is_file() && !preview_is_failed(id) {
         let lock = preview_lock(id);
         let _guard = lock.lock().await;
