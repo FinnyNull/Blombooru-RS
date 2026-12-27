@@ -33,8 +33,9 @@ between Docker and Podman later is not supported.
   - **Docker Engine** + **Docker Compose v2**, or
   - **Podman ≥ 4.4** (5+ recommended) with **systemd user services** (Quadlet)
 - Port `8000` free on the host (or choose another — see below)
-- Optional, for local AI tagging: an NVIDIA GPU + NVIDIA Container
-  Toolkit/CDI support
+- Optional, for GPU-accelerated local AI tagging: an NVIDIA GPU + NVIDIA
+  Container Toolkit/CDI support (CPU local AI tagging works with the small
+  CPU runtime pack, no GPU required)
 - No build step and nothing else to install: release images are pulled from
   `ghcr.io/finnynull/blombooru-rs` (public, no registry login needed). The
   image contains the web UI, backend, ffmpeg, and database migrations.
@@ -45,7 +46,7 @@ Blombooru-RS ships as a **single image**, public on GHCR and built for **`linux/
 
 | Image | Description |
 |---|---|
-| `ghcr.io/finnynull/blombooru-rs:latest` | The app: web UI, backend, database migrations, ffmpeg, AVIF/HEIF/JXL support. There is no other image — the AI tagger's CUDA runtime (latest or legacy) is downloaded on demand from **Admin → AI Tagger**. |
+| `ghcr.io/finnynull/blombooru-rs:latest` | The app: web UI, backend, database migrations, ffmpeg, AVIF/HEIF/JXL support. There is no other image — the AI tagger's runtime pack (CPU ~17 MB, or CUDA latest/legacy) is downloaded on demand from **Admin → AI Tagger**. |
 
 The image includes ffmpeg for video thumbnails and transcoding, and Linux
 AVIF still decoding. Blombooru-RS is based on
@@ -75,16 +76,22 @@ Also included:
   previews, infinite scroll, only-parents view, child-count badges, bulk
   copy/paste of post metadata, handy download button. Settings live under
   **Admin → Toolkit**.
-- **AI tagging on GPU with the same `latest` image**: download the CUDA
-  runtime (latest or legacy) once from **Admin → AI Tagger** and WD Tagger
-  v3 and PixAI run locally (PixAI downloads an FP16 build, ~947 MB instead
-  of ~1,980 MB). Without it the app still works — external HTTP taggers only.
+- **Local AI tagging with the same `latest` image**: download a runtime
+  pack once from **Admin → AI Tagger** — the ~17 MB **CPU runtime** works on
+  any host, or the **CUDA runtime** (latest or legacy) on an NVIDIA host with
+  GPU passthrough opted in. WD Tagger v3 and PixAI run locally (PixAI
+  downloads an FP16 build, ~947 MB instead of ~1,980 MB); the app switches
+  to GPU automatically when a CUDA runtime is installed. Without a runtime
+  the app still works — external HTTP taggers only.
 - **Caching that just works**: an always-on in-process cache needs no
   Redis; optionally share Redis with a Python instance while you test the
   migration side-by-side — both apps stay in sync.
-- **Format support**: JPEG XL, HEIC/HEIF, AVIF, WebP — plus mid-size WebP
-  previews so large PNG originals open fast even though originals are
-  never modified or re-encoded in storage.
+- **Format support**: JPEG XL, HEIC/HEIF, AVIF, WebP — the runtime ships
+  Debian 13's ffmpeg 7.1 built against libjxl 0.11 for fast JXL decoding,
+  plus mid-size Q95 WebP previews so large originals open fast even though
+  originals are never modified or re-encoded in storage. Gallery tiles and
+  fullscreen views use those WebP previews for JXL/HEIC/HEIF, while browsers
+  with native JXL decoding load the original JXL directly.
 - **Hardened defaults**: strict admin gates for API keys, revocable
   session tokens, upload/decode size caps, contained file serving, and
   security headers — with no extra configuration to learn.
@@ -107,7 +114,7 @@ This gives you:
 | File / folder | Purpose |
 |---|---|
 | `compose.yml` | Docker Compose stack (web + PostgreSQL; optional Redis) |
-| `hwaccel.yml` | Docker GPU passthrough for the web service (enabled in `compose.yml`; comment it out without an NVIDIA GPU) |
+| `hwaccel.yml` | Optional Docker GPU passthrough override (opt-in on NVIDIA hosts; CPU-only installs use `compose.yml` alone) |
 | `quadlet/` | Podman + Quadlet unit files |
 | `example.env` | Template for `.env` |
 
@@ -126,7 +133,7 @@ APP_PORT=8000
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=replace_with_a_long_random_password
 POSTGRES_DB=blombooru
-POSTGRES_HOST=db
+POSTGRES_HOST=blombooru-db
 POSTGRES_PORT=5432
 
 # Admin account created automatically on first start when the database is empty.
@@ -136,7 +143,7 @@ BLOMBOORU_ADMIN_PASSWORD=replace_with_a_strong_admin_password
 
 # Optional Redis cache (off by default)
 REDIS_ENABLED=false
-REDIS_HOST=redis
+REDIS_HOST=blombooru-redis
 REDIS_PORT=6379
 REDIS_DB=0
 REDIS_PASSWORD=replace_with_a_redis_password
@@ -148,12 +155,18 @@ Generate strong passwords with:
 openssl rand -hex 24
 ```
 
+The database defaults in `example.env` work unchanged for both engines
+(with Redis off):
+`compose.yml` overrides the container hostnames to its Docker service names
+(`db` / `redis`), while the Quadlet units use the Podman names
+(`blombooru-db` / `blombooru-redis`).
+
 ### Docker vs Podman values in `.env`
 
 | Variable | Docker Compose | Podman + Quadlet |
 |---|---|---|
-| `POSTGRES_HOST` | `db` | `blombooru-db` |
-| `REDIS_HOST` | `redis` | `blombooru-redis` |
+| `POSTGRES_HOST` | set to `db` by `compose.yml` | `blombooru-db` (default in `example.env`) |
+| `REDIS_HOST` | set to `redis` by `compose.yml` | `blombooru-redis` (default in `example.env`) |
 | `REDIS_PASSWORD` | a strong password (if using Redis) | leave empty (internal network only) |
 | `APP_PORT` | changes the published web port | ignored; edit `PublishPort=` in the web unit |
 
@@ -178,8 +191,9 @@ Open <http://localhost:8000>.
 ### Option B — Podman + Quadlet
 
 The Quadlet units read the environment file from `~/blombooru/.env`. Make
-sure `.env` is there (the clone command above puts it there), with the Podman
-hostnames set as shown in the table above.
+sure `.env` is there (the clone command above puts it there; the
+`example.env` defaults already use the Podman hostnames
+`blombooru-db` / `blombooru-redis`).
 
 ```bash
 mkdir -p ~/.config/containers/systemd
@@ -293,25 +307,37 @@ the data volume automatically.
 The single `latest` image works without a GPU and supports external HTTP
 taggers out of the box. Local ONNX inference (WD Tagger v3, PixAI) needs
 ONNX Runtime, which is **not bundled**: open **Admin → AI Tagger** and use
-the **CUDA runtime** button (on the right side of the *Save Settings /
-Test Model* row) to download it once.
+the **AI runtime** button (on the right side of the *Save Settings /
+Test Model* row) to download a pack once.
 
 | Choice | Use when | Download |
 |---|---|---|
-| Latest (recommended) | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, cuDNN 9.24) | 1.94 GB |
-| Legacy | Older NVIDIA driver/GPU if Latest doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) | 1.84 GB |
+| CPU (recommended for CPU) | No NVIDIA GPU, or CPU-only inference (ONNX Runtime 1.23.2 CPU) | ~17 MB |
+| Latest CUDA (GPU) | Current NVIDIA driver/GPU (ONNX Runtime 1.23.2, cuDNN 9.24) | 1.94 GB |
+| Legacy CUDA (GPU) | Older NVIDIA driver/GPU if Latest doesn't work (ONNX Runtime 1.22.0, cuDNN 9.10) | 1.84 GB |
 
 The runtime is stored in the `data` volume (`data/cuda-libs`) and survives
 image updates. You can switch flavors or remove it from the same menu.
 
-GPU passthrough is enabled by default in the shipped templates: `compose.yml`
-extends `hwaccel.yml`, and the Quadlet unit has
-`AddDevice=nvidia.com/gpu=all`. On a host **without** an NVIDIA GPU or the
-NVIDIA Container Toolkit, comment those out — Docker/Podman cannot start the
-container with a GPU reservation it cannot satisfy. The host must have the
-NVIDIA driver and NVIDIA Container Toolkit/CDI configured (`nvidia-smi`
-should work). Without GPU passthrough the downloaded runtime still runs the
-tagger on CPU.
+GPU passthrough is **opt-in** so a plain install starts CPU-only on any host
+(a container cannot gain a GPU after it has started):
+
+- **Docker Compose:** start with the override file:
+  `docker compose -f compose.yml -f hwaccel.yml up -d`
+- **Podman Quadlet:** uncomment `AddDevice=nvidia.com/gpu=all` in the
+  installed `~/.config/containers/systemd/blombooru-web.container`, then
+  `systemctl --user daemon-reload && systemctl --user restart blombooru-web.service`.
+
+The host must have an NVIDIA GPU, the NVIDIA driver, and NVIDIA Container
+Toolkit/CDI configured (`nvidia-smi` should work). The app defaults to
+`BLOMBOORU_WD_TAGGER_DEVICE=auto`:
+
+- Download the **CPU runtime** (~17 MB) for CPU inference on any host (or
+  with no GPU passthrough).
+- On a GPU-enabled container, download a **CUDA runtime** instead; the app
+  installs it, restarts the process, and automatically uses CUDA.
+- Removing the runtime stops local AI tagging until you download a runtime
+  pack again; switching between CPU and CUDA packs is done from the same menu.
 
 Set the device preference in `.env`:
 
@@ -363,7 +389,7 @@ podman pull ghcr.io/finnynull/blombooru-rs:latest
 systemctl --user restart blombooru-web.service
 ```
 
-The downloaded CUDA runtime lives in the `data` volume, so it is kept across
+The downloaded AI runtime lives in the `data` volume, so it is kept across
 image updates.
 
 ## Where your data lives
@@ -413,12 +439,18 @@ together. `pgdata` must be from PostgreSQL 17.
   hostnames (`blombooru-db`, `blombooru-redis`).
 - **Logs** — Docker: `docker compose logs -f web`; Podman:
   `journalctl --user -u blombooru-web -f`.
-- **GPU not used / AI tagger errors** — check that `nvidia-smi` works on the
-  host, NVIDIA Container Toolkit/CDI is configured, `AddDevice=` or
-  `hwaccel.yml` is enabled, and the CUDA runtime has been downloaded from
-  **Admin → AI Tagger** (the menu shows whether the GPU is visible; try
-  Legacy if Latest fails). With `BLOMBOORU_WD_TAGGER_DEVICE=cuda`, a missing
-  GPU/runtime fails with an error instead of quietly using the CPU.
+- **GPU not used / AI tagger errors** — if the error says ONNX Runtime is not
+  available, download a runtime pack in **Admin → AI Tagger** (CPU ~17 MB,
+  or Latest/Legacy CUDA for GPU). For CUDA specifically, check that
+  `nvidia-smi` works on the host, NVIDIA Container Toolkit/CDI is
+  configured, GPU passthrough is opted in (`-f hwaccel.yml` for Docker
+  Compose or uncommented `AddDevice=` for Quadlet), and a CUDA runtime
+  (not CPU) is installed (the menu shows whether the GPU is visible; try
+  Legacy if Latest fails). With the default
+  `BLOMBOORU_WD_TAGGER_DEVICE=auto` the tagger uses CUDA when the CUDA
+  runtime is installed and a GPU is visible; the CPU runtime always runs on
+  CPU. With `cuda`, a missing GPU/CUDA runtime fails with an error
+  instead of quietly using the CPU.
 - **Accessing from another machine** — use `http://<server-ip>:8000` and
   make sure the host firewall allows the port. If exposed beyond your LAN,
   put TLS in a reverse proxy. When behind a reverse proxy, set

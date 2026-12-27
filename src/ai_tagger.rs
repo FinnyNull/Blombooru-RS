@@ -1316,7 +1316,7 @@ fn ort_env() -> Result<&'static ort::environment::Environment, String> {
         }
     }
     Err(format!(
-        "ONNX Runtime library is not available (download the CUDA runtime in Admin -> AI Tagger, or set ORT_DYLIB_PATH): {}",
+        "ONNX Runtime library is not available (download the CPU or CUDA runtime in Admin -> AI Tagger, or set ORT_DYLIB_PATH): {}",
         last_err.unwrap_or_default()
     ))
 }
@@ -1329,9 +1329,11 @@ pub fn ort_available() -> bool {
 // CUDA runtime libraries: on-demand download from Admin -> AI Tagger
 //
 // The single `:latest` image ships without ONNX Runtime. The admin panel
-// offers two pinned runtime packs ("latest": onnxruntime-gpu 1.23.2 +
-// cuDNN 9.24; "legacy": onnxruntime-gpu 1.22.0 + cuDNN 9.10 for older
-// drivers). Each pack is fetched as pinned PyPI wheels (SHA-256 verified),
+// offers three pinned runtime packs: "cpu" (onnxruntime CPU 1.23.2, ~17 MB,
+// sufficient for CPU inference and the default for non-GPU hosts), "latest"
+// (onnxruntime-gpu 1.23.2 + cuDNN 9.24), and "legacy" (onnxruntime-gpu
+// 1.22.0 + cuDNN 9.10 for older drivers). Each pack is fetched as pinned
+// PyPI wheels (SHA-256 verified),
 // only their shared-library trees are extracted into data/cuda-libs/, and
 // the process re-execs itself so the loader starts with those directories
 // present in LD_LIBRARY_PATH (glibc prunes nonexistent search dirs at
@@ -1340,6 +1342,7 @@ pub fn ort_available() -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CudaRuntimePin {
+    Cpu,
     Latest,
     Legacy,
 }
@@ -1347,6 +1350,7 @@ pub enum CudaRuntimePin {
 impl CudaRuntimePin {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
             "latest" => Some(Self::Latest),
             "legacy" => Some(Self::Legacy),
             _ => None,
@@ -1354,18 +1358,21 @@ impl CudaRuntimePin {
     }
     pub fn id(self) -> &'static str {
         match self {
+            Self::Cpu => "cpu",
             Self::Latest => "latest",
             Self::Legacy => "legacy",
         }
     }
     fn marker(self) -> &'static str {
         match self {
+            Self::Cpu => "cpu-1.23.2",
             Self::Latest => "latest-1.23.2",
             Self::Legacy => "legacy-1.22.0",
         }
     }
     fn wheels(self) -> Vec<&'static WheelSpec> {
         match self {
+            Self::Cpu => vec![&WHEEL_ORT_CPU],
             Self::Latest => std::iter::once(&WHEEL_ORT_LATEST)
                 .chain(std::iter::once(&WHEEL_CUDNN_LATEST))
                 .chain(DEP_WHEELS.iter())
@@ -1393,6 +1400,12 @@ static WHEEL_ORT_LATEST: WheelSpec = WheelSpec {
     url: "https://files.pythonhosted.org/packages/cb/ae/39283748c68a96be4f5f8a9561e0e3ca92af1eae6c2b1c07fb1da5f65cd1/onnxruntime_gpu-1.23.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
     sha256: "18de50c6c8eea50acc405ea13d299aec593e46478d7a22cd32cdbbdf7c42899d",
     size: 300_525_411,
+};
+static WHEEL_ORT_CPU: WheelSpec = WheelSpec {
+    file: "onnxruntime-1.23.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    url: "https://files.pythonhosted.org/packages/fb/56/179bf90679984c85b417664c26aae4f427cba7514bd2d65c43b181b7b08b/onnxruntime-1.23.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    sha256: "4ca88747e708e5c67337b0f65eed4b7d0dd70d22ac332038c9fc4635760018f7",
+    size: 17_370_357,
 };
 static WHEEL_ORT_LEGACY: WheelSpec = WheelSpec {
     file: "onnxruntime_gpu-1.22.0-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
@@ -1465,7 +1478,7 @@ pub fn cuda_gpu_visible() -> bool {
 /// admin UI's CUDA runtime menu.
 pub fn cuda_flavors_info() -> Value {
     let mut out = Vec::new();
-    for pin in [CudaRuntimePin::Latest, CudaRuntimePin::Legacy] {
+    for pin in [CudaRuntimePin::Cpu, CudaRuntimePin::Latest, CudaRuntimePin::Legacy] {
         out.push(json!({
             "id": pin.id(),
             "label_key": format!("admin.ai_tagger.cuda_runtime_{}", pin.id()),
@@ -1481,9 +1494,9 @@ pub fn cuda_flavors_info() -> Value {
 pub fn cuda_installed_flavor(libs_dir: &Path) -> Option<&'static str> {
     let raw = std::fs::read_to_string(libs_dir.join(".runtime-version")).ok()?;
     let marker = raw.trim();
-    [CudaRuntimePin::Latest, CudaRuntimePin::Legacy]
+    [CudaRuntimePin::Cpu, CudaRuntimePin::Latest, CudaRuntimePin::Legacy]
         .into_iter()
-        .find(|p| p.marker() == marker && cuda_libs_tree_ready(libs_dir))
+        .find(|p| p.marker() == marker && cuda_libs_tree_ready(libs_dir, *p))
         .map(|p| p.id())
 }
 
@@ -1496,22 +1509,27 @@ fn dir_has_prefix(dir: &Path, prefix: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn cuda_libs_tree_ready(libs_dir: &Path) -> bool {
-    libs_dir
-        .join("onnxruntime/capi/libonnxruntime_providers_cuda.so")
-        .is_file()
-        && libs_dir
-            .join("onnxruntime/capi/libonnxruntime_providers_shared.so")
-            .is_file()
-        && dir_has_prefix(&libs_dir.join("nvidia/cudnn/lib"), "libcudnn.so.9")
-        && dir_has_prefix(&libs_dir.join("nvidia/cublas/lib"), "libcublas.so.12")
+fn cuda_libs_tree_ready(libs_dir: &Path, pin: CudaRuntimePin) -> bool {
+    let capi = libs_dir.join("onnxruntime/capi");
+    if !dir_has_prefix(&capi, "libonnxruntime.so") {
+        return false;
+    }
+    match pin {
+        CudaRuntimePin::Cpu => true,
+        CudaRuntimePin::Latest | CudaRuntimePin::Legacy => {
+            capi.join("libonnxruntime_providers_cuda.so").is_file()
+                && capi.join("libonnxruntime_providers_shared.so").is_file()
+                && dir_has_prefix(&libs_dir.join("nvidia/cudnn/lib"), "libcudnn.so.9")
+                && dir_has_prefix(&libs_dir.join("nvidia/cublas/lib"), "libcublas.so.12")
+        }
+    }
 }
 
 fn cuda_runtime_ready(libs_dir: &Path, pin: CudaRuntimePin) -> bool {
     std::fs::read_to_string(libs_dir.join(".runtime-version"))
         .map(|s| s.trim() == pin.marker())
         .unwrap_or(false)
-        && cuda_libs_tree_ready(libs_dir)
+        && cuda_libs_tree_ready(libs_dir, pin)
 }
 
 /// Map a wheel entry to its extraction target (relative path under the
@@ -1617,10 +1635,10 @@ fn download_wheel_blocking(
     let mut resp = client
         .get(spec.url)
         .send()
-        .map_err(|e| format!("CUDA wheel download failed for {}: {e}", spec.file))?;
+        .map_err(|e| format!("runtime wheel download failed for {}: {e}", spec.file))?;
     if !resp.status().is_success() {
         return Err(format!(
-            "CUDA wheel download failed for {}: HTTP {}",
+            "runtime wheel download failed for {}: HTTP {}",
             spec.file,
             resp.status()
         ));
@@ -1657,14 +1675,14 @@ fn download_wheel_blocking(
     if downloaded != spec.size {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "CUDA wheel {} incomplete: got {downloaded} of {} bytes",
+            "runtime wheel {} incomplete: got {downloaded} of {} bytes",
             spec.file, spec.size
         ));
     }
     let digest = hex::encode(hasher.finalize());
     if digest != spec.sha256 {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("CUDA wheel {} SHA-256 mismatch", spec.file));
+        return Err(format!("runtime wheel {} SHA-256 mismatch", spec.file));
     }
     let dest = dir.join(spec.file);
     std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
@@ -1786,15 +1804,15 @@ fn ensure_cuda_runtime_libs_with(
             let extracted = extract_wheel_libs(&wheel, &staging)?;
             let _ = std::fs::remove_file(&wheel);
             if extracted == 0 {
-                return Err(format!("CUDA wheel {} contained no libraries", spec.file));
+                return Err(format!("runtime wheel {} contained no libraries", spec.file));
             }
             cumulative += spec.size;
         }
         if cancelled() {
             return Err("Cancelled".to_string());
         }
-        if !cuda_libs_tree_ready(&staging) {
-            return Err("extracted CUDA runtime is missing required libraries".to_string());
+        if !cuda_libs_tree_ready(&staging, pin) {
+            return Err("extracted AI runtime is missing required libraries".to_string());
         }
         std::fs::write(staging.join(".runtime-version"), pin.marker())
             .map_err(|e| e.to_string())?;
@@ -1878,10 +1896,14 @@ mod cuda_runtime_tests {
             CudaRuntimePin::parse(" Legacy "),
             Some(CudaRuntimePin::Legacy)
         );
-        assert_eq!(CudaRuntimePin::parse("cpu"), None);
+        assert_eq!(CudaRuntimePin::parse("cpu"), Some(CudaRuntimePin::Cpu));
         assert_eq!(CudaRuntimePin::parse(""), None);
+        let cpu = CudaRuntimePin::Cpu.wheels();
         let latest = CudaRuntimePin::Latest.wheels();
         let legacy = CudaRuntimePin::Legacy.wheels();
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].sha256, WHEEL_ORT_CPU.sha256);
+        assert_eq!(CudaRuntimePin::Cpu.total_bytes(), 17_370_357);
         assert_eq!(latest.len(), 8);
         assert_eq!(legacy.len(), 8);
         assert!(latest[0].file.contains("1.23.2"));

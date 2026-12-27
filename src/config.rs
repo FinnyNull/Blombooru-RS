@@ -140,8 +140,12 @@ impl Settings {
             if let Some(obj) = settings.file.as_object_mut() {
                 obj.insert("secret_key".into(), Value::String(secret));
             }
-            let merged = settings.merged();
-            let _ = settings.write_merged(&merged);
+            // Persist only the file object (existing keys + secret_key), never
+            // default DB/redis sections: writing merged defaults here would
+            // make default hostnames (e.g. "db") outrank POSTGRES_HOST env on
+            // the next boot (file settings have higher precedence).
+            let snapshot = settings.file.clone();
+            let _ = settings.write_settings_file(&snapshot);
         }
         settings
     }
@@ -161,7 +165,7 @@ impl Settings {
         out
     }
 
-    fn write_merged(&self, value: &Value) -> std::io::Result<()> {
+    fn write_settings_file(&self, value: &Value) -> std::io::Result<()> {
         let path = self.settings_file();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -197,7 +201,7 @@ impl Settings {
             }
         }
         self.file = merged.clone();
-        let _ = self.write_merged(&merged);
+        let _ = self.write_settings_file(&merged);
     }
 
     // ----- paths (identical layout to upstream) -----

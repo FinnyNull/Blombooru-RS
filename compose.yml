@@ -1,15 +1,18 @@
 services:
   web:
     image: ghcr.io/finnynull/blombooru-rs:latest
-    # GPU passthrough: comment out this block if you have no NVIDIA GPU /
-    # NVIDIA Container Toolkit installed (Docker otherwise fails to start).
-    extends:
-      file: hwaccel.yml
-      service: cuda
+    # CPU-only by default so the stack starts on any host. GPU passthrough is
+    # opt-in on NVIDIA hosts (NVIDIA Container Toolkit/CDI required):
+    #   docker compose -f compose.yml -f hwaccel.yml up -d
+    # After starting with GPU passthrough, download either CUDA runtime in
+    # Admin -> AI Tagger; the tagger switches from CPU to GPU automatically.
     ports: ["${APP_PORT:-8000}:${APP_PORT:-8000}"]
     env_file: [.env]
     environment:
       - APP_PORT=${APP_PORT:-8000}
+      # Docker service hostnames (override the Podman-safe defaults in .env).
+      - POSTGRES_HOST=db
+      - REDIS_HOST=redis
     depends_on: [db]
     volumes:
       - media:/app/media

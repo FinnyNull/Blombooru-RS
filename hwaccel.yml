@@ -1,11 +1,10 @@
-# GPU passthrough for Docker. Enabled by default for the `web` service in
-# compose.yml; comment out the `extends:` block there if you have no NVIDIA
-# GPU / NVIDIA Container Toolkit (the app works fine without a GPU, and the
-# AI tagger runtime is downloaded from Admin -> AI Tagger).
+# Optional NVIDIA GPU passthrough for Docker Compose. CPU-only installs use
+# compose.yml alone. On a host with an NVIDIA GPU + NVIDIA Container Toolkit:
+#   docker compose -f compose.yml -f hwaccel.yml up -d
+# Then download either CUDA runtime in Admin -> AI Tagger; the tagger
+# automatically switches from CPU to GPU (BLOMBOORU_WD_TAGGER_DEVICE=auto).
 services:
-  cpu: {}
-
-  cuda:
+  web:
     deploy:
       resources:
         reservations:
